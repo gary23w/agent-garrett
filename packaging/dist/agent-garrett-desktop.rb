@@ -6,16 +6,14 @@ cask "agent-garrett-desktop" do
          x86_64_linux: "d43c0e8ade81c2ec71a183f84c74bd574d0abf66c9df4cc9536f5df885da47d4"
 
   on_macos do
-    url "https://github.com/gary23w/agent-garrett/releases/download/v#{version}/Agent-Garrett-#{version}-universal-macos.zip",
-        verified: "github.com/gary23w/agent-garrett/"
+    url "https://github.com/gary23w/agent-garrett/releases/download/v#{version}/Agent-Garrett-#{version}-universal-macos.zip"
     depends_on macos: :ventura
 
     app "Agent Garrett.app"
   end
   on_linux do
     cpu = on_arch_conditional arm: "aarch64", intel: "x86_64"
-    url "https://github.com/gary23w/agent-garrett/releases/download/v#{version}/Agent-Garrett-#{version}-#{cpu}.AppImage",
-        verified: "github.com/gary23w/agent-garrett/"
+    url "https://github.com/gary23w/agent-garrett/releases/download/v#{version}/Agent-Garrett-#{version}-#{cpu}.AppImage"
 
     app_image "Agent-Garrett-#{version}-#{cpu}.AppImage", target: "Agent-Garrett.AppImage"
   end
