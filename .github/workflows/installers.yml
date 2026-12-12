@@ -1,16 +1,6 @@
 name: Test desktop installers
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/installers.yml
-      - packaging/dist/inputs.json
-      - packaging/dist/stage.py
-      - packaging/dist/test-setup.ps1
-      - packaging/dist/windows.iss
-      - packaging/dist/mac*
-      - packaging/dist/smoke-managed.py
 
 permissions:
   contents: read

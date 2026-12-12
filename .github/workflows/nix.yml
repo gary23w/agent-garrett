@@ -1,11 +1,7 @@
 name: Test Nix installations
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/nix.yml
-      - packaging/dist/templates/nix/flake.nix
+
 permissions:
   contents: read
 jobs:

@@ -1,17 +1,24 @@
 name: Verify published downloads
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/verify-downloads.yml
-      - packaging/dist/verify-linux.sh
-      - packaging/dist/test-linux.py
 
 permissions:
   contents: read
 
 jobs:
+  downloads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check public release links and digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("packaging/dist/inputs.json"))["version"])')
+          gh api "repos/gary23w/agent-garrett/releases/tags/v$version" | python3 packaging/dist/check-links.py
   linux:
     strategy:
       fail-fast: false

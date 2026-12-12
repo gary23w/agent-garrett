@@ -1,12 +1,7 @@
 name: Package manager tests
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/package-managers.yml
-      - packaging/dist/agent-garrett.json
-      - packaging/dist/agent-garrett.rb
+
 permissions:
   contents: read
 

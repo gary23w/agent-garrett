@@ -1,11 +1,7 @@
 name: Test WinGet installation
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/winget.yml
-      - packaging/dist/templates/winget/**
+
 permissions:
   contents: read
 
