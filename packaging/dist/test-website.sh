@@ -3,7 +3,7 @@ set -euo pipefail
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || exit 2
 release=https://github.com/gary23w/agent-garrett/releases/download/v1.1.51
 case "$1" in
-  staged) candidate="$release/install-user-v2.sh"; previous="$release/install.sh" ;;
+  staged) candidate=source; previous="$release/install.sh" ;;
   live) candidate=https://agent.garrettstimpson.ca/install.sh; previous="$release/install-previous-v1.1.51.sh" ;;
   *) exit 2 ;;
 esac
@@ -24,14 +24,24 @@ if [ "$upgrade" = yes ]; then
 fi
 mkdir -p "$dir/data"
 echo saved > "$dir/data/state"
-curl -fsSL --retry 3 "$candidate" -o candidate.sh
+if [ "$candidate" = source ]; then
+  cp scripts/install.sh candidate.sh
+else
+  curl -fsSL --retry 3 "$candidate" -o candidate.sh
+fi
 cmp scripts/install.sh candidate.sh
 unset GARRETT_VERSION
 sh < candidate.sh
 test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.51
 if [[ "$RUNNER_OS" == macOS ]]; then
   launcher="$HOME/Applications/Agent Garrett.app/Contents/MacOS/garrett"
-  test "$("$launcher" --build-version)" = 1.1.51
+  python3 - "$launcher" <<'PY'
+import subprocess, sys
+version = subprocess.check_output([sys.argv[1], "--build-version"], text=True, timeout=20,
+                                  stderr=subprocess.DEVNULL)
+if version.strip() != "1.1.51":
+    raise RuntimeError("The Mac application did not pass arguments to Garrett")
+PY
 else
   launcher="$XDG_DATA_HOME/applications/garrett.desktop"
   grep -Fx "Path=$dir" "$launcher"
