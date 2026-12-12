@@ -23,6 +23,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Prepare WinGet on a clean ARM runner
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
+            Repair-WinGetPackageManager -AllUsers
+            "$env:LOCALAPPDATA\Microsoft\WindowsApps" >> $env:GITHUB_PATH
+          }
       - name: Test the manifest in a clean Windows VM
         shell: pwsh
         run: |
