@@ -11,17 +11,19 @@ import time
 import urllib.request
 
 
-def check(launcher, version):
+def check(launcher, version, profile=None):
     with tempfile.TemporaryDirectory(prefix="Agent Garrett ") as test:
         work = Path(test)
-        state = work / "saved profile"
-        state.mkdir()
+        state = (profile or work) / "saved profile"
+        state.mkdir(exist_ok=True)
         marker = state / "test.txt"
-        marker.write_text("do not erase")
+        if not marker.exists():
+            marker.write_text("do not erase")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         env = dict(os.environ, HOME=str(work), NEURON_LOOPS_DATA=str(state), NL_PORT=str(port),
+                   APPIMAGE_EXTRACT_AND_RUN="1",
                    NL_TUNNEL="0", NL_BIND="127.0.0.1", NL_MODELS_DIR=str(work / "models"))
         base = [str(launcher.resolve())]
         actual = subprocess.check_output(base + ["--build-version"], env=env, cwd=test, timeout=30)

@@ -1,0 +1,50 @@
+name: Verify published downloads
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/agent-garrett-packages]
+    paths:
+      - .github/workflows/verify-downloads.yml
+      - packaging/dist/verify-linux.sh
+      - packaging/dist/test-linux.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, cpu: x86_64 }
+          - { os: ubuntu-22.04-arm, cpu: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48976487052
+          name: native-linux-${{ matrix.cpu }}
+          path: ${{ runner.temp }}/native
+      - run: bash packaging/dist/verify-linux.sh
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the exact universal archive built on Apple silicon
+        run: |
+          archive=Agent-Garrett-1.1.51-universal-macos.zip
+          curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$archive" -o "$archive"
+          grep -F "$archive" packaging/dist/checksums.txt | shasum -a 256 --check
+          ditto -x -k "$archive" .
+          codesign --verify --deep --strict "Agent Garrett.app"
+          python3 packaging/dist/smoke-managed.py "Agent Garrett.app/Contents/MacOS/AgentGarrett" 1.1.51

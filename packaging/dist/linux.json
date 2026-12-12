@@ -1,0 +1,18 @@
+{
+  "version": "1.1.51",
+  "run": 48976487052,
+  "commit": "e70308ab",
+  "runtime": "fedfad51acc2860b2916a1eef32ba4a500ff31ef",
+  "x86_64": {
+    "app": "683df4189d58367628c2775e3eb8dfdb35a865a7458f72eedbdb353e436fafd7",
+    "runtime": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46",
+    "deb": "amd64",
+    "machine": 62
+  },
+  "arm64": {
+    "app": "643e70ede834737eef5f7a87cd3d8f5662f9f55e93b3c81f98f101ae0a7e51ae",
+    "runtime": "9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900",
+    "deb": "arm64",
+    "machine": 183
+  }
+}
