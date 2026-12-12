@@ -5,6 +5,7 @@ class AgentGarrett < Formula
   license "MIT"
 
   on_macos do
+    depends_on macos: :ventura
     on_arm do
       url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-v1.1.51-macos-arm64.zip"
       sha256 "aa5453164ae2de81230011a1554db8126ffbad643bbd249c88a99dfdde61a49b"
@@ -15,17 +16,34 @@ class AgentGarrett < Formula
     end
   end
 
-  depends_on macos: :ventura
+  on_linux do
+    on_arm do
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-1.1.51-linux-arm64.tar.gz"
+      sha256 "f63516dd726b9862d1991cb4a78686c289718a3834e801eeb026bb72bf63cf55"
+    end
+    on_intel do
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-1.1.51-linux-x86_64.tar.gz"
+      sha256 "3a60c682739748c25435e7e97cf02319b9845e79647b2a740cfe5c416b213e4a"
+    end
+  end
 
   def install
-    libexec.install "garrett", "bin", "LICENSE"
+    if OS.linux?
+      libexec.install "lib/agent-garrett/garrett", "lib/agent-garrett/bin", "lib/agent-garrett/LICENSE"
+    else
+      libexec.install "garrett", "bin", "LICENSE"
+    end
     chmod 0755, libexec/"garrett"
     chmod 0755, libexec/"bin/neuron"
     (bin/"agent-garrett").write <<~SH
       #!/bin/sh
       set -eu
       export NEURON_LOOPS_DATA="${NEURON_LOOPS_DATA:-$HOME/.local/share/garrett/data}"
-      if [ "$#" -eq 0 ]; then
+      case "$NEURON_LOOPS_DATA" in
+        /*) ;;
+        *) NEURON_LOOPS_DATA="$PWD/$NEURON_LOOPS_DATA" ;;
+      esac
+      if [ "$#" -eq 0 ] || [ "$1" = --desk ] || [ "$1" = --server-only ]; then
         (umask 077 && mkdir -p "$NEURON_LOOPS_DATA")
         cd "$NEURON_LOOPS_DATA/.."
       fi
