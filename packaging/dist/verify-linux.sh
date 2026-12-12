@@ -25,6 +25,18 @@ python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett "$version"
 export HOME="$RUNNER_TEMP/clean home"
 mkdir -p "$HOME/.local/share/garrett/data"
 echo "local history" > "$HOME/.local/share/garrett/data/state-test"
+xvfb-run -a bash -euc '
+  export APPIMAGE_EXTRACT_AND_RUN=1 NL_PORT=18437 NL_BIND=127.0.0.1 NL_TUNNEL=0
+  "$1" > "$RUNNER_TEMP/gui.log" 2>&1 &
+  app=$!
+  trap "kill $app 2>/dev/null || true" EXIT
+  for attempt in {1..60}; do
+    if xwininfo -root -tree | grep -qi "Garrett"; then echo "PASS desktop window"; exit 0; fi
+    kill -0 "$app" || exit 1
+    sleep 1
+  done
+  exit 1
+' _ "$files"/*.AppImage
 sudo apt-get install -qy --reinstall "$files"/agent-garrett_*.deb
 test "$(agent-garrett --build-version)" = "$version"
 sudo apt-get remove -qy agent-garrett

@@ -42,7 +42,9 @@ def test(args):
             check(args.legacy, "1.1.43", temp)
         for file in [deb, rpm, pkg, tgz, image]:
             path = temp / file.name
-            path.mkdir()
+            # Ubuntu 22.04's unsquashfs expects to create its own destination.
+            if file != image:
+                path.mkdir()
             if file == deb:
                 subprocess.run(["dpkg-deb", "-x", file, path], check=True)
             elif file == image:
