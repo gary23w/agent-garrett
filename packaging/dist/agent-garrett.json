@@ -1,0 +1,45 @@
+{
+    "version": "1.1.51",
+    "description": "Desktop AI assistant with local tools, chat and scheduled tasks. Hosted AI requires an active plan.",
+    "homepage": "https://agent.garrettstimpson.ca/",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-v1.1.51-windows-x86_64.zip",
+            "hash": "ae4af5684c63281a2a246ab9a6adb09ffb623c9ef1ecda3adacbd73aadcffb98",
+            "extract_dir": "agent-garrett-v1.1.51-windows-x86_64"
+        }
+    },
+    "pre_install": "if (Test-Path -LiteralPath \"$dir\\veil-install.txt\") { Remove-Item -LiteralPath \"$dir\\veil-install.txt\" -Force }",
+    "bin": [
+        [
+            "garrett.exe",
+            "agent-garrett"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "garrett.exe",
+            "Agent Garrett (Scoop)"
+        ]
+    ],
+    "persist": "data",
+    "notes": [
+        "Sign in with an Agent Garrett account. Use Scoop to update the app.",
+        "Neuron needs Microsoft Visual C++ v14. If missing, use https://aka.ms/vc14/vc_redist.x64.exe."
+    ],
+    "checkver": {
+        "github": "https://github.com/gary23w/agent-garrett"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/gary23w/agent-garrett/releases/download/v$version/agent-garrett-v$version-windows-x86_64.zip",
+                "extract_dir": "agent-garrett-v$version-windows-x86_64"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/gary23w/agent-garrett/releases/download/v$version/SHA256SUMS-windows-x86_64.txt"
+        }
+    }
+}
