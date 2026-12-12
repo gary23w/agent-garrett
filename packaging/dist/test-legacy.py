@@ -46,8 +46,16 @@ with tempfile.TemporaryDirectory(prefix="Garrett migration ") as temp:
     # Model an explicit profile selection. Separate installers do not migrate history automatically.
     stage(target, root, root / "desktop")
     exe = root / "desktop" / ("garrett" + ext)
-    for attempt in (1, 2):
-        with running(exe, VERSION, root, state):
+    for mode in ("custom path", "new default", "reopen"):
+        if mode == "new default":
+            # Relocate this disposable fixture atomically on the same volume. Both paths must
+            # resolve inside this test's own directory, with no existing destination.
+            dest = exe.parent / "data"
+            if (state.resolve(strict=True) != root.resolve() / old / "data" or dest.exists()
+                    or dest.is_symlink() or dest.resolve() != root.resolve() / "desktop/data"):
+                raise RuntimeError("Unexpected test profile path")
+            state = state.rename(dest)
+        with running(exe, VERSION, root, state if mode == "custom path" else None):
             if (state / "migration-marker").read_text() != "legacy profile":
                 raise RuntimeError("Profile changed during migration")
         db = sqlite3.connect((state / "auth.sqlite").as_uri() + "?mode=ro", uri=True)
@@ -56,4 +64,4 @@ with tempfile.TemporaryDirectory(prefix="Garrett migration ") as temp:
                 raise RuntimeError("Damaged database after migration")
         finally:
             db.close()
-        print("PASS nl-veil default profile, explicit reuse and database integrity", target, attempt)
+        print("PASS nl-veil profile and database integrity", target, mode)
