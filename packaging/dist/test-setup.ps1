@@ -22,7 +22,11 @@ foreach ($step in @('install', 'repair', 'reinstall')) {
     }
     if ((Get-Content -LiteralPath $sentinel) -ne $ok) { throw "Data changed after $step" }
     if ($step -ne 'install') {
-        Invoke-TestInstaller "$base\unins000.exe" $opts
+        # Inno may allocate a different uninstaller number during a rapid reinstall.
+        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{A5B0F04F-B3A5-4E11-AE75-E9AEFA19450C}_is1'
+        $uninstall = (Get-ItemPropertyValue -LiteralPath $key -Name UninstallString).Trim('"')
+        if ((Split-Path -Parent $uninstall) -ne $base -or (Split-Path -Leaf $uninstall) -notmatch '^unins\d+\.exe$') { throw 'Uninstaller outside test directory' }
+        Invoke-TestInstaller $uninstall $opts
         if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $neuron) -or (Get-Content -LiteralPath $sentinel) -ne $ok) { throw "Unexpected uninstall result" }
     }
     Write-Output "PASS $step"

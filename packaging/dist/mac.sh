@@ -11,7 +11,7 @@ for cpu in arm64 x86_64; do
 done
 for program in garrett bin/neuron; do
   lipo -create "arm64/$program" "x86_64/$program" -output "$mac/$program"
-  lipo -verify_arch x86_64 arm64 "$mac/$program"
+  lipo "$mac/$program" -verify_arch x86_64 arm64
   chmod 755 "$mac/$program"
 done
 clang -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 -Wall -Werror -o "$mac/AgentGarrett" mac-launcher.c
