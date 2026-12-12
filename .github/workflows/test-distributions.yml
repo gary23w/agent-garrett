@@ -139,6 +139,9 @@ jobs:
       matrix:
         image: ['ubuntu:22.04', 'debian:bookworm-slim', 'fedora:latest', 'opensuse/tumbleweed:latest']
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - image: archlinux:base
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     timeout-minutes: 15
