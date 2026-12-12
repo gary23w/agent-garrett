@@ -1,0 +1,36 @@
+name: Test Snap Store candidates
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful Snap build run ID
+        type: string
+        required: true
+  push:
+    branches: [codex/agent-garrett-packages]
+    paths:
+      - .github/workflows/test-snap.yml
+      - packaging/dist/test-snap.sh
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: snap-${{ matrix.os }}
+          run-id: ${{ inputs.run || '48982350433' }}
+          path: snap-candidate
+      - name: Verify with snapd on a disposable runner
+        run: bash packaging/dist/test-snap.sh snap-candidate/*.snap
