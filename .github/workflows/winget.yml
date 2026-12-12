@@ -12,7 +12,9 @@ permissions:
 jobs:
   winget:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 12
+    env:
+      MANIFEST: packaging/dist/templates/winget
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,15 +22,24 @@ jobs:
       - name: Test the manifest in a clean Windows VM
         shell: pwsh
         run: |
-          $manifest = 'packaging/dist/templates/winget'
-          winget validate --manifest $manifest --disable-interactivity
+          winget --version
+          winget validate --manifest $env:MANIFEST --disable-interactivity
           if ($LASTEXITCODE) { throw 'Invalid manifest' }
           winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE) { throw 'Local manifest support unavailable' }
-          winget install --manifest $manifest --dependency-source winget --silent --disable-interactivity --accept-source-agreements
+      - name: Install using WinGet
+        timeout-minutes: 4
+        run: |
+          winget install --manifest $env:MANIFEST --dependency-source winget --silent --disable-interactivity --accept-source-agreements
           if ($LASTEXITCODE) { throw 'Install failed' }
+      - name: Verify the installed app
+        run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
           python packaging/dist/smoke-managed.py $exe 1.1.51
           if ($LASTEXITCODE) { throw 'Launch failed' }
-          winget uninstall --manifest $manifest --silent --disable-interactivity --accept-source-agreements
+      - name: Remove using WinGet
+        timeout-minutes: 3
+        run: |
+          $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
+          winget uninstall --manifest $env:MANIFEST --silent --disable-interactivity --accept-source-agreements
           if (($LASTEXITCODE -ne 0) -or (Test-Path -LiteralPath $exe)) { throw 'Uninstall failed' }
