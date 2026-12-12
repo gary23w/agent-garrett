@@ -25,11 +25,19 @@ jobs:
           persist-credentials: false
       - name: Prepare WinGet on a clean ARM runner
         if: matrix.os == 'windows-11-arm'
-        shell: pwsh
+        shell: powershell
         run: |
           if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
-            Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
-            Repair-WinGetPackageManager -AllUsers
+            $base = 'https://github.com/microsoft/winget-cli/releases/download/v1.30.320'
+            $app = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'
+            $deps = 'DesktopAppInstaller_Dependencies.zip'
+            Invoke-WebRequest -UseBasicParsing "$base/$app" -OutFile $app
+            Invoke-WebRequest -UseBasicParsing "$base/$deps" -OutFile $deps
+            if ((Get-FileHash $app).Hash -ne 'b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c') { throw 'App Installer digest mismatch' }
+            if ((Get-FileHash $deps).Hash -ne '30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0') { throw 'Dependency digest mismatch' }
+            Expand-Archive -LiteralPath $deps -DestinationPath dependencies
+            $packages = (Get-ChildItem -LiteralPath 'dependencies\arm64' -File -Filter '*.appx').FullName
+            Add-AppxPackage -Path $app -DependencyPath $packages
             "$env:LOCALAPPDATA\Microsoft\WindowsApps" >> $env:GITHUB_PATH
           }
       - name: Test the manifest in a clean Windows VM
