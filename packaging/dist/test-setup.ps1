@@ -17,6 +17,8 @@ foreach ($step in @('install', 'repair', 'reinstall')) {
     if ((& $exe --build-version) -ne $Version -or $LASTEXITCODE -ne 0) { throw "Wrong version after $step" }
     if (-not (Test-Path -LiteralPath $neuron) -or (Test-Path -LiteralPath "$base\veil-install.txt")) { throw "Invalid layout after $step" }
     if ($step -eq 'install') {
+        python "$PSScriptRoot/smoke-managed.py" $exe $Version
+        if ($LASTEXITCODE) { throw 'Installed app failed to launch' }
         New-Item -ItemType Directory -Path "$base\data" -Force | Out-Null
         Set-Content -LiteralPath $sentinel -Value $ok
     }
