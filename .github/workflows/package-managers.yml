@@ -19,6 +19,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
+      GIT_AUTHOR_NAME: Package test
+      GIT_AUTHOR_EMAIL: test@example.invalid
+      GIT_COMMITTER_NAME: Package test
+      GIT_COMMITTER_EMAIL: test@example.invalid
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
       HOMEBREW_NO_ENV_HINTS: "1"
@@ -69,8 +73,12 @@ jobs:
           foreach ($install in 1,2) {
             & $scoop install "$manifest"
             if (!(Test-Path "$app\bin\neuron.exe") -or (Test-Path "$app\veil-install.txt")) { throw 'Bad Scoop payload' }
-            $expected = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { '64bit' }
-            if ((Get-Content -LiteralPath "$app\install.json" -Raw | ConvertFrom-Json).architecture -ne $expected) { throw 'Architecture mismatch' }
+            $expected = if ($env:RUNNER_ARCH -eq 'ARM64') { 0xAA64 } else { 0x8664 }
+            foreach ($path in @("$app\garrett.exe", "$app\bin\neuron.exe")) {
+              $pe = [IO.File]::ReadAllBytes($path)
+              $machine = [BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe, 60) + 4)
+              if ($machine -ne $expected) { throw "Architecture mismatch in $path" }
+            }
             if ((& agent-garrett --build-version) -ne $version) { throw 'Scoop shim failed' }
             if ($install -eq 1) {
               'saved data' | Set-Content -LiteralPath $testData
