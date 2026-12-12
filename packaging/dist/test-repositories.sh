@@ -11,6 +11,8 @@ get_verified() {
 if command -v pacman >/dev/null; then
   pacman -Syu --noconfirm --needed python
   get_verified agent-garrett-linux.asc 526d046a6a3aeaa0b941f50b76fa3112274544527edeb7a701f6b1054ad435c3
+  # The official base container ships the Arch keyring without a local owner key.
+  pacman-key --init
   pacman-key --add agent-garrett-linux.asc
   pacman-key --lsign-key E6A21C1CF0EBAA4E35ED1F6912B6DBA030A69177
   cat >> /etc/pacman.conf <<'REPO'
