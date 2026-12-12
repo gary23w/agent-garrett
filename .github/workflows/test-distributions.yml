@@ -2,6 +2,10 @@ name: Test distribution packages
 on:
   workflow_dispatch:
     inputs:
+      repositories_only:
+        description: Check repository installs separately from local file installs
+        type: boolean
+        default: false
       rebuild_rpms:
         description: Build unsigned candidates from published tarballs for offline signing
         type: boolean
@@ -38,7 +42,7 @@ jobs:
           path: candidates/*
           if-no-files-found: error
   linux:
-    if: ${{ !inputs.rebuild_rpms }}
+    if: ${{ !inputs.rebuild_rpms && !inputs.repositories_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +113,7 @@ jobs:
             grep -qx preserved "$HOME/.local/share/garrett/data/test"
           done
   pacstall:
-    if: ${{ !inputs.rebuild_rpms }}
+    if: ${{ !inputs.rebuild_rpms && !inputs.repositories_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -128,3 +132,19 @@ jobs:
           python3 ../smoke-managed.py /usr/bin/agent-garrett 1.1.51
           pacstall -P -R agent-garrett-deb
           test ! -e /usr/bin/agent-garrett
+  repositories:
+    if: ${{ !inputs.rebuild_rpms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:bookworm-slim', 'fedora:latest', 'opensuse/tumbleweed:latest']
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify live repositories by package name
+        run: bash packaging/dist/test-repositories.sh
