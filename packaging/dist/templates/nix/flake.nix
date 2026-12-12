@@ -18,29 +18,31 @@
       packages = builtins.mapAttrs (system: source:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          package = pkgs.stdenv.mkDerivation rec {
+          payload = pkgs.stdenvNoCC.mkDerivation rec {
             pname = "agent-garrett";
             version = "1.1.51";
             src = pkgs.fetchurl {
               url = "https://github.com/gary23w/agent-garrett/releases/download/v${version}/agent-garrett-${version}-linux-${source.cpu}.tar.gz";
               inherit (source) sha256;
             };
-            nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.makeWrapper ];
-            buildInputs = with pkgs; [
-              stdenv.cc.cc.lib libGL libx11 libxcursor libxrandr libxi libxinerama
-              libxext libxfixes libxrender libxkbcommon libxxf86vm
-            ];
-            dontStrip = true;
+            # Keep the Zig executable byte-for-byte intact. Rewriting its dynamic
+            # interpreter with patchelf breaks startup on both architectures.
+            dontFixup = true;
             installPhase = ''
-              runHook preInstall
               mkdir -p $out
               cp -r bin lib share $out/
-              # Normalize Zig's nonsequential ELF segments before autoPatchelf runs.
-              objcopy --strip-debug "$out/lib/agent-garrett/garrett"
-              wrapProgram "$out/bin/agent-garrett" \
-                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.xdg-utils ]}" \
-                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath buildInputs}"
-              runHook postInstall
+            '';
+          };
+          package = pkgs.buildFHSEnv {
+            pname = "agent-garrett";
+            version = payload.version;
+            runScript = "${payload}/bin/agent-garrett";
+            targetPkgs = p: with p; [
+              coreutils xdg-utils stdenv.cc.cc.lib libGL libx11 libxcursor libxrandr
+              libxi libxinerama libxext libxfixes libxrender libxkbcommon libxxf86vm
+            ];
+            extraInstallCommands = ''
+              ln -s ${payload}/share "$out/share"
             '';
             meta = {
               description = "Desktop AI assistant for local tasks and hosted chat";
