@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   winget:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     env:
       MANIFEST: packaging/dist/templates/winget
@@ -27,33 +31,33 @@ jobs:
           if ($LASTEXITCODE) { throw 'Invalid manifest' }
           winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE) { throw 'Local manifest support unavailable' }
-      - name: Install using WinGet
-        timeout-minutes: 4
+      - name: Check the download via the manifest
         run: |
-          $env:TEMP = "$env:RUNNER_TEMP\winget-test"
-          $env:TMP = $env:TEMP
-          New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
-          $options = @('install','--manifest',$env:MANIFEST,'--dependency-source','winget','--silent','--disable-interactivity','--accept-source-agreements','--verbose-logs','--log',"$env:RUNNER_TEMP\agent-setup.log")
-          $test = Start-Process -FilePath winget.exe -ArgumentList $options -PassThru -WindowStyle Hidden -RedirectStandardOutput "$env:RUNNER_TEMP/winget-install.txt" -RedirectStandardError "$env:RUNNER_TEMP/winget-err.txt"
-          if (!$test.WaitForExit(65000)) {
-            Get-Content -LiteralPath "$env:RUNNER_TEMP/winget-install.txt","$env:RUNNER_TEMP/winget-err.txt" -Tail 8
-            Get-Process -Name '*Garrett*','*setup*','*winget*' -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,MainWindowTitle | Format-List | Out-String | Write-Host
-            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($test.Id) OR Name LIKE '%Garrett%'" | Select-Object Name,ProcessId,ParentProcessId,CommandLine | Format-List | Out-String | Write-Host
-            $diagnostics = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
-            if (Test-Path -LiteralPath $diagnostics) {
-              $log = Get-ChildItem -LiteralPath $diagnostics -File -Filter 'WinGet-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-              if ($log) { Get-Content -LiteralPath $log.FullName -Tail 15 }
-            }
-            if (Test-Path -LiteralPath "$env:RUNNER_TEMP\agent-setup.log") { Get-Content -LiteralPath "$env:RUNNER_TEMP\agent-setup.log" -Tail 18 }
-            throw 'Installer stalled on the test machine'
-          }
-          if ($test.ExitCode) { throw "Install failed with $($test.ExitCode)" }
+          $dest = Join-Path $env:RUNNER_TEMP 'packages'
+          winget download --manifest $env:MANIFEST --skip-dependencies --download-directory $dest --disable-interactivity --accept-source-agreements
+          if ($LASTEXITCODE) { throw 'Download failed' }
+          $file = @(Get-ChildItem -LiteralPath $dest -Filter '*.exe' -File)
+          if ($file.Count -ne 1) { throw 'Expected one installer' }
+          $cpu = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $digest = (Get-FileHash -LiteralPath $file[0].FullName).Hash
+          if (!(Select-String -LiteralPath 'packaging/dist/checksums.txt' -Pattern "^$digest  Agent-Garrett-1[.]1[.]51-windows-$cpu-setup[.]exe$" -Quiet)) { throw 'Wrong installer' }
+      # Server editions can display a modal dialog on untrusted local manifests.
+      # Use the Windows client for the end-to-end test. Both installers are
+      # independently tested in installers.yml.
+      - name: Install using WinGet
+        if: matrix.os == 'windows-11-arm'
+        timeout-minutes: 3
+        run: |
+          winget install --manifest $env:MANIFEST --dependency-source winget --silent --disable-interactivity --accept-source-agreements
+          if ($LASTEXITCODE) { throw 'Install failed' }
       - name: Verify the installed app
+        if: matrix.os == 'windows-11-arm'
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
           python packaging/dist/smoke-managed.py $exe 1.1.51
           if ($LASTEXITCODE) { throw 'Launch failed' }
       - name: Remove using WinGet
+        if: matrix.os == 'windows-11-arm'
         timeout-minutes: 3
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
