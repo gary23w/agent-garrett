@@ -31,8 +31,20 @@ jobs:
           path: neuron-db
           persist-credentials: false
       - uses: mlugg/setup-zig@v2
+        if: runner.os != 'Windows'
         with:
           version: 0.16.0
+      # Native Zig 0.16 crashes before it processes build.zig on Windows ARM.
+      # Run the x64 compiler through Windows emulation, targeting aarch64-windows.
+      - name: Prepare the pinned x64 Zig compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
+          Invoke-WebRequest 'https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e') { throw 'Zig checksum mismatch' }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.16.0' >> $env:GITHUB_PATH
       - uses: dtolnay/rust-toolchain@stable
       - name: Install desktop libraries
         if: runner.os == 'Linux'
@@ -64,7 +76,9 @@ jobs:
             file "$bundle/garrett" "$bundle/bin/neuron"
             python3 scripts/check-linux-glibc.py "$bundle/garrett" "$bundle/bin/neuron"
           fi
-          python3 scripts/smoke-release.py --bundle "$bundle.zip" --version "$version" --output .release-smoke/native
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" scripts/smoke-release.py --bundle "$bundle.zip" --version "$version" --output .release-smoke/native
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}-${{ matrix.arch }}
