@@ -13,9 +13,17 @@ jobs:
         include:
           - os: fedora:latest
             file: agent-garrett-1.1.51-1.x86_64.rpm
+          - os: fedora:latest
+            runner: ubuntu-24.04-arm
+            file: agent-garrett-1.1.51-1.aarch64.rpm
+          - os: opensuse/tumbleweed:latest
+            file: agent-garrett-1.1.51-1.x86_64.rpm
+          - os: opensuse/tumbleweed:latest
+            runner: ubuntu-24.04-arm
+            file: agent-garrett-1.1.51-1.aarch64.rpm
           - os: archlinux:base
             file: agent-garrett-bin-1.1.51-1-x86_64.pkg.tar.zst
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     container: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -28,7 +36,11 @@ jobs:
           PKG: ${{ matrix.file }}
         run: |
           set -euo pipefail
-          if [[ "$PKG" == *.rpm ]]; then
+          if command -v zypper > /dev/null; then
+            zypper --non-interactive install --no-recommends python3 curl gawk
+            install=(zypper --non-interactive install --no-recommends)
+            remove=(zypper --non-interactive remove agent-garrett)
+          elif [[ "$PKG" == *.rpm ]]; then
             dnf -y install python3
             install=(dnf -y install)
             remove=(dnf -y remove agent-garrett)
