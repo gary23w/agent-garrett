@@ -52,7 +52,9 @@ jobs:
         run: |
           $env:SCOOP = Join-Path $PWD 'test-scoop'
           $env:SCOOP_CONFIG = Join-Path $env:SCOOP 'config'
+          New-Item -ItemType Directory -Force -Path "$env:SCOOP\shims","$env:SCOOP\buckets","$env:SCOOP_CONFIG" | Out-Null
           $scoop = Join-Path $env:SCOOP 'apps/scoop/current/bin/scoop.ps1'
+          & $scoop config last_update (Get-Date).ToString('o')
           $env:PATH = "$env:SCOOP\shims;$env:PATH"
           $manifest = Resolve-Path packaging/dist/agent-garrett.json
           $version = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).version
