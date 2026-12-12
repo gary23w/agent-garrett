@@ -35,6 +35,8 @@
               runHook preInstall
               mkdir -p $out
               cp -r bin lib share $out/
+              # Normalize Zig's nonsequential ELF segments before autoPatchelf runs.
+              objcopy --strip-debug "$out/lib/agent-garrett/garrett"
               wrapProgram "$out/bin/agent-garrett" \
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.xdg-utils ]}" \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath buildInputs}"
