@@ -3,10 +3,11 @@ set -euo pipefail
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || exit 2
 release=https://github.com/gary23w/agent-garrett/releases/download/v1.1.51
 case "$1" in
-  staged) candidate=source; previous="$release/install.sh" ;;
-  live) candidate=https://agent.garrettstimpson.ca/install.sh; previous="$release/install-previous-v1.1.51.sh" ;;
+  staged) candidate=source ;;
+  live) candidate=https://agent.garrettstimpson.ca/install.sh ;;
   *) exit 2 ;;
 esac
+previous="$release/install-previous-v1.1.51.sh"
 export HOME="$RUNNER_TEMP/Website Install"
 export XDG_DATA_HOME="$HOME/.local/share"
 dir="$XDG_DATA_HOME/garrett"

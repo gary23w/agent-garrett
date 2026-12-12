@@ -2,12 +2,7 @@ param([Parameter(Mandatory)][ValidateSet('staged','live')][string]$Channel)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable hosted runner' }
 $release = 'https://github.com/gary23w/agent-garrett/releases/download/v1.1.51'
-$candidate = "$release/install-user.ps1"
-$previous = "$release/install.ps1"
-if ($Channel -eq 'live') {
-    $candidate = 'https://agent.garrettstimpson.ca/install.ps1'
-    $previous = "$release/install-previous-v1.1.51.ps1"
-}
+$previous = "$release/install-previous-v1.1.51.ps1"
 $location = Join-Path $env:LOCALAPPDATA 'Programs\Garrett'
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Garrett'
 $linkPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Agent Garrett.lnk'
@@ -24,8 +19,10 @@ if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') {
 $mark = Join-Path $location 'data\saved-history.txt'
 New-Item -ItemType Directory -Path "$location\data" -Force | Out-Null
 Set-Content -LiteralPath $mark -Value 'my history'
-$source = Invoke-RestMethod -UseBasicParsing -Uri $candidate
 $expected = [IO.File]::ReadAllText((Resolve-Path -LiteralPath 'scripts/install.ps1').Path)
+$source = if ($Channel -eq 'live') {
+    Invoke-RestMethod -UseBasicParsing -Uri 'https://agent.garrettstimpson.ca/install.ps1'
+} else { $expected }
 if ($source -isnot [string] -or $source -cne $expected) { throw 'Unexpected installer response' }
 # The published one-liner runs the script from memory, with no local script path or pinned version.
 Remove-Item -LiteralPath Env:GARRETT_VERSION
