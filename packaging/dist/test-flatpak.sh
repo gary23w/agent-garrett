@@ -12,6 +12,15 @@ if [ "${PUBLISHED:-false}" = true ]; then
     url=https://gary23w.github.io/agent-garrett-linux
     curl -fsSL --retry 3 "$url/agent-garrett.flatpakref" -o agent-garrett.flatpakref
     echo 'c61211e3e139ac8d236113d8b0e4a0ff4b2eb0dec192ca1b32164b095a40073e  agent-garrett.flatpakref' | sha256sum -c -
+    # Users who installed the original standalone bundle retain their sandbox data.
+    archive="$(basename "$bundle")"
+    curl -fsSL --retry 3 "https://github.com/gary23w/agent-garrett/releases/download/v$version/$archive" -o "$archive"
+    awk -v name="$archive" '$2 == name' packaging/dist/checksums.txt | sha256sum -c -
+    flatpak --user install -y --noninteractive --no-related --bundle "./$archive"
+    test "$(flatpak run "$id" --build-version)" = "$version"
+    echo saved > "$profile/bundle-profile"
+    flatpak --user uninstall --noninteractive -y "$id"
+    grep -qx saved "$profile/bundle-profile"
 fi
 for cycle in 1 2; do
     if [ "${PUBLISHED:-false}" = true ]; then
@@ -22,6 +31,8 @@ for cycle in 1 2; do
         fi
         test "$(flatpak --user info --show-origin "$id")" = agent-garrett
         flatpak --user update -y --noninteractive --no-related "$id"
+        grep -qx saved "$profile/bundle-profile"
+        echo 'PASS standalone bundle to signed repository'
     else
         flatpak --user install -y --noninteractive --no-related --bundle "$bundle"
     fi
