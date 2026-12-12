@@ -35,7 +35,10 @@ jobs:
             if ((Get-FileHash $deps).Hash -ne '30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0') { throw 'Dependency digest mismatch' }
             Expand-Archive -LiteralPath $deps -DestinationPath dependencies
             $packages = (Get-ChildItem -LiteralPath 'dependencies\arm64' -File -Filter '*.appx').FullName
-            Add-AppxPackage -Path $app -DependencyPath $packages
+            # The reusable Windows image runs Widgets with a shared framework
+            # open. Only the GitHub-hosted test VM may update that framework.
+            if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'A disposable hosted VM is required' }
+            Add-AppxPackage -Path $app -DependencyPath $packages -ForceApplicationShutdown
             "$env:LOCALAPPDATA\Microsoft\WindowsApps" >> $env:GITHUB_PATH
           }
       - name: Test the manifest in a clean Windows VM
