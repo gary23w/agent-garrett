@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       rebuild_rpms:
-        description: Build and test RPM candidates from the published tarballs
+        description: Build unsigned candidates from published tarballs for offline signing
         type: boolean
         default: false
 
@@ -38,8 +38,7 @@ jobs:
           path: candidates/*
           if-no-files-found: error
   linux:
-    needs: rpms
-    if: ${{ !cancelled() && (!inputs.rebuild_rpms || needs.rpms.result == 'success') }}
+    if: ${{ !inputs.rebuild_rpms }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,11 +62,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        if: inputs.rebuild_rpms && endsWith(matrix.file, '.rpm')
-        with:
-          name: rpm-candidates
-          path: candidates
       - name: Install and remove on a clean distribution
         shell: bash
         env:
@@ -87,24 +81,35 @@ jobs:
             install=(pacman -U --noconfirm)
             remove=(pacman -R --noconfirm agent-garrett-bin)
           fi
-          if [[ -f "candidates/$PKG" ]]; then
-            (cd candidates && sha256sum -c SHA256SUMS-rpm-v1.1.51-2.txt)
-            cp "candidates/$PKG" .
-          else
-            curl -fLsS --retry 3 -o "$PKG" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$PKG"
-            awk -v file="$PKG" '$2 == file' packaging/dist/checksums.txt | sha256sum -c -
+          fetch() {
+            curl -fLsS --retry 3 -o "$1" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$1"
+            awk -v file="$1" '$2 == file' packaging/dist/checksums.txt | sha256sum -c -
+          }
+          fetch "$PKG"
+          if [[ "$PKG" == *.rpm ]]; then
+            echo '526d046a6a3aeaa0b941f50b76fa3112274544527edeb7a701f6b1054ad435c3  docs/agent-garrett-linux.asc' | sha256sum -c -
+            rpm --import docs/agent-garrett-linux.asc
+            rpmkeys -Kv "$PKG"
           fi
           export HOME="$RUNNER_TEMP/test user"
           mkdir -p "$HOME/.local/share/garrett/data"
           echo preserved > "$HOME/.local/share/garrett/data/test"
+          if command -v dnf >/dev/null && [[ "$PKG" == *.rpm ]]; then
+            old="agent-garrett-1.1.51-1.$(uname -m).rpm"
+            fetch "$old"
+            dnf -y install "./$old"
+            test "$(rpm -q --queryformat '%{RELEASE}' agent-garrett)" = 1
+          fi
           for n in 1 2; do
             "${install[@]}" "./$PKG"
+            if [[ "$PKG" == *.rpm ]]; then test "$(rpm -q --queryformat '%{RELEASE}' agent-garrett)" = 2; fi
             python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.51
             "${remove[@]}"
             test ! -e /usr/bin/agent-garrett
             grep -qx preserved "$HOME/.local/share/garrett/data/test"
           done
   pacstall:
+    if: ${{ !inputs.rebuild_rpms }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
