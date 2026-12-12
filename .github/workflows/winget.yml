@@ -30,8 +30,14 @@ jobs:
       - name: Install using WinGet
         timeout-minutes: 4
         run: |
-          winget install --manifest $env:MANIFEST --dependency-source winget --silent --disable-interactivity --accept-source-agreements
-          if ($LASTEXITCODE) { throw 'Install failed' }
+          $options = @('install','--manifest',$env:MANIFEST,'--dependency-source','winget','--silent','--disable-interactivity','--accept-source-agreements','--log',"$env:RUNNER_TEMP\agent-setup.log")
+          $test = Start-Process -FilePath winget.exe -ArgumentList $options -PassThru -WindowStyle Hidden
+          if (!$test.WaitForExit(100000)) {
+            Get-Process -Name '*Garrett*','*setup*','*winget*' -ErrorAction SilentlyContinue | Select-Object ProcessName,MainWindowTitle
+            if (Test-Path -LiteralPath "$env:RUNNER_TEMP\agent-setup.log") { Get-Content -LiteralPath "$env:RUNNER_TEMP\agent-setup.log" -Tail 18 }
+            throw 'Installer stalled on the test machine'
+          }
+          if ($test.ExitCode) { throw "Install failed with $($test.ExitCode)" }
       - name: Verify the installed app
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
