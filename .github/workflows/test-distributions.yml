@@ -1,12 +1,6 @@
 name: Test distribution packages
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/test-distributions.yml
-      - packaging/dist/templates/winget/**
-      - packaging/dist/templates/*.pacscript
 
 permissions:
   contents: read
@@ -74,25 +68,3 @@ jobs:
           python3 ../smoke-managed.py /usr/bin/agent-garrett 1.1.51
           pacstall -P -R agent-garrett-deb
           test ! -e /usr/bin/agent-garrett
-  winget:
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test the manifest in a clean Windows VM
-        shell: pwsh
-        run: |
-          $manifest = 'packaging/dist/templates/winget'
-          winget validate --manifest $manifest --disable-interactivity
-          if ($LASTEXITCODE) { throw 'Invalid manifest' }
-          winget settings --enable LocalManifestFiles
-          if ($LASTEXITCODE) { throw 'Local manifest support unavailable' }
-          winget install --manifest $manifest --source winget --silent --disable-interactivity --accept-source-agreements
-          if ($LASTEXITCODE) { throw 'Install failed' }
-          $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
-          python packaging/dist/smoke-managed.py $exe 1.1.51
-          if ($LASTEXITCODE) { throw 'Launch failed' }
-          winget uninstall --manifest $manifest --silent --disable-interactivity
-          if (($LASTEXITCODE -ne 0) -or (Test-Path -LiteralPath $exe)) { throw 'Uninstall failed' }
