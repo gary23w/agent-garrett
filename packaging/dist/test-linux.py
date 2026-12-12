@@ -7,7 +7,6 @@ import platform
 import runpy
 import subprocess
 import tempfile
-import zipfile
 
 HERE = Path(__file__).resolve().parent
 check = runpy.run_path(str(HERE / "smoke-managed.py"))["check"]
@@ -15,11 +14,10 @@ cfg = json.loads((HERE / "linux.json").read_text())
 ver = cfg["version"]
 
 
-def compare_release(root, archive):
-    with zipfile.ZipFile(archive) as source:
-        for item in ["garrett", "bin/neuron", "LICENSE"]:
-            if (root / "lib/agent-garrett" / item).read_bytes() != source.read(archive.stem + "/" + item):
-                raise ValueError(f"{item} does not match the verified build")
+def compare_release(root, arch):
+    for item, digest in cfg[arch]["payload"].items():
+        if hashlib.sha256((root / "lib/agent-garrett" / item).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{item} does not match the verified build")
     if (root / "lib/agent-garrett/veil-install.txt").exists():
         raise ValueError("Self-update marker in managed package")
 
@@ -33,9 +31,6 @@ def test(args):
     pkg = dest / f"agent-garrett-bin-{ver}-1-{args.cpu}.pkg.tar.zst"
     tgz = dest / f"agent-garrett-{ver}-linux-{arch}.tar.gz"
     image = dest / f"Agent-Garrett-{ver}-{args.cpu}.AppImage"
-    archive = args.native / f"agent-garrett-v{ver}-linux-{arch}.zip"
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != cfg[arch]["app"]:
-        raise ValueError("Invalid input")
     with tempfile.TemporaryDirectory(prefix="Garrett installs ") as temp:
         temp = Path(temp)
         if args.legacy and native:
@@ -54,7 +49,7 @@ def test(args):
             else:
                 subprocess.run(["bsdtar", "-xf", file, "-C", path], check=True)
             prefix = path / ("agent-garrett" if file == tgz else "usr")
-            compare_release(prefix, archive)
+            compare_release(prefix, arch)
             if native:
                 check(file if file == image else prefix / "bin/agent-garrett", ver, temp)
             print("PASS", file.name, "native" if native else "payload only", flush=True)
@@ -64,6 +59,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("cpu", choices=["x86_64", "aarch64"])
     p.add_argument("packages", type=Path)
-    p.add_argument("native", type=Path)
     p.add_argument("--legacy", type=Path)
     test(p.parse_args())
