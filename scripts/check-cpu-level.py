@@ -10,17 +10,27 @@ fails when it finds:
 It is for the Zig-built veil binaries. A static scan cannot tell code a program only runs after checking
 the CPU from code it always runs: the Rust neuron engine (built for the baseline CPU) carries a few such
 run-time-selected instructions and would fail here.
+
+On macOS, x86-64 jump tables sit inside __text and the file lists them in LC_DATA_IN_CODE. A plain
+disassembly decodes their 32-bit offsets as instructions (0xfffe91c5 is the bytes c5 91 fe ff, which read
+as vpaddd), so lines inside those ranges are skipped.
 """
 import argparse
+import bisect
 import glob
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
-LINE = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")
+LINE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
+MH_MAGIC_64 = 0xFEEDFACF
+MH_OBJECT = 0x1
+LC_SEGMENT_64 = 0x19
+LC_DATA_IN_CODE = 0x29
 EVEX = re.compile(r"%zmm\d|%k[0-7]\b|%[xy]mm(?:1[6-9]|2\d|3[01])\b|\{1to\d+\}")
 PREFIXES = {"rep", "repe", "repz", "repne", "repnz", "lock", "data16", "data32", "addr32", "notrack", "bnd",
             "cs", "ds", "es", "fs", "gs", "ss", "{vex}", "{vex3}", "{evex}", "rex", "rex.w"}
@@ -59,8 +69,42 @@ def violation(level, mnemonic, operands):
     return None
 
 
+def data_in_code(path):
+    """Sorted [start, end) address ranges a thin 64-bit Mach-O marks as data inside its code; [] for anything else.
+
+    An object file gives each entry as an address; a linked file gives it as a file offset, which the
+    segment holding it turns into an address."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != MH_MAGIC_64:
+        return []
+    filetype, ncmds = struct.unpack_from("<II", raw, 12)
+    segments, entries, at = [], [], 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", raw, at)
+        if cmd == LC_SEGMENT_64:
+            vmaddr, _vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", raw, at + 24)
+            segments.append((fileoff, filesize, vmaddr))
+        elif cmd == LC_DATA_IN_CODE:
+            dataoff, datasize = struct.unpack_from("<II", raw, at + 8)
+            entries += [struct.unpack_from("<IH", raw, dataoff + i) for i in range(0, datasize, 8)]
+        at += size
+    ranges = []
+    for off, length in entries:
+        if filetype == MH_OBJECT:
+            ranges.append((off, off + length))
+            continue
+        for fileoff, filesize, vmaddr in segments:
+            if fileoff <= off < fileoff + filesize:
+                ranges.append((vmaddr + off - fileoff, vmaddr + off - fileoff + length))
+                break
+    return sorted(ranges)
+
+
 def scan(tool, level, path):
     """(instructions, {kind: count}, examples), or None when this tool cannot disassemble the file."""
+    data = data_in_code(path)
+    starts = [start for start, _ in data]
     proc = subprocess.Popen([tool, "-d", "--no-show-raw-insn", str(path)], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True, errors="replace")
     total = 0
@@ -70,7 +114,12 @@ def scan(tool, level, path):
         m = LINE.match(line)
         if not m:
             continue
-        words = (m.group(1) + " " + m.group(2)).split(None, 1)
+        if data:
+            addr = int(m.group(1), 16)
+            i = bisect.bisect_right(starts, addr) - 1
+            if i >= 0 and addr < data[i][1]:
+                continue
+        words = (m.group(2) + " " + m.group(3)).split(None, 1)
         while words and words[0].lower() in PREFIXES:
             words = words[1].split(None, 1) if len(words) > 1 else []
         if not words:
