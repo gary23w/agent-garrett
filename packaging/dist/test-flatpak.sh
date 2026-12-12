@@ -37,6 +37,9 @@ for cycle in 1 2; do
         flatpak --user install -y --noninteractive --no-related --bundle "$bundle"
     fi
     test "$(flatpak run "$id" --build-version)" = "$version"
+    dir="$(flatpak --user info --show-location "$id")/files"
+    cmp "packaging/dist/$id.metainfo.xml" "$dir/share/metainfo/$id.metainfo.xml"
+    test -s "$dir/share/app-info/icons/flatpak/64x64/$id.png"
     if [ "$cycle" -eq 1 ]; then
         echo kept > "$profile/reinstall-test"
         flatpak run --env=NL_PORT=18378 --env=NL_BIND=127.0.0.1 --env=NL_TUNNEL=0 "$id" --server-only >/dev/null 2>&1 &
