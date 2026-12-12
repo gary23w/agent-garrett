@@ -1,11 +1,7 @@
 name: Build Snap Store candidates
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/snap.yml
-      - packaging/dist/templates/snap/snap/snapcraft.yaml
+
 permissions:
   contents: read
 jobs:

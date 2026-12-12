@@ -20,7 +20,7 @@ grep -qx 1.1.51 "$RUNNER_TEMP/build-version"
 snap run agent-garrett --server-only &
 app=$!
 trap 'kill "$app" 2>/dev/null || true' EXIT
-for n in {1..45}; do
+for _ in {1..45}; do
   if curl -fs http://127.0.0.1:18764/api/v1/health > /dev/null; then break; fi
   kill -0 "$app"
   sleep 1

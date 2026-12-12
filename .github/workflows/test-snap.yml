@@ -6,11 +6,7 @@ on:
         description: Successful Snap build run ID
         type: string
         required: true
-  push:
-    branches: [codex/agent-garrett-packages]
-    paths:
-      - .github/workflows/test-snap.yml
-      - packaging/dist/test-snap.sh
+
 permissions:
   contents: read
   actions: read
@@ -30,7 +26,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           name: snap-${{ matrix.os }}
-          run-id: ${{ inputs.run || '48982350433' }}
+          run-id: ${{ inputs.run }}
           path: snap-candidate
       - name: Verify with snapd on a disposable runner
         run: bash packaging/dist/test-snap.sh snap-candidate/*.snap
