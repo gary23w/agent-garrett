@@ -30,10 +30,20 @@ jobs:
       - name: Install using WinGet
         timeout-minutes: 4
         run: |
-          $options = @('install','--manifest',$env:MANIFEST,'--dependency-source','winget','--silent','--disable-interactivity','--accept-source-agreements','--log',"$env:RUNNER_TEMP\agent-setup.log")
-          $test = Start-Process -FilePath winget.exe -ArgumentList $options -PassThru -WindowStyle Hidden
-          if (!$test.WaitForExit(100000)) {
-            Get-Process -Name '*Garrett*','*setup*','*winget*' -ErrorAction SilentlyContinue | Select-Object ProcessName,MainWindowTitle
+          $env:TEMP = "$env:RUNNER_TEMP\winget-test"
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+          $options = @('install','--manifest',$env:MANIFEST,'--dependency-source','winget','--silent','--disable-interactivity','--accept-source-agreements','--verbose-logs','--log',"$env:RUNNER_TEMP\agent-setup.log")
+          $test = Start-Process -FilePath winget.exe -ArgumentList $options -PassThru -WindowStyle Hidden -RedirectStandardOutput "$env:RUNNER_TEMP/winget-install.txt" -RedirectStandardError "$env:RUNNER_TEMP/winget-err.txt"
+          if (!$test.WaitForExit(65000)) {
+            Get-Content -LiteralPath "$env:RUNNER_TEMP/winget-install.txt","$env:RUNNER_TEMP/winget-err.txt" -Tail 8
+            Get-Process -Name '*Garrett*','*setup*','*winget*' -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,MainWindowTitle | Format-List | Out-String | Write-Host
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($test.Id) OR Name LIKE '%Garrett%'" | Select-Object Name,ProcessId,ParentProcessId,CommandLine | Format-List | Out-String | Write-Host
+            $diagnostics = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
+            if (Test-Path -LiteralPath $diagnostics) {
+              $log = Get-ChildItem -LiteralPath $diagnostics -File -Filter 'WinGet-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+              if ($log) { Get-Content -LiteralPath $log.FullName -Tail 15 }
+            }
             if (Test-Path -LiteralPath "$env:RUNNER_TEMP\agent-setup.log") { Get-Content -LiteralPath "$env:RUNNER_TEMP\agent-setup.log" -Tail 18 }
             throw 'Installer stalled on the test machine'
           }
