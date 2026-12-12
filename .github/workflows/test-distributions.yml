@@ -1,26 +1,59 @@
 name: Test distribution packages
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_rpms:
+        description: Build and test RPM candidates from the published tarballs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  rpms:
+    if: inputs.rebuild_rpms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package verified x64 and ARM64 tarballs
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -qy rpm
+          mkdir candidates
+          for arch in x86_64 arm64; do
+            file="agent-garrett-1.1.51-linux-$arch.tar.gz"
+            curl -fLsS --retry 3 -o "$file" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$file"
+            PYTHONPATH=packaging/dist python3 -c 'from pathlib import Path; import sys,linux; linux.rebuild_rpm(Path(sys.argv[1]),Path("candidates"),sys.argv[2])' "$file" "$arch"
+          done
+          cd candidates
+          sha256sum *.rpm | tee SHA256SUMS-rpm-v1.1.51-2.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-candidates
+          path: candidates/*
+          if-no-files-found: error
   linux:
+    needs: rpms
+    if: ${{ !cancelled() && (!inputs.rebuild_rpms || needs.rpms.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: fedora:latest
-            file: agent-garrett-1.1.51-1.x86_64.rpm
+            file: agent-garrett-1.1.51-2.x86_64.rpm
           - os: fedora:latest
             runner: ubuntu-24.04-arm
-            file: agent-garrett-1.1.51-1.aarch64.rpm
+            file: agent-garrett-1.1.51-2.aarch64.rpm
           - os: opensuse/tumbleweed:latest
-            file: agent-garrett-1.1.51-1.x86_64.rpm
+            file: agent-garrett-1.1.51-2.x86_64.rpm
           - os: opensuse/tumbleweed:latest
             runner: ubuntu-24.04-arm
-            file: agent-garrett-1.1.51-1.aarch64.rpm
+            file: agent-garrett-1.1.51-2.aarch64.rpm
           - os: archlinux:base
             file: agent-garrett-bin-1.1.51-1-x86_64.pkg.tar.zst
     runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
@@ -30,6 +63,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: inputs.rebuild_rpms && endsWith(matrix.file, '.rpm')
+        with:
+          name: rpm-candidates
+          path: candidates
       - name: Install and remove on a clean distribution
         shell: bash
         env:
@@ -49,8 +87,13 @@ jobs:
             install=(pacman -U --noconfirm)
             remove=(pacman -R --noconfirm agent-garrett-bin)
           fi
-          curl -fLsS --retry 3 -o "$PKG" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$PKG"
-          awk -v file="$PKG" '$2 == file' packaging/dist/checksums.txt | sha256sum -c -
+          if [[ -f "candidates/$PKG" ]]; then
+            (cd candidates && sha256sum -c SHA256SUMS-rpm-v1.1.51-2.txt)
+            cp "candidates/$PKG" .
+          else
+            curl -fLsS --retry 3 -o "$PKG" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/$PKG"
+            awk -v file="$PKG" '$2 == file' packaging/dist/checksums.txt | sha256sum -c -
+          fi
           export HOME="$RUNNER_TEMP/test user"
           mkdir -p "$HOME/.local/share/garrett/data"
           echo preserved > "$HOME/.local/share/garrett/data/test"
