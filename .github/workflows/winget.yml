@@ -31,8 +31,10 @@ jobs:
             $base = 'https://github.com/microsoft/winget-cli/releases/download/v1.30.320'
             $app = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'
             $deps = 'DesktopAppInstaller_Dependencies.zip'
-            Invoke-WebRequest -UseBasicParsing "$base/$app" -OutFile $app
-            Invoke-WebRequest -UseBasicParsing "$base/$deps" -OutFile $deps
+            curl.exe -fsSL --retry 3 "$base/$app" -o $app
+            if ($LASTEXITCODE) { throw 'App Installer download failed' }
+            curl.exe -fsSL --retry 3 "$base/$deps" -o $deps
+            if ($LASTEXITCODE) { throw 'Dependency download failed' }
             if ((Get-FileHash $app).Hash -ne 'b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c') { throw 'App Installer digest mismatch' }
             if ((Get-FileHash $deps).Hash -ne '30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0') { throw 'Dependency digest mismatch' }
             Expand-Archive -LiteralPath $deps -DestinationPath dependencies
