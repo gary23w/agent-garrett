@@ -1184,6 +1184,14 @@ pub const Chat = struct {
     //                            arms it on the Agent Garrett desk, which has no local engine to fall back to.
     mirror_live: bool = false, // the last mirrorServerConv saw "live":true — a turn is EXECUTING for that conv
     //                            right now (a scheduled run), so selecting it should ATTACH the live poller
+    // A message posted into a server turn that answered /control with live:false — it is past reading, but the desk
+    // has not rendered its {done} yet, so the send column is still on Stop and cmdSend refuses with "Busy". The input
+    // was already cleared, so that refusal dropped the words. They wait here instead and go out as an ordinary
+    // message the moment the turn is over (flushHeld). One slot: a second post joins the first.
+    held: [4096]u8 = undefined,
+    held_len: usize = 0,
+    held_conv: [64]u8 = undefined,
+    held_conv_len: usize = 0,
     // METRICS for a SERVER turn: the local recordMetric fires only on the LOCAL turn-settle path, so with the brain
     // server-side the Metrics tab went empty. These accumulate from the server frames (pumpServerChat) and record
     // one sample on {done}, exactly like a local turn — the same numbers, sourced from the backend's own stream.
@@ -1250,6 +1258,7 @@ pub const Chat = struct {
             self.pumpStream(dd);
             self.pumpServerChat(dd); // EVERY tick (10Hz), matching pumpStream, so a SERVER turn's streamed frames
             //                          type out smoothly. No-op unless sc_active.
+            self.flushHeld(dd); // a message the last turn could not read goes out once that turn has ended (`held`)
             self.pumpConsole(dd); // poll any in-flight micro-console command (never blocks the loop)
             self.pumpDelegated(dd); // poll any in-flight server-delegated tool (same non-blocking pattern)
             if (tick % 10 == 2) self.pumpBackground(dd); // ~1Hz: service BACKGROUND server turns' delegated tools
@@ -4697,13 +4706,57 @@ pub const Chat = struct {
             return;
         };
         if (!landed) {
-            // The turn is already over. Send it as an ordinary message rather than drop it on the floor.
+            // The turn is already over. Send it as an ordinary message rather than drop it on the floor - but not
+            // before this desk has rendered the turn's end: until then cmdSend refuses it as Busy.
+            if (self.sc_active) {
+                self.holdForAfterTurn(conv, txt);
+                return;
+            }
             self.cmdSend(dd, txt);
             return;
         }
         self.appendMsg(dd, .user, txt); // show the steer in the transcript
         self.setStatus("steer sent — the veil will fold it into the running turn");
         self.steerReachesDelegated(dd, conv, txt); // a waiting poll yields to it; "stop that" ends the task
+    }
+
+    /// Keep a message the running turn will not read, to send when it is over (see `held`).
+    fn holdForAfterTurn(self: *Chat, conv: []const u8, txt: []const u8) void {
+        if (conv.len == 0 or conv.len > self.held_conv.len) return;
+        if (self.held_len > 0 and !std.mem.eql(u8, self.held_conv[0..self.held_conv_len], conv)) {
+            self.store.pushNotif("Not sent", "an earlier message was waiting for another chat's reply; it was not sent", 3);
+            self.held_len = 0;
+        }
+        const sep: []const u8 = if (self.held_len > 0) "\n\n" else "";
+        if (self.held_len + sep.len + txt.len > self.held.len) {
+            self.store.pushNotif("Not sent", "too much text is already waiting for this reply to finish; send it after", 3);
+            return;
+        }
+        @memcpy(self.held[self.held_len..][0..sep.len], sep);
+        self.held_len += sep.len;
+        @memcpy(self.held[self.held_len..][0..txt.len], txt);
+        self.held_len += txt.len;
+        @memcpy(self.held_conv[0..conv.len], conv);
+        self.held_conv_len = conv.len;
+        self.store.pushNotif("Queued", "this reply is finishing; your message goes out as soon as it does", 1);
+        self.setStatus("this reply is finishing — your message goes out as soon as it does");
+    }
+
+    /// Send the held message once nothing is in flight any more. Called every tick; a no-op until then.
+    fn flushHeld(self: *Chat, dd: []const u8) void {
+        if (self.held_len == 0) return;
+        if (self.sc_active or self.turn != .idle or self.consoleAiBusy()) return; // cmdSend would refuse it
+        var buf: [4096]u8 = undefined;
+        const n = self.held_len;
+        @memcpy(buf[0..n], self.held[0..n]);
+        self.held_len = 0;
+        if (!self.isForeground(self.held_conv[0..self.held_conv_len])) {
+            // the user moved to another chat; cmdSend would put these words in the wrong one
+            var nb: [160]u8 = undefined;
+            self.store.pushNotif("Not sent", std.fmt.bufPrint(&nb, "you left that chat first: {s}", .{buf[0..@min(n, 100)]}) catch "you left that chat before its reply finished", 3);
+            return;
+        }
+        self.cmdSend(dd, buf[0..n]);
     }
 
     pub fn cmdSend(self: *Chat, dd: []const u8, text: []const u8) void {

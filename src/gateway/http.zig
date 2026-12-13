@@ -297,6 +297,13 @@ pub fn appendUnlock(io: std.Io, path: []const u8) void {
 }
 
 pub fn appendFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    _ = try appendFileAt(io, alloc, path, data);
+}
+
+/// appendFile, answering the byte offset `data` landed at. Exact, not a bound: the stat that picks the offset
+/// and the write are one step under the path's stripe, so no other append can land in between. A reader that
+/// takes the same stripe (appendLock) to measure the file sees this line either whole or not at all.
+pub fn appendFileAt(io: std.Io, alloc: std.mem.Allocator, path: []const u8, data: []const u8) !u64 {
     _ = alloc; // no scratch buffer needed for a positioned append
     const mtx = appendStripe(path);
     mtx.lockUncancelable(io);
@@ -315,6 +322,7 @@ pub fn appendFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, data: 
     const f = try dir.createFile(io, path, .{ .truncate = false }); // create if missing; open-at-0 without truncating if it exists
     defer f.close(io);
     try f.writePositionalAll(io, data, end);
+    return end;
 }
 
 pub fn jstr(gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), s: []const u8) !void {

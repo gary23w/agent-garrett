@@ -660,11 +660,13 @@ pub fn toolResult(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// server. This one asks "will these words be read" — about one line of one file. They differ only inside the
 /// window between an op landing and a turn snapshotting its cursor, where the true answers genuinely differ.
 ///
-/// WHAT THIS DOES NOT PROMISE. The offset is measured before the append, so a second writer's line landing in
-/// between makes the real offset larger than the one compared — that direction only UNDER-reports (a `false`
-/// for an op that would in fact be read), never the reverse. And an explicit `stop` ends its turn without the
-/// closing salvage drain, so a steer racing a stop can still be read and discarded. `live:true` means "a running
-/// turn is reading from a point at or before this line", not "the model will certainly see these words".
+/// A TURN THAT HAS STOPPED READING SAYS SO. The closing review, the summary fold and the teardown run after a
+/// turn's last drain; closeCtrl shuts its window once runTurn returns, and an op landing before that is handed to
+/// runTurnChain, which answers it with a follow-up turn before {done}. An op landing after it is answered `false`.
+///
+/// WHAT THIS DOES NOT PROMISE. A `stop` drained mid-turn consumes the whole tail it read, so a steer posted
+/// right behind it can still be read and dropped with it. `live:true` means "a running turn will read this line,
+/// or a follow-up turn on the same slot will answer it", not "the model will certainly act on these words".
 pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = requireUser(app, req, res) orelse return;
     const id = req.param("id") orelse return badReq(res, "no id");
@@ -690,20 +692,15 @@ pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }
     try line.appendSlice(app.gpa, "}\n");
 
-    // Where this line will land. Taken BEFORE the append (http.appendFile does not report the offset it wrote
-    // at) and therefore a LOWER BOUND on the real one: a concurrent writer's line can only push ours further
-    // out, which can only make a reading turn's cursor compare more favourably, never less. Absent file → 0,
-    // which is also the cursor a turn snapshots from an absent file, so a first op is not spuriously orphaned.
-    const at: usize = if (std.Io.Dir.cwd().statFile(app.io, path, .{})) |st|
-        (std.math.cast(usize, st.size) orelse 0)
+    // Where this line landed, exactly (appendFileAt picks the offset and writes under the file's append stripe).
+    // A failed append wrote nothing, so nothing can read it: say so, and the client keeps the words.
+    const at: usize = if (http.appendFileAt(app.io, app.gpa, path, line.items)) |off|
+        (std.math.cast(usize, off) orelse return res.json(.{ .ok = true, .live = false }, .{}))
     else |_|
-        0;
+        return res.json(.{ .ok = true, .live = false }, .{});
 
-    http.appendFile(app.io, app.gpa, path, line.items) catch {};
-
-    // Asked AFTER the append, and about THIS op rather than about the server: a turn that snapshots its cursor
-    // while we are writing lands at or past `at` and is reported honestly, in whichever direction is true. See
-    // the header for the two gaps that remain.
+    // Asked AFTER the append, and about THIS op rather than about the server. The turn opens and closes its window
+    // under the same stripe (openCtrl / closeCtrl), so the line is wholly inside or wholly outside it.
     try res.json(.{ .ok = true, .live = chat_engine.turnWillConsume(app.io, seg, at) }, .{});
 }
 

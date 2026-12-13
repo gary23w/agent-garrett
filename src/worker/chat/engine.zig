@@ -2976,13 +2976,13 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     ledgerLoad(app, conv_dir, &file_ledger);
 
     // ---- COOPERATIVE-STOP cursor: only control.jsonl ops written AFTER this byte offset count for THIS turn ----
-    const ctrl_cursor = controlLen(app, conv_dir);
+    // PUBLISHED in the same step, before any other work: /control answers "will this op be read?" by comparing
+    // the offset its line landed at against this number. Until it is published that endpoint reports "no", which
+    // is the truth — a cursor snapshotted later than an op is a cursor that skips it. openCtrl takes the snapshot
+    // and publishes it under the file's append stripe, so no op can land between the two.
+    const ctrl_cursor = openCtrl(app, conv, conv_dir);
     turn_ctrl_cursor = ctrl_cursor; // the retry waits read the same cursor (llmRetryAbort)
     defer turn_ctrl_cursor = null;
-    // PUBLISH it, immediately and before any other work: /control answers "will this op be read?" by comparing
-    // the offset its line landed at against this number. Until it is published that endpoint reports "no", which
-    // is the truth — a cursor snapshotted later than an op is a cursor that skips it.
-    publishCtrlCursor(app.io, conv, ctrl_cursor);
 
     // CLIENT-MODE: truncate the delegated-tool-results channel so this turn's scanToolChannel scan starts clean
     // (results are keyed by call id, but resetting keeps the file from growing across a long conversation).
@@ -3023,7 +3023,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     if (spilled != null) emitKV(app, conv_dir, "status", "text", "saved the pasted data to inbox/ in the workdir; working from the file");
 
     appendMsg(app, conv_dir, "user", user_text, "user", nowSecs(app.io));
-    emitUserRole(app, conv_dir, user_text); // {"kind":"message","role":"user","content":..}
+    // {"kind":"message","role":"user","content":..} - except on a follow-up turn (runTurnChain): its words were
+    // posted as a steer, which every client echoes itself when it posts one, and a folded steer emits no frame either
+    if (!turn_followup) emitUserRole(app, conv_dir, user_text);
 
     const environ = app.sup.parent_env orelse {
         emitKV(app, conv_dir, "error", "err", "server env unavailable");
@@ -4026,6 +4028,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     const afk_stuck_msg = std.fmt.bufPrint(&stuck_buf, AFK_STUCK_TMPL, .{goal_clip}) catch "You repeated the last step — try a DIFFERENT approach; recall_hive / web_search the actual blocker first.";
     if (armed and !goal_on) emitKV(app, conv_dir, "status", "text", if (afk) "auto-loop (afk): driving toward the goal" else "auto-loop: driving toward the goal");
     var steer_cursor = ctrl_cursor; // moving cursor over control.jsonl for stop + mid-turn steer messages
+    // On every exit from here: how far the drains got. What lies past it — a steer posted after the last drain,
+    // during the closing review or the summary fold — is settled by runTurnChain (takeUnreadSteers), not lost.
+    defer publishCtrlRead(app.io, conv, steer_cursor);
     // SCHEDULED-RUN TOOL BUDGET: an unattended auto-loop turn with a thorough model has an unbounded research
     // appetite — a live run burned 107 web calls (the repeat guard blocks exact duplicates, but the model just
     // VARIES the query) and was still "verifying" at the 10-minute mark, long after its deliverable was
@@ -4313,7 +4318,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 // the inference failed — the helper emitted {kind:error}; ALSO emit {kind:done} so the desk
                 // poller disarms + clears busy instead of hanging forever.
                 planStepInterrupted(app, conv_dir, plan, task_idx);
-                salvageSteers(app, conv_dir, &steer_cursor); // an errored turn must not eat a pending steer
+                // (a steer still unread here is not eaten: runTurnChain settles it once this turn returns)
                 // Keep what the model had already said this turn: it was streamed to the user, and a failure
                 // (a spent allowance, a provider fault) must not take it back. Same commit as a stopped turn.
                 {
@@ -4359,7 +4364,6 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                     // though: hand it to a new turn with a fresh budget, a minute from now, instead of letting it die.
                     if (may_handoff and !stopRequestedSince(app, conv_dir, steer_cursor))
                         _ = autoLoopHandoff(app, uid, conv, conv_dir, goal_text, user_text, BUDGET_RESUME_STEP, loop_mod.MIN_S, handoff_tier, .budget, trio, fast);
-                    salvageSteers(app, conv_dir, &steer_cursor);
                     gpa.free(inner.content);
                     gpa.free(inner.engine_note);
                     finishTurn(app, conv_dir, usage_t0);
@@ -4370,7 +4374,6 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 if (inner.declined) {
                     appendMsg(app, conv_dir, "system", DECLINED_END_NOTE, "engine", nowSecs(app.io));
                     emitEngineNote(app, conv_dir, DECLINED_END_NOTE);
-                    salvageSteers(app, conv_dir, &steer_cursor);
                     gpa.free(inner.content);
                     gpa.free(inner.engine_note);
                     finishTurn(app, conv_dir, usage_t0);
@@ -4773,8 +4776,8 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             planStepInterrupted(app, conv_dir, plan, task_idx);
             endEmptyReply(app, conv_dir, &ctx, mem_scope, uid, conv, sched_task, empty_end);
             // An empty-reply end must not eat a pending steer - a stopped one included: no drain has read the
-            // control file since the last inference, so a steer posted ahead of the Stop is still unread.
-            salvageSteers(app, conv_dir, &steer_cursor);
+            // control file since the last inference, so a steer posted ahead of the Stop is still unread. It is
+            // left unread here on purpose: runTurnChain settles it (kept, when a Stop came after it).
             finishTurn(app, conv_dir, usage_t0);
             return;
         }
@@ -4998,7 +5001,6 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // turn; a refused handoff ends the turn too (the note says why), as an idle loop would have.
         if (may_handoff) if (loop_mod.parseWait(trimmed)) |w| {
             _ = autoLoopHandoff(app, uid, conv, conv_dir, goal_text, user_text, w.step, w.secs, handoff_tier, .wait, trio, fast);
-            salvageSteers(app, conv_dir, &steer_cursor);
             finishTurn(app, conv_dir, usage_t0);
             return;
         };
@@ -5257,17 +5259,18 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             stopped = stopRequestedSince(app, conv_dir, steer_cursor); // a Stop that landed during the rescue
         }
         endEmptyReply(app, conv_dir, &ctx, mem_scope, uid, conv, sched_task, emptyReplyEnd(stopped));
-        salvageSteers(app, conv_dir, &steer_cursor);
         finishTurn(app, conv_dir, usage_t0);
         return;
     }
 
     // The drive loop ended (plan complete / DONE / repeat / step cap / an OOM append) — every settled answer is
     // already durable. A plan run gets a closing summary (all done, or paused at N/M — say "continue" to resume).
-    // LAST-CALL STEER SALVAGE: a steer that landed during the final settle (after the last drain point) would
-    // otherwise be dropped forever — the next turn re-snapshots the control cursor past it. Drain once more:
-    // drainChatControl persists each pending steer as a durable user message, so the NEXT turn replays it.
-    salvageSteers(app, conv_dir, &steer_cursor);
+    // NO STEER SALVAGE HERE ANY MORE. A steer that landed after the last drain used to be drained once more at
+    // this point and written into the history "to lead the next turn" - and then nothing answered it until the
+    // user sent something else. Everything below (the closing review, the lesson, the summary fold) also ran
+    // after that drain while /control still told the client "a turn will read this", so a message sent while the
+    // answer was being reviewed was read by nobody at all. Both now stay unread until runTurn returns, and
+    // runTurnChain answers them with a follow-up turn on the same slot (takeUnreadSteers).
     // NOT IN AFK. This writes a role:"assistant" end-state claim into the durable transcript — "Plan complete
     // — worked all N subtasks." or "Worked D of N planned subtasks this turn. Say \"continue\" to do the rest."
     // In afk there is no turn the user sees and no user to say continue, and the desk's re-arm posts directly
@@ -5438,6 +5441,13 @@ var active_uids: [MAX_ACTIVE_TURNS]u64 = [_]u64{0} ** MAX_ACTIVE_TURNS;
 /// not snapshotted its cursor yet. Published under the SAME mutex as the slot itself so a reader can compare
 /// "where the turn began reading" against "where my op landed" without a torn view. See turnWillConsume.
 var active_ctrl: [MAX_ACTIVE_TURNS]?usize = [_]?usize{null} ** MAX_ACTIVE_TURNS;
+/// Where each live turn STOPPED reading control.jsonl, or null while it is still reading. closeCtrl sets it once
+/// runTurn has returned: the critique, the summary fold and the teardown all run after the turn's last drain, and
+/// an op landing in that stretch used to be told "a turn will read this" and then be read by nobody.
+var active_end: [MAX_ACTIVE_TURNS]?usize = [_]?usize{null} ** MAX_ACTIVE_TURNS;
+/// How far each live turn has DRAINED control.jsonl: its starting cursor, then wherever runTurn's drains left it
+/// (publishCtrlRead, as runTurn returns). The bytes from here to active_end are what the turn never read.
+var active_read: [MAX_ACTIVE_TURNS]usize = [_]usize{0} ** MAX_ACTIVE_TURNS;
 
 /// Claim the single in-flight slot for `conv`, on behalf of `uid`. One pass over the table answers all
 /// three questions (is this conv running, how many does this user hold, is there a free slot), so the
@@ -5462,6 +5472,8 @@ pub fn beginTurn(io: std.Io, conv: []const u8, uid: u64) TurnDenied {
     active_lens[slot] = conv.len;
     active_uids[slot] = uid;
     active_ctrl[slot] = null; // claimed, but this turn has not decided where it starts reading control.jsonl yet
+    active_end[slot] = null;
+    active_read[slot] = 0;
     return .ok;
 }
 
@@ -5476,9 +5488,72 @@ pub fn publishCtrlCursor(io: std.Io, conv: []const u8, cursor: usize) void {
     for (0..MAX_ACTIVE_TURNS) |i| {
         if (active_lens[i] == conv.len and std.mem.eql(u8, active_convs[i][0..active_lens[i]], conv)) {
             active_ctrl[i] = cursor;
+            active_end[i] = null; // reading again: a follow-up turn on the same slot reopens what closeCtrl shut
+            active_read[i] = cursor;
             return;
         }
     }
+}
+
+/// Open this turn's control window: snapshot where control.jsonl ends and publish it as the turn's starting
+/// cursor, as ONE step under the file's append stripe (http.appendLock), which every append to it also takes. An
+/// op therefore lands wholly before the snapshot (behind the cursor: never read, and /control says so) or wholly
+/// after it (read, and /control says that), never in a gap where the answer and the turn disagree.
+fn openCtrl(app: *App, conv: []const u8, conv_dir: []const u8) usize {
+    const path = std.fmt.allocPrint(app.gpa, "{s}/control.jsonl", .{conv_dir}) catch {
+        const c = controlLen(app, conv_dir);
+        publishCtrlCursor(app.io, conv, c);
+        return c;
+    };
+    defer app.gpa.free(path);
+    http.appendLock(app.io, path);
+    defer http.appendUnlock(app.io, path);
+    const c = controlLen(app, conv_dir); // a stat, never an append: safe under the stripe (it is not reentrant)
+    publishCtrlCursor(app.io, conv, c);
+    return c;
+}
+
+/// Record how far this turn has drained control.jsonl. runTurn calls it as it returns, from whichever path; the
+/// bytes past it are the ones it never read. A closed window is left alone (closeCtrl has already settled it).
+fn publishCtrlRead(io: std.Io, conv: []const u8, read: usize) void {
+    if (conv.len == 0 or conv.len > 64) return;
+    turn_mtx.lockUncancelable(io);
+    defer turn_mtx.unlock(io);
+    for (0..MAX_ACTIVE_TURNS) |i| {
+        if (active_lens[i] == conv.len and std.mem.eql(u8, active_convs[i][0..active_lens[i]], conv)) {
+            if (active_end[i] == null and active_ctrl[i] != null) active_read[i] = @max(active_read[i], read);
+            return;
+        }
+    }
+}
+
+/// The span of control.jsonl a finished turn never read: [from, to).
+const CtrlSpan = struct { from: usize, to: usize };
+
+/// The turn is done with control.jsonl (runTurn has returned). Under the file's append stripe, as openCtrl:
+/// measure where the file ends, close the slot's window there, and hand back the span from the turn's last drain
+/// to that end. From here /control answers "not read" for any new op, until a follow-up turn opens the window
+/// again. null = there is nothing to settle: no slot, a turn that never opened its window, or one already closed
+/// and not reopened since (a second close must not hand the same span out twice).
+fn closeCtrl(app: *App, conv: []const u8, conv_dir: []const u8) ?CtrlSpan {
+    if (conv.len == 0 or conv.len > 64) return null;
+    const path = std.fmt.allocPrint(app.gpa, "{s}/control.jsonl", .{conv_dir}) catch return null;
+    defer app.gpa.free(path);
+    http.appendLock(app.io, path);
+    defer http.appendUnlock(app.io, path);
+    const end = controlLen(app, conv_dir);
+    turn_mtx.lockUncancelable(app.io);
+    defer turn_mtx.unlock(app.io);
+    for (0..MAX_ACTIVE_TURNS) |i| {
+        if (active_lens[i] == conv.len and std.mem.eql(u8, active_convs[i][0..active_lens[i]], conv)) {
+            if (active_ctrl[i] == null or active_end[i] != null) return null;
+            const from = active_read[i];
+            active_end[i] = end;
+            active_read[i] = @max(from, end); // settled: whatever the caller does with the span, it is not handed out again
+            return .{ .from = from, .to = end };
+        }
+    }
+    return null;
 }
 
 /// Will the turn running for `conv` actually READ a control op that landed at byte offset `at`?
@@ -5493,18 +5568,22 @@ pub fn publishCtrlCursor(io: std.Io, conv: []const u8, cursor: usize) void {
 ///                                            `at` was already on disk, so it will land past the op.
 ///   * cursor published as C                → C <= at. drainChatControl reads from C forward, so an op at or
 ///                                            after C is inside every tail it reads.
+///   * window closed at E (closeCtrl)       → also at < E. runTurn has returned; an op before E is in the span
+///                                            closeCtrl handed to turnThread, an op at or past E is nobody's.
 ///
-/// The one-directional guarantee is deliberate: a caller passing an `at` measured BEFORE its own append can only
-/// UNDER-report (another writer's line may have landed in between, pushing the real offset higher — still >= C),
-/// never claim an op will be read when it will not. Remaining honest gap: an explicit `stop` ends its turn
-/// WITHOUT the closing salvage drain, so a steer racing a stop can still be consumed-as-read and discarded.
+/// `at` is the EXACT offset the op landed at (http.appendFileAt), and openCtrl/closeCtrl measure the file under the
+/// same append stripe, so each answer is about one line that is wholly inside or wholly outside the window.
+/// Remaining honest gap: a `stop` drained mid-turn consumes the whole tail it read, so a steer posted after that
+/// Stop but read in the same tail is dropped with it.
 pub fn turnWillConsume(io: std.Io, conv: []const u8, at: usize) bool {
     if (conv.len == 0 or conv.len > 64) return false;
     turn_mtx.lockUncancelable(io);
     defer turn_mtx.unlock(io);
     for (0..MAX_ACTIVE_TURNS) |i| {
-        if (active_lens[i] == conv.len and std.mem.eql(u8, active_convs[i][0..active_lens[i]], conv))
-            return (active_ctrl[i] orelse return false) <= at;
+        if (active_lens[i] == conv.len and std.mem.eql(u8, active_convs[i][0..active_lens[i]], conv)) {
+            if ((active_ctrl[i] orelse return false) > at) return false;
+            return if (active_end[i]) |e| at < e else true;
+        }
     }
     return false;
 }
@@ -7400,6 +7479,8 @@ pub fn endTurn(io: std.Io, conv: []const u8) void {
             active_lens[i] = 0;
             active_uids[i] = 0; // or the freed slot keeps counting against its owner's share forever
             active_ctrl[i] = null; // and a stale cursor must not answer for the NEXT turn that takes this slot
+            active_end[i] = null;
+            active_read[i] = 0;
             return;
         }
     }
@@ -7825,13 +7906,40 @@ pub const TurnArgs = struct {
     clef: ?bool,
 };
 
+/// Set by runTurnChain for the length of a follow-up turn (one answering words a finished turn never read), on the
+/// turn's own thread. runTurn reads it once, to skip the user-message frame those words already had as a steer.
+threadlocal var turn_followup: bool = false;
+
+/// A conversation's turn as its slot sees it, from the claim (the caller's beginTurn) to the release: runTurn;
+/// then, for as long as the user keeps writing into a turn that is finishing, a follow-up turn for the words it never
+/// read (takeUnreadSteers; bounded by unreadSteerPolicy); then the release, and {done} once, after the last of
+/// them. The slot stays held throughout, so no other turn can start in between, and a client that posted into the
+/// tail end of a reply sees the answer to it arrive as part of that reply instead of its words vanishing.
+fn runTurnChain(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, text: []const u8, loop: u8, tool_client: bool, image_b64: []const u8, fast: bool, trace: bool, garrett_req: bool, tool_map_req: ?bool, clef_req: ?bool) void {
+    // A chain can run nested on a turn's own thread (spawnTurn's inline fallback, reached from a tool): its first
+    // turn is no follow-up, whatever the outer one is, and the outer one's flag comes back when it ends.
+    const outer_followup = turn_followup;
+    defer turn_followup = outer_followup;
+    turn_followup = false;
+    runTurn(app, uid, conv, trio, text, loop, tool_client, image_b64, fast, trace, garrett_req, tool_map_req, clef_req);
+    var followups: u8 = 0;
+    while (takeUnreadSteers(app, uid, conv, followups)) |said| {
+        defer app.gpa.free(said);
+        followups +|= 1;
+        // the same posture as the turn it follows; no image (a control op carries text only)
+        turn_followup = true;
+        defer turn_followup = false;
+        runTurn(app, uid, conv, trio, said, loop, tool_client, "", fast, trace, garrett_req, tool_map_req, clef_req);
+    }
+    endTurn(app.io, conv); // release the per-conv turn lock (before the caller frees whatever `conv` points into)
+    signalDone(app, uid, conv); // ...and only now is the turn genuinely over for the client
+    if (llm.isLocal(trio.coding.base_url)) releaseLocal(app.io); // release the machine-sized local slot (admission keys on the coding/base model)
+}
+
 /// Detached-thread entry: run the whole turn, then free the owned args. Any failure inside runTurn is already
 /// caught + surfaced as an event, so this thread returns cleanly (never propagates an error that could abort it).
 fn turnThread(args: *TurnArgs) void {
-    runTurn(args.app, args.uid, args.conv, args.trio, args.text, args.loop, args.tool_client, args.image_b64, args.fast, args.trace, args.garrett, args.tool_map, args.clef);
-    endTurn(args.app.io, args.conv); // release the per-conv turn lock (before freeing the blob `conv` points into)
-    signalDone(args.app, args.uid, args.conv); // ...and only now is the turn genuinely over for the client
-    if (llm.isLocal(args.trio.coding.base_url)) releaseLocal(args.app.io); // release the machine-sized local slot (admission keys on the coding/base model)
+    runTurnChain(args.app, args.uid, args.conv, args.trio, args.text, args.loop, args.tool_client, args.image_b64, args.fast, args.trace, args.garrett, args.tool_map, args.clef);
     const gpa = args.app.gpa;
     gpa.free(args.blob);
     gpa.destroy(args);
@@ -7857,18 +7965,12 @@ pub fn spawnTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, text: [
     // must release it. The detached/inline turnThread paths release in turnThread; the two alloc-failure inline
     // paths run the turn directly, so they release explicitly. Local-slot release keys on the coding/base model.
     const args = gpa.create(TurnArgs) catch {
-        runTurn(app, uid, conv, trio, text, loop, tool_client, image_b64, fast, trace, garrett_req, tool_map_req, clef_req);
-        endTurn(app.io, conv);
-        signalDone(app, uid, conv);
-        if (llm.isLocal(c.base_url)) releaseLocal(app.io);
+        runTurnChain(app, uid, conv, trio, text, loop, tool_client, image_b64, fast, trace, garrett_req, tool_map_req, clef_req);
         return;
     };
     const blob = gpa.alloc(u8, total) catch {
         gpa.destroy(args);
-        runTurn(app, uid, conv, trio, text, loop, tool_client, image_b64, fast, trace, garrett_req, tool_map_req, clef_req);
-        endTurn(app.io, conv);
-        signalDone(app, uid, conv);
-        if (llm.isLocal(c.base_url)) releaseLocal(app.io);
+        runTurnChain(app, uid, conv, trio, text, loop, tool_client, image_b64, fast, trace, garrett_req, tool_map_req, clef_req);
         return;
     };
     var o: usize = 0;
@@ -10968,7 +11070,7 @@ fn familyUnframed(text: []const u8) []const u8 {
 
 /// One sub-chat turn's part in its done record (NL_FAMILY_MSG): the answer it settles on, taken where the engine
 /// commits each answer (never read back from messages.jsonl, whose last row can be a plan's closing note, a critique
-/// note or a salvaged steer), and where its events began. runTurn hands it on when it returns (end), before the turn's
+/// note or a steer kept for the next turn), and where its events began. runTurn hands it on when it returns (end), before the turn's
 /// slot is released; the done record takes it (familyAfterTurn).
 const FamilyTurn = struct {
     on: bool = false,
@@ -11106,14 +11208,13 @@ fn messageSubchatTool(app: *App, uid: u64, ctx: *tools.ToolCtx, conv: []const u8
             // a running turn folds a steer op in at its next step (drainChatControl), as it does a user's steer
             const cpath = std.fmt.allocPrint(gpa, "{s}/control.jsonl", .{bdir}) catch break :blk "queued";
             defer gpa.free(cpath);
-            const at: usize = if (std.Io.Dir.cwd().statFile(app.io, cpath, .{})) |st| (std.math.cast(usize, st.size) orelse 0) else |_| 0;
             var line: std.ArrayListUnmanaged(u8) = .empty;
             defer line.deinit(gpa);
             line.appendSlice(gpa, "{\"op\":\"steer\",\"text\":") catch break :blk "queued";
             http.jstr(gpa, &line, framed) catch break :blk "queued";
             line.appendSlice(gpa, "}\n") catch break :blk "queued";
-            http.appendFile(app.io, gpa, cpath, line.items) catch break :blk "queued";
-            break :blk if (turnWillConsume(app.io, bid, at)) "live" else "queued";
+            const at = http.appendFileAt(app.io, gpa, cpath, line.items) catch break :blk "queued"; // the exact offset it landed at
+            break :blk if (turnWillConsume(app.io, bid, std.math.cast(usize, at) orelse break :blk "queued")) "live" else "queued";
         }
         break :blk if (familyWake(app, uid, bid, trio, framed)) "woken" else "queued";
     };
@@ -15561,12 +15662,19 @@ fn controlLen(app: *App, conv_dir: []const u8) usize {
 /// The bytes of control.jsonl past `cursor` (gpa-owned; null = nothing new / unreadable). POSITIONAL tail read,
 /// mirroring convEvents — never the whole file.
 fn readControlTail(app: *App, conv_dir: []const u8, cursor: usize) ?[]u8 {
+    return readControlSpan(app, conv_dir, cursor, null);
+}
+
+/// The bytes of control.jsonl in [from, to) — to EOF when `to` is null — capped at 1 MiB like every tail read.
+fn readControlSpan(app: *App, conv_dir: []const u8, from: usize, to: ?usize) ?[]u8 {
     const gpa = app.gpa;
+    const cursor = from;
     const path = std.fmt.allocPrint(gpa, "{s}/control.jsonl", .{conv_dir}) catch return null;
     defer gpa.free(path);
     const f = std.Io.Dir.cwd().openFile(app.io, path, .{}) catch return null;
     defer f.close(app.io);
-    const size: usize = std.math.cast(usize, f.length(app.io) catch 0) orelse 0;
+    const len: usize = std.math.cast(usize, f.length(app.io) catch 0) orelse 0;
+    const size = if (to) |t| @min(t, len) else len;
     if (size <= cursor) return null;
     const want = @min(size - cursor, 1 << 20);
     const buf = gpa.alloc(u8, want) catch return null;
@@ -16144,14 +16252,77 @@ fn stripDanglingMemoryIntro(text: []const u8) []const u8 {
     return std.mem.trimEnd(u8, if (nl) |i| text[0..i] else "", " \r\n\t*_#>`-");
 }
 
-/// One last control drain that persists any still-unconsumed steer as a durable user message (drainChatControl
-/// does the persisting). The scratch fragments are discarded — no inference follows; the NEXT turn's history
-/// replay carries the text instead. Called on every turn-completion path that isn't an explicit user stop.
-fn salvageSteers(app: *App, conv_dir: []const u8, cursor: *usize) void {
-    var scratch: std.ArrayListUnmanaged(u8) = .empty;
-    defer scratch.deinit(app.gpa);
-    if (drainChatControl(app, conv_dir, cursor, &scratch) == .none and scratch.items.len > 0)
-        emitKV(app, conv_dir, "status", "text", "steer noted — it will lead the next turn");
+/// The steer/say texts in a span of control.jsonl a turn never read, in order. `overtaken` counts the ones a
+/// later `stop` in the same span came after: the user said them and then stopped, so they are not asked for again.
+const Unread = struct {
+    said: std.ArrayListUnmanaged([]u8) = .empty,
+    overtaken: usize = 0,
+
+    fn deinit(u: *Unread, gpa: std.mem.Allocator) void {
+        for (u.said.items) |s| gpa.free(s);
+        u.said.deinit(gpa);
+    }
+};
+
+fn readUnread(gpa: std.mem.Allocator, span: []const u8) Unread {
+    var u: Unread = .{};
+    var it = std.mem.splitScalar(u8, span, '\n');
+    while (it.next()) |raw| {
+        const ln = std.mem.trim(u8, raw, " \r\t");
+        if (ln.len == 0) continue;
+        const C = struct { op: []const u8 = "", text: []const u8 = "" };
+        const p = std.json.parseFromSlice(C, gpa, ln, .{ .ignore_unknown_fields = true }) catch continue;
+        defer p.deinit();
+        if (std.mem.eql(u8, p.value.op, "stop")) {
+            u.overtaken = u.said.items.len;
+            continue;
+        }
+        if (!std.mem.eql(u8, p.value.op, "steer") and !std.mem.eql(u8, p.value.op, "say")) continue;
+        if (std.mem.trim(u8, p.value.text, " \r\n\t").len == 0) continue;
+        const d = gpa.dupe(u8, p.value.text) catch continue;
+        u.said.append(gpa, d) catch gpa.free(d);
+    }
+    return u;
+}
+
+/// How many follow-up turns one slot may run back to back for words the user kept sending into finishing turns.
+const UNREAD_FOLLOWUP_MAX: u8 = 3;
+
+/// What becomes of a message the user sent into a turn that finished without reading it: `answer` runs a follow-up
+/// turn for it now, on the same slot, before {done}; `keep` writes it into the history, where it leads the next
+/// turn the user starts. `followups` = follow-up turns this slot has already run; `scheduled` = a scheduled task's
+/// run, which has no one watching it live.
+fn unreadSteerPolicy(followups: u8, scheduled: bool) enum { answer, keep } {
+    // A scheduled run keeps what it was before: a follow-up there would be recorded as the task's own run (its
+    // outcome, its lesson), and nobody is watching it for an answer.
+    if (scheduled) return .keep;
+    // Past the cap, the words still reach the model, as the history the next turn reads.
+    return if (followups < UNREAD_FOLLOWUP_MAX) .answer else .keep;
+}
+
+/// After runTurn returns: close the turn's control window (closeCtrl) and settle what it never read. Texts a Stop
+/// overtook, and all of them when the policy says keep, become user messages in the history - what the old closing
+/// salvage did for every late steer. The rest come back joined by a blank line, for runTurnChain to answer with a
+/// follow-up turn, which records them as its own user message. gpa-owned; null = nothing to answer.
+fn takeUnreadSteers(app: *App, uid: u64, conv: []const u8, followups: u8) ?[]u8 {
+    const gpa = app.gpa;
+    const conv_dir = std.fmt.allocPrint(gpa, "{s}/u{d}/_chat/convs/{s}", .{ app.data, uid, conv }) catch return null;
+    defer gpa.free(conv_dir);
+    const span = closeCtrl(app, conv, conv_dir) orelse return null;
+    if (span.to <= span.from) return null;
+    const bytes = readControlSpan(app, conv_dir, span.from, span.to) orelse return null;
+    defer gpa.free(bytes);
+    var u = readUnread(gpa, bytes);
+    defer u.deinit(gpa);
+    const answer_from: usize = if (unreadSteerPolicy(followups, schedTaskOf(conv) != null) == .keep) u.said.items.len else u.overtaken;
+    for (u.said.items[0..answer_from]) |s| appendMsg(app, conv_dir, "user", s, "user", nowSecs(app.io));
+    if (answer_from > 0) emitKV(app, conv_dir, "status", "text", "your message is saved — it will lead your next turn");
+    const rest = u.said.items[answer_from..];
+    if (rest.len == 0) return null;
+    const joined = std.mem.join(gpa, "\n\n", rest) catch return null;
+    var sb: [200]u8 = undefined;
+    emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb, "answering what you sent as the reply finished: {s}", .{clipBytes(joined, 100)}) catch "answering what you sent as the reply finished");
+    return joined;
 }
 
 /// Drain control.jsonl past `cursor`: a `stop` op returns .stop (cursor consumed to EOF); each `steer`/`say` op
@@ -18216,6 +18387,88 @@ test "turnWillConsume: a running turn is not the same question as a readable op"
     for (&active_uids) |*u| u.* = 0;
     for (&active_ctrl) |*c| c.* = null;
     configureTurnLimits(64, 8);
+}
+
+test "a message sent while a reply is being reviewed is answered by a follow-up turn, not read by nobody" {
+    // The failure: a message posted while the desk showed "reviewing the answer". The turn's last drain had already run; the review, the summary fold and the teardown came after it, and /control still
+    // said live:true. The desk drew the message as folded in, the turn ended, and nothing ever read it.
+    const t = std.testing;
+    const gpa = t.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = "zig-unread-steer-tmp";
+    var ta = try http.testApp(gpa, io, root);
+    defer ta.deinit();
+    const app = &ta.app;
+    const conv = "uq1";
+    const conv_dir = root ++ "/u1/_chat/convs/" ++ conv;
+    const ctl = conv_dir ++ "/control.jsonl";
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, conv_dir, .default_dir);
+
+    try t.expectEqual(TurnDenied.ok, beginTurn(io, conv, 1));
+    defer endTurn(io, conv);
+    try t.expectEqual(@as(usize, 0), openCtrl(app, conv, conv_dir)); // runTurn's entry: no control file yet
+
+    // mid-turn: a steer the drive loop drains and folds in (its last drain)
+    const first = "{\"op\":\"steer\",\"text\":\"also list the top three\"}\n";
+    try t.expect(turnWillConsume(io, conv, @intCast(try http.appendFileAt(io, gpa, ctl, first))));
+    publishCtrlRead(io, conv, first.len); // runTurn returning, its drains this far
+
+    // during the closing review: still live, because a follow-up turn will answer it
+    const late = "{\"op\":\"steer\",\"text\":\"skip the archive folder\"}\n";
+    const late_at: usize = @intCast(try http.appendFileAt(io, gpa, ctl, late));
+    try t.expectEqual(first.len, late_at);
+    try t.expect(turnWillConsume(io, conv, late_at));
+
+    // runTurnChain: the window closes, and the unread words come back to be answered - only the late one
+    const said = takeUnreadSteers(app, 1, conv, 0) orelse return error.LateSteerLost;
+    defer gpa.free(said);
+    try t.expectEqualStrings("skip the archive folder", said);
+
+    // the window is shut: a later op is told the truth, and a second close hands nothing out again
+    const after_at: usize = @intCast(try http.appendFileAt(io, gpa, ctl, "{\"op\":\"steer\",\"text\":\"too late\"}\n"));
+    try t.expect(!turnWillConsume(io, conv, after_at));
+    try t.expect(turnWillConsume(io, conv, late_at)); // the late one was inside it, and was answered
+    try t.expect(takeUnreadSteers(app, 1, conv, 1) == null);
+
+    // the follow-up turn opens the window again, past everything already settled
+    const reopened = openCtrl(app, conv, conv_dir);
+    try t.expectEqual(after_at + "{\"op\":\"steer\",\"text\":\"too late\"}\n".len, reopened);
+    try t.expect(!turnWillConsume(io, conv, after_at));
+
+    // a Stop overtakes what came before it: that text is kept in the history, only what came after is answered
+    for ([_][]const u8{
+        "{\"op\":\"steer\",\"text\":\"rename the file\"}\n",
+        "{\"op\":\"stop\"}\n",
+        "{\"op\":\"say\",\"text\":\"never mind, just tell me the size\"}\n",
+    }) |ln| _ = try http.appendFileAt(io, gpa, ctl, ln);
+    const after_stop = takeUnreadSteers(app, 1, conv, 1) orelse return error.SteerAfterStopLost;
+    defer gpa.free(after_stop);
+    try t.expectEqualStrings("never mind, just tell me the size", after_stop);
+    const msgs = try std.Io.Dir.cwd().readFileAlloc(io, conv_dir ++ "/messages.jsonl", gpa, .limited(1 << 16));
+    defer gpa.free(msgs);
+    try t.expect(std.mem.indexOf(u8, msgs, "rename the file") != null);
+    try t.expect(std.mem.indexOf(u8, msgs, "just tell me the size") == null); // the follow-up turn records it itself
+}
+
+test "unreadSteerPolicy: a chat answers late words up to the cap; a scheduled run keeps them, as before" {
+    try std.testing.expect(unreadSteerPolicy(0, false) == .answer);
+    try std.testing.expect(unreadSteerPolicy(UNREAD_FOLLOWUP_MAX - 1, false) == .answer);
+    try std.testing.expect(unreadSteerPolicy(UNREAD_FOLLOWUP_MAX, false) == .keep);
+    try std.testing.expect(unreadSteerPolicy(0, true) == .keep);
+}
+
+test "readUnread: steer and say texts in order, blank and foreign ops skipped, a stop marks what it overtook" {
+    const gpa = std.testing.allocator;
+    var u = readUnread(gpa, "{\"op\":\"steer\",\"text\":\"a\"}\n{\"op\":\"steer\",\"text\":\"  \"}\nnot json\n{\"op\":\"set_goal\",\"text\":\"x\"}\n" ++
+        "{\"op\":\"stop\"}\n{\"op\":\"say\",\"text\":\"b\"}\n{\"op\":\"steer\",\"text\":\"c\\nd\"}");
+    defer u.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), u.said.items.len);
+    try std.testing.expectEqual(@as(usize, 1), u.overtaken);
+    try std.testing.expectEqualStrings("a", u.said.items[0]);
+    try std.testing.expectEqualStrings("b", u.said.items[1]);
+    try std.testing.expectEqualStrings("c\nd", u.said.items[2]); // escapes decoded, and a last line with no newline still counts
 }
 
 test "turn limits clamp to something sane rather than trusting the environment" {
