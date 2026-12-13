@@ -1,6 +1,11 @@
 name: Test Chocolatey package
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: After the tests pass, push the released package to the Chocolatey Community Repository
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,3 +45,26 @@ jobs:
           name: chocolatey
           path: packaging/dist/templates/chocolatey/*.nupkg
           if-no-files-found: error
+  publish:
+    needs: choco
+    if: inputs.publish
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Push the released package to the Chocolatey Community Repository
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CHOCOLATEY_API_KEY)) { throw 'Set the CHOCOLATEY_API_KEY repository secret first' }
+          $version = (Get-Content -Raw packaging/dist/inputs.json | ConvertFrom-Json).version
+          $name = "agent-garrett.$version.nupkg"
+          # Push the exact file on the release, not this run's rebuild: choco pack output is not byte-reproducible.
+          Invoke-WebRequest "https://github.com/gary23w/agent-garrett/releases/download/v$version/$name" -OutFile $name
+          $line = Select-String -LiteralPath packaging/dist/checksums.txt -SimpleMatch "  $name" | Select-Object -First 1
+          if (-not $line -or (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash -ne $line.Line.Split(' ')[0]) { throw 'Released package does not match checksums.txt' }
+          choco push $name --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey push failed' }
+          "Pushed $name to the Chocolatey Community Repository. New versions wait for automated checks and moderation." >> $env:GITHUB_STEP_SUMMARY
