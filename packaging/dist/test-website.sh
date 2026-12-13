@@ -33,14 +33,14 @@ fi
 cmp scripts/install.sh candidate.sh
 unset GARRETT_VERSION
 sh < candidate.sh
-test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.52
+test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.53
 if [[ "$RUNNER_OS" == macOS ]]; then
   launcher="$HOME/Applications/Agent Garrett.app/Contents/MacOS/garrett"
   python3 - "$launcher" <<'PY'
 import subprocess, sys
 version = subprocess.check_output([sys.argv[1], "--build-version"], text=True, timeout=20,
                                   stderr=subprocess.DEVNULL)
-if version.strip() != "1.1.52":
+if version.strip() != "1.1.53":
     raise RuntimeError("The Mac application did not pass arguments to Garrett")
 PY
 else
