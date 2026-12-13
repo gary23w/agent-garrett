@@ -20,7 +20,7 @@ esac
 if [ "$upgrade" = yes ]; then
   curl -fsSL --retry 3 "$previous" -o previous.sh
   echo '855633f8a8d0ab5c0bc31a4cb84e7754e83dd14adf39d6bd003f624a36d53e5c  previous.sh' | shasum -a 256 -c -
-  sh previous.sh
+  GARRETT_VERSION=v1.1.51 sh previous.sh
   test -x "$dir/garrett"
 fi
 mkdir -p "$dir/data"
@@ -33,14 +33,14 @@ fi
 cmp scripts/install.sh candidate.sh
 unset GARRETT_VERSION
 sh < candidate.sh
-test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.51
+test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.52
 if [[ "$RUNNER_OS" == macOS ]]; then
   launcher="$HOME/Applications/Agent Garrett.app/Contents/MacOS/garrett"
   python3 - "$launcher" <<'PY'
 import subprocess, sys
 version = subprocess.check_output([sys.argv[1], "--build-version"], text=True, timeout=20,
                                   stderr=subprocess.DEVNULL)
-if version.strip() != "1.1.51":
+if version.strip() != "1.1.52":
     raise RuntimeError("The Mac application did not pass arguments to Garrett")
 PY
 else

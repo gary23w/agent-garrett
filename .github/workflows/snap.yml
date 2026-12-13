@@ -28,7 +28,7 @@ jobs:
           unsquashfs -no-progress -d "$RUNNER_TEMP/agent-snap" "$CANDIDATE"
           test -x "$RUNNER_TEMP/agent-snap/lib/agent-garrett/bin/neuron"
           test ! -e "$RUNNER_TEMP/agent-snap/lib/agent-garrett/veil-install.txt"
-          python3 packaging/dist/smoke-managed.py "$RUNNER_TEMP/agent-snap/bin/agent-garrett" 1.1.51
+          python3 packaging/dist/smoke-managed.py "$RUNNER_TEMP/agent-snap/bin/agent-garrett" 1.1.52
       - uses: actions/upload-artifact@v4
         with:
           name: snap-${{ matrix.os }}

@@ -1,10 +1,10 @@
 {
-  "version": "1.1.51",
+  "version": "1.1.52",
   "sha256": {
-    "macos-arm64": "aa5453164ae2de81230011a1554db8126ffbad643bbd249c88a99dfdde61a49b",
-    "macos-x86_64": "4bace549f5075b6ed1d0df5be82e7a7e1fc8ea8887e612defab8b43cb5838484",
-    "windows-x86_64": "ae4af5684c63281a2a246ab9a6adb09ffb623c9ef1ecda3adacbd73aadcffb98",
-    "linux-x86_64": "f7f87ffd5116e82867b9454afee1a5008342d9caaf2685090244606d438f0ecf",
-    "windows-arm64": "acf28a7e62a869eaabd6469b13de821046a52b5e14f3719f688f36fbc4c95446"
+    "macos-arm64": "82ca7a318bb8c758c7293b2e5b3cee0a3700d6d861f347204fb64b443639168c",
+    "macos-x86_64": "8a9189d1d47a17811470ad1477d4793b70b6a37c61d141ea2f741c83d654efda",
+    "windows-x86_64": "b540fef2c343280a1ec8b54695cceff04b13aaa6dfd650c9159a62d06f302f24",
+    "linux-x86_64": "355f91134efdfc87a9caea89d435e2babf13f7af29696a3c529ce6120338731f",
+    "windows-arm64": "932ec9be7b595410140baf19ced639cae754be9979bc242c71931fb58440b1e2"
   }
 }

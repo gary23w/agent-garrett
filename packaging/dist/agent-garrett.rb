@@ -1,29 +1,29 @@
 class AgentGarrett < Formula
   desc "Desktop AI assistant with local tools, chat and scheduled tasks"
   homepage "https://agent.garrettstimpson.ca/"
-  version "1.1.51"
+  version "1.1.52"
   license "MIT"
 
   on_macos do
     depends_on macos: :ventura
     on_arm do
-      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-v1.1.51-macos-arm64.zip"
-      sha256 "aa5453164ae2de81230011a1554db8126ffbad643bbd249c88a99dfdde61a49b"
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/agent-garrett-v1.1.52-macos-arm64.zip"
+      sha256 "82ca7a318bb8c758c7293b2e5b3cee0a3700d6d861f347204fb64b443639168c"
     end
     on_intel do
-      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-v1.1.51-macos-x86_64.zip"
-      sha256 "4bace549f5075b6ed1d0df5be82e7a7e1fc8ea8887e612defab8b43cb5838484"
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/agent-garrett-v1.1.52-macos-x86_64.zip"
+      sha256 "8a9189d1d47a17811470ad1477d4793b70b6a37c61d141ea2f741c83d654efda"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-1.1.51-linux-arm64.tar.gz"
-      sha256 "f63516dd726b9862d1991cb4a78686c289718a3834e801eeb026bb72bf63cf55"
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/agent-garrett-1.1.52-linux-arm64.tar.gz"
+      sha256 "7b07f559a0f52be5851ecdcdcbfbf4df4987bbfdfef1e8cb3f5433505c7ce3dd"
     end
     on_intel do
-      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/agent-garrett-1.1.51-linux-x86_64.tar.gz"
-      sha256 "3a60c682739748c25435e7e97cf02319b9845e79647b2a740cfe5c416b213e4a"
+      url "https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/agent-garrett-1.1.52-linux-x86_64.tar.gz"
+      sha256 "ae6025ac2ee3eb9f7dc5ee81939efa91d6e842349b488395493ae0a4368095a8"
     end
   end
 

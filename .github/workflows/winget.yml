@@ -78,7 +78,7 @@ jobs:
         if: inputs.install
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
-          python packaging/dist/smoke-managed.py $exe 1.1.51
+          python packaging/dist/smoke-managed.py $exe 1.1.52
           if ($LASTEXITCODE) { throw 'Launch failed' }
       - name: Remove using WinGet
         if: inputs.install

@@ -13,6 +13,7 @@ if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') {
     $prior = Join-Path $env:RUNNER_TEMP 'prior-install.ps1'
     Invoke-WebRequest -UseBasicParsing -Uri $previous -OutFile $prior
     if ((Get-FileHash -LiteralPath $prior).Hash -ne 'af4745edf2f8d2ac59b5eb10c897c5bd9da49dd6768503cf783fde2df0b61890') { throw 'Original installer changed' }
+    $env:GARRETT_VERSION = 'v1.1.51'
     & $prior
     if (!(Test-Path -LiteralPath "$location\garrett.exe")) { throw 'Original installation failed' }
 }
@@ -30,7 +31,7 @@ Remove-Item -LiteralPath Env:GARRETT_VERSION
 if ((Get-ItemProperty -LiteralPath $key).InstallLocation -ne $location) { throw 'Missing install entry' }
 if ((New-Object -ComObject WScript.Shell).CreateShortcut($linkPath).TargetPath -ne "$location\garrett.exe") { throw 'Wrong shortcut' }
 if ((Get-FileHash -LiteralPath "$location\uninstall.ps1").Hash -ne (Get-FileHash -LiteralPath 'scripts/install.ps1').Hash) { throw 'Wrong uninstaller' }
-if ((& "$location\garrett.exe" --build-version) -ne '1.1.51') { throw 'Wrong app version' }
+if ((& "$location\garrett.exe" --build-version) -ne '1.1.52') { throw 'Wrong app version' }
 $env:GARRETT_UNINSTALL = '1'
 & "$location\uninstall.ps1"
 if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $linkPath) -or (Test-Path -LiteralPath "$location\garrett.exe")) { throw 'Incomplete removal' }
