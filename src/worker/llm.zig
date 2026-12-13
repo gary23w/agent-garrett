@@ -17,6 +17,7 @@ const bounded = @import("bounded.zig"); // runCurl: a curl call under a bound th
 const fakehttp = @import("fakehttp.zig"); // TEST ONLY: the canned gateway the H11 test at the bottom dials
 const gemma4 = @import("gemma4.zig"); // engine-side wire format, used when a backend fails the name-binding probe
 const dataset = @import("dataset.zig"); // training-set capture — inert unless a set is recording
+const modelcfg = @import("modelcfg"); // a MODULE (this dir's modelcfg.zig): senseAt's capacity read
 
 pub const Reply = struct {
     content: []u8,
@@ -1784,11 +1785,46 @@ pub const Step = struct {
 pub fn isLocal(base_url: []const u8) bool {
     // The Agent Garrett model relay (config/garrett_model.zig PATH) is a loopback address that passes the
     // request on to a hosted model: nothing about it is a model running on this computer.
-    if (std.mem.indexOf(u8, base_url, "/api/v1/garrett/model") != null) return false;
+    if (onGarrettRelay(base_url)) return false;
     return std.mem.indexOf(u8, base_url, "localhost") != null or
         std.mem.indexOf(u8, base_url, "127.0.0.1") != null or
         std.mem.indexOf(u8, base_url, "0.0.0.0") != null or
         std.mem.indexOf(u8, base_url, "[::1]") != null;
+}
+
+/// Whether `base_url` is the Agent Garrett model relay (config/garrett_model.zig PATH, which imports this file).
+pub fn onGarrettRelay(base_url: []const u8) bool {
+    return std.mem.indexOf(u8, base_url, "/api/v1/garrett/model") != null;
+}
+
+/// The capacity of `model` served at `base_url`: the catalog's and the id's word (modelcfg.senseModel), with the
+/// endpoint deciding whether it runs on this computer. Every model behind the Agent Garrett relay is a hosted
+/// frontier model, whatever its label says: it gets the full tool belt, the full prompt and a frontier window,
+/// never the small-model sizing a loopback address used to give it. The one place a base_url becomes a tier, so
+/// the chat turn, the context plan and a swarm's minds cannot size the same model differently.
+pub fn senseAt(model: []const u8, base_url: []const u8) modelcfg.ModelSense {
+    var s = modelcfg.senseModel(model, isLocal(base_url));
+    if (onGarrettRelay(base_url)) {
+        s.tier = .large;
+        s.ctx_k = @max(s.ctx_k, 128);
+    }
+    return s;
+}
+
+test "senseAt: the Agent Garrett relay is always a frontier model; a model on this computer is still sized as one" {
+    const t = std.testing;
+    const relay = "http://127.0.0.1:8787/api/v1/garrett/model/v1";
+    // whatever the service names its models: no size, a size, a light marker, a small window
+    inline for (.{ "cyber-general-1", "cyber-advanced-2", "cyber-mini-8b", "cyber-lite-8k" }) |id| {
+        const s = senseAt(id, relay);
+        try t.expectEqual(modelcfg.Tier.large, s.tier);
+        try t.expect(s.ctx_k >= 128);
+    }
+    // a real local endpoint keeps the small-model sizing it has always had
+    try t.expectEqual(modelcfg.Tier.small, senseAt("cyber-general-1", "http://127.0.0.1:11434/v1").tier);
+    try t.expectEqual(modelcfg.Tier.small, senseAt("gpt-oss:20b", "http://localhost:11434/v1").tier);
+    // and a hosted endpoint reads exactly what senseModel reads
+    try t.expectEqual(modelcfg.senseModel("llama-3.1-8b", false).tier, senseAt("llama-3.1-8b", "https://api.example.com/v1").tier);
 }
 fn isOllama(base_url: []const u8) bool {
     if (caps.probed) return caps.ollama_native;

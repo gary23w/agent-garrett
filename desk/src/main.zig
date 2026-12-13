@@ -5059,13 +5059,18 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
 /// long prompts while a frontier one shrugs them off, so the limit is sensed from the model's tier: small → 500,
 /// mid → 2000, large/frontier → 4000. It only warns (the [4096]u8 buffer is the hard cap), and it's the reason
 /// the composer buffer was grown past the old 1200 — so a big model's budget is actually reachable.
-fn inputCharLimit(model: []const u8, is_local: bool) usize {
-    return switch (catalog.senseModel(model, is_local).tier) {
+fn inputCharLimit(tier: catalog.Tier) usize {
+    return switch (tier) {
         .small => 500,
         .mid => 2000,
         .large => 4000,
     };
 }
+
+/// The tier the composer budgets for. Every chat runs on the Agent Garrett hosted model (garrett_models), a frontier
+/// model: the desk's own chat setting is a leftover the server overrides (a fresh install's says Ollama gpt-oss:20b),
+/// so sensing it warned at 500 characters as if a small local model would read the message.
+const COMPOSER_TIER: catalog.Tier = .large;
 
 /// The horizontal-scroll offset (px) for chat table `id` — a tiny content-keyed FIFO so each wide table keeps
 /// its own scroll across frames (and across vertical scroll / stream-settle). Draw-pass only (mutates ui). A
@@ -6758,16 +6763,13 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const controls_h: f32 = 40;
     const cf = t.Rect{ .x = composer.x + 4, .y = sy, .width = composer.width - 8, .height = input_h - controls_h };
     const input_rows: usize = @intFromFloat(@max(2, @divTrunc(cf.height - chip_row_h - 12, 18)));
-    var model_buf: [96]u8 = undefined;
     var model_pickable = false;
-    const model_len, const is_local, const server_steerable = blk: {
+    const server_steerable = blk: {
         store.lock();
         defer store.unlock();
         const settings = &store.settings;
-        const n = @min(settings.chat_model_len, model_buf.len);
-        @memcpy(model_buf[0..n], settings.chat_model[0..n]);
         model_pickable = settings.chat_kind != 2; // a custom URL's model is typed in Settings: there is no list to pick from
-        break :blk .{ n, settings.chat_kind == 0, store.chat_server_turn };
+        break :blk store.chat_server_turn;
     };
     const running = busy or loop_on or server_steerable;
     const placeholder: [:0]const u8 = if (server_steerable) "Steer the running turn..." else "Message Agent Garrett...";
@@ -6841,11 +6843,10 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             ui.chat_follow = true;
         }
     }
-    const model = model_buf[0..model_len];
     const meta_y: i32 = @intFromFloat(sendb.y + (button_h - t.textH(12)) / 2);
     const used = ui.c_input.len;
     if (used > 0 and meta_right - composer.x > 76) {
-        const limit = inputCharLimit(model, is_local);
+        const limit = inputCharLimit(COMPOSER_TIER);
         const count = t.z("{d}/{d}", .{ used, limit });
         const count_w: f32 = @floatFromInt(t.measure(count, 11));
         const color = if (used > limit) t.red else if (used * 5 > limit * 4) t.orange else t.fg_dim;

@@ -902,13 +902,16 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envir
         // unprobed backends from yaml metadata + the model id itself. On a frontier-tier full-window backend
         // everything stays exactly as before (scale 1.0). NL_MAX_TOKENS overrides the completion budget.
         const bc = llm.capsSnapshot();
-        const local_base = std.mem.indexOf(u8, w.base_url, "127.0.0.1") != null or std.mem.indexOf(u8, w.base_url, "localhost") != null;
-        const sense = modelcfg.senseModel(w.model, local_base);
-        const ctx_known: u32 = if (bc.ctx_tokens > 0) bc.ctx_tokens else sense.ctx_k * 1024;
+        // llm.senseAt, the same read the chat turn uses: minds on the Agent Garrett relay run a hosted frontier model,
+        // and the old loopback test sized them as a small local one (an 8k window, a 2,048-token completion budget,
+        // prompt sections cut to 55%). A probe of the relay measures the relay, not the model, so it never overrides.
+        const sense = llm.senseAt(w.model, w.base_url);
+        const on_relay = llm.onGarrettRelay(w.base_url);
+        const ctx_known: u32 = if (bc.ctx_tokens > 0 and !on_relay) bc.ctx_tokens else sense.ctx_k * 1024;
         const ctx_eff: u32 = @min(ctx_known, 32768);
         const ctx_scale = std.math.clamp(@as(f32, @floatFromInt(ctx_eff)) / 32768.0, 0.25, 1.0);
         // probed parameter count beats the name-derived tier (same thresholds as modelcfg: ≤24B small, ≤199B mid)
-        const tier: modelcfg.Tier = if (bc.param_count > 0)
+        const tier: modelcfg.Tier = if (bc.param_count > 0 and !on_relay)
             (if (bc.param_count <= 24_500_000_000) .small else if (bc.param_count <= 199_500_000_000) .mid else .large)
         else
             sense.tier;
@@ -1026,26 +1029,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envir
             w.cap = rsi.profileForTier(pinned);
             w.cap_pinned = true;
         } else {
-            w.cap = rsi.profileForTier(rsi.seedTier(model));
+            w.cap = rsi.profileForTier(rsi.seedTierAt(model, base_url));
             w.cap_pinned = false;
         }
-        if (w.cast) {
-            // a CAST strike team: NOT the one-edit profile — a scout needs real turns to web_fetch/deep_crawl
-            // a few sources and observe, a builder to produce from those findings. assembler regime + a raised
-            // turn budget; pinned so RSI doesn't churn a single-pass cast.
-            w.cap = rsi.profileForTier(.assembler);
-            w.cap.max_turns = 6;
-            w.cap.one_slot = false;
-            w.cap.exemplar = false;
+        if (w.cast or w.quick) {
+            // A one-pass run (a chat cast, or a quick/oneshot edit): see onePassProfile. Pinned so RSI doesn't
+            // churn a single pass.
+            w.cap = onePassProfile(w.cast, llm.onGarrettRelay(base_url));
             w.cap_pinned = true;
-        } else if (w.quick) {
-            // an EDIT profile, not a build profile: lean + temp-floor like extractor, but max_turns=3 so a 20B can
-            // read_file -> write_file -> confirm, and one_slot=false (edit an existing file, don't scaffold a tree).
-            w.cap = rsi.profileForTier(.extractor);
-            w.cap.max_turns = 3;
-            w.cap.one_slot = false;
-            w.cap.exemplar = false;
-            w.cap_pinned = true; // RSI stays out of a one-shot edit
         }
     }
     w.act("engine", 0, "capacity", @tagName(w.cap.tier), std.fmt.allocPrint(w.a(), "{s} regime (lean_schema={}, {d} turns/moment, one_slot={}, exemplar={}) — {s}", .{ @tagName(w.cap.tier), w.cap.lean_schema, w.cap.max_turns, w.cap.one_slot, w.cap.exemplar, if (w.cap_pinned) "PINNED by manifest tier" else "RSI: seeded from the model name, re-derived each round from measured behavior" }) catch "capacity");
@@ -2255,6 +2246,22 @@ pub const CapacityProfile = struct {
     ctx_window: u32 = 0,
     temperature: f32 = -1,
 };
+
+/// The pinned profile of a one-pass run.
+/// - A CAST strike team is NOT the one-edit profile: a scout needs real turns to web_fetch/deep_crawl a few sources
+///   and observe, a builder to produce from those findings. 6 turns a moment.
+/// - A quick/oneshot EDIT is not a build: 3 turns (read_file -> write_file -> confirm), and one_slot off (edit an
+///   existing file, don't scaffold a tree).
+/// Both sit on a lean regime sized for a small model (assembler for a cast, extractor for an edit: a lean schema,
+/// a 12k/8k working memory, a low temperature). Through the Agent Garrett relay the model is a hosted frontier
+/// model, so the same turn budgets ride on the author regime: the full tool schema and the full working memory.
+pub fn onePassProfile(cast: bool, on_relay: bool) CapacityProfile {
+    var p = rsi.profileForTier(if (on_relay) .author else if (cast) .assembler else .extractor);
+    p.max_turns = if (cast) 6 else 3;
+    p.one_slot = false;
+    p.exemplar = false;
+    return p;
+}
 
 pub const TEMP_FLOOR: f32 = 0.1;
 
@@ -11424,6 +11431,29 @@ test "seedTier is a weak name prior, defaulting unknown to the safe assembler re
     try std.testing.expect(rsi.seedTier("gpt-4o") == .author);
     try std.testing.expect(rsi.seedTier("claude-opus-4") == .author);
     try std.testing.expect(rsi.seedTier("llama-3.1-70b") == .author);
+}
+
+test "seedTierAt: a swarm on the Agent Garrett relay starts as author; other endpoints keep the name prior" {
+    const relay = "http://127.0.0.1:8787/api/v1/garrett/model/v1";
+    try std.testing.expect(rsi.seedTierAt("cyber-general-1", relay) == .author);
+    try std.testing.expect(rsi.seedTierAt("cyber-advanced-2", relay) == .author);
+    try std.testing.expect(rsi.seedTierAt("cyber-general-1", "http://127.0.0.1:11434/v1") == .assembler);
+    try std.testing.expect(rsi.seedTierAt("gpt-4o", "https://api.openai.com/v1") == .author);
+}
+
+test "onePassProfile: casts and quick edits keep their turn budgets; through the relay they run as author, not lean" {
+    const t = std.testing;
+    // every other endpoint: exactly the profiles these runs always had
+    const cast = onePassProfile(true, false);
+    try t.expect(cast.tier == .assembler and cast.lean_schema and cast.max_turns == 6 and !cast.one_slot and !cast.exemplar);
+    const edit = onePassProfile(false, false);
+    try t.expect(edit.tier == .extractor and edit.lean_schema and edit.max_turns == 3 and !edit.one_slot and !edit.exemplar);
+    // the Agent Garrett relay: the full schema and the full working memory, the same turn budgets
+    const rcast = onePassProfile(true, true);
+    try t.expect(rcast.tier == .author and !rcast.lean_schema and rcast.max_turns == 6 and !rcast.one_slot);
+    try t.expectEqual(rsi.profileForTier(.author).conv_cap, rcast.conv_cap);
+    const redit = onePassProfile(false, true);
+    try t.expect(redit.tier == .author and !redit.lean_schema and redit.max_turns == 3);
 }
 
 test "profileForTier maps each tier to its knob set" {

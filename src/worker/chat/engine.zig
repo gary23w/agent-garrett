@@ -3259,9 +3259,10 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // is surface a 12B model cannot pick through, and it demonstrably reached for invented and irrelevant tools
     // instead of the one it needed. Keyed on this turn's CODING model (the role that actually emits tool calls)
     // and on nothing that varies with message content, so the array stays turn-stable and prefix-cache safe.
-    const tier_local = std.mem.indexOf(u8, trio.coding.base_url, "127.0.0.1") != null or
-        std.mem.indexOf(u8, trio.coding.base_url, "localhost") != null;
-    const compact_belt = modelcfg.senseModel(trio.coding.model, tier_local).tier == .small;
+    // llm.senseAt, not a loopback test: the Agent Garrett relay is a loopback address in front of a hosted frontier
+    // model, and reading it as a small local one hid cast, scheduling and sub-chats from every turn and told the
+    // model it had no sub-agents.
+    const compact_belt = llm.senseAt(trio.coding.model, trio.coding.base_url).tier == .small;
     var turn_tools = buildTurnTools(gpa, &ctx, compact_belt, &turn_tools_owned);
     // PLUGIN TOOLS: advertise every loaded plugin's tools (plug_<name>_<tool>) after the built-ins + grants.
     // reg.schemas is registry-stable and already ",\n"-prefixed, so it splices cleanly into the tools array
@@ -13924,8 +13925,8 @@ fn turnTokenBudget(environ: *const std.process.Environ.Map, base_url: []const u8
         if (std.fmt.parseInt(u32, std.mem.trim(u8, mts, " \t\r\n"), 10)) |v| return std.math.clamp(v, 256, 32768) else |_| {}
     }
     const relay = garrett_model.isRelay(base_url);
-    const local_base = loopbackModel(base_url, win_hint);
-    const ctx_tokens: usize = if (relay and win_hint != null) win_hint.? else @as(usize, modelcfg.senseModel(model, local_base).ctx_k) * 1024;
+    const local_base = llm.isLocal(base_url);
+    const ctx_tokens: usize = if (relay and win_hint != null) win_hint.? else @as(usize, llm.senseAt(model, base_url).ctx_k) * 1024;
     const ctx_eff: u32 = @intCast(@min(ctx_tokens, 32768));
     const scale = std.math.clamp(@as(f32, @floatFromInt(ctx_eff)) / 32768.0, 0.25, 1.0);
     const base = @max(1024, @as(u32, @intFromFloat(8192.0 * scale)));
@@ -13994,19 +13995,11 @@ const ContextPlan = struct {
 /// (`hint`), else the id heuristic. Capacity is modelcfg's tier —
 /// a small window caps it and a catalog window never promotes it: an 8B with a 128k window is still an 8B.
 const WindowOf = struct { tokens: usize, cap: cctx.Capacity };
+/// The Agent Garrett relay is a frontier model whether or not the service states its window (llm.senseAt).
 fn windowOf(base_url: []const u8, model: []const u8, hint: ?usize) WindowOf {
-    const sense = modelcfg.senseModel(model, loopbackModel(base_url, hint));
+    const sense = llm.senseAt(model, base_url);
     const tokens: usize = hint orelse @as(usize, sense.ctx_k) * 1024;
     return .{ .tokens = tokens, .cap = @enumFromInt(@intFromEnum(sense.tier)) };
-}
-
-/// Whether a model at `base_url` is sized as one running on this computer (modelcfg.senseModel's local hint: a small
-/// model on consumer hardware). The Agent Garrett relay is a loopback address but a hosted model: once the service
-/// states its window (`hint`) it is sized as any hosted model is; without that word it keeps the loopback estimate,
-/// which never overstates the window.
-fn loopbackModel(base_url: []const u8, hint: ?usize) bool {
-    if (garrett_model.isRelay(base_url)) return hint == null;
-    return std.mem.indexOf(u8, base_url, "127.0.0.1") != null or std.mem.indexOf(u8, base_url, "localhost") != null;
 }
 
 /// The plan from plain numbers — the whole of the budget arithmetic, so it is tested with plain numbers.
@@ -14132,10 +14125,8 @@ fn workingSpanCap(win_bytes: usize) usize {
 /// catalog's context_window (cf_oauth.windowTokensFor) - and null to fall back to the id heuristic, which
 /// read "flash" as a small model and gave deepseek-v4-flash 32k against the catalog's 1,310,720.
 fn workingBudgetBytes(base_url: []const u8, model: []const u8, fixed_bytes: usize, win_hint: ?usize) usize {
-    const local = std.mem.indexOf(u8, base_url, "127.0.0.1") != null or
-        std.mem.indexOf(u8, base_url, "localhost") != null;
     const win_tokens: usize = win_hint orelse
-        @as(usize, modelcfg.senseModel(model, local).ctx_k) * 1024;
+        @as(usize, llm.senseAt(model, base_url).ctx_k) * 1024;
     // 3 bytes/token is deliberately pessimistic: measured 3.5 on this corpus (5577 tokens for 19639 bytes),
     // and under-estimating the window is the safe direction — it folds early rather than overflowing.
     const win_bytes = win_tokens * 3;
@@ -18527,16 +18518,21 @@ test "through the Agent Garrett relay a turn is sized by the service's window an
     const RELAY = "http://127.0.0.1:8787/api/v1/garrett/model/v1";
     const M = garrett_model.MODEL;
 
-    // Without the service's word the relay keeps the loopback estimate it always had (the label names no model).
+    // Without the service's word the relay is still a hosted frontier model, never the 8k loopback estimate a model on
+    // this computer gets: a frontier window, a frontier capacity, and a frontier budget.
     const unsaid = turnTokenBudget(&env, RELAY, M, true, null, null);
-    try t.expectEqual(turnTokenBudget(&env, "http://127.0.0.1:11434/v1", M, false, null, null), unsaid);
-    try t.expectEqual(@as(usize, 8192), windowOf(RELAY, M, null).tokens);
+    try t.expectEqual(@as(usize, 128 * 1024), windowOf(RELAY, M, null).tokens);
+    try t.expectEqual(cctx.Capacity.large, windowOf(RELAY, M, null).cap);
+    try t.expect(unsaid > turnTokenBudget(&env, "http://127.0.0.1:11434/v1", M, false, null, null));
 
     // With it, the window is the service's, and the relay is a hosted model: a reasoning one gets twice the cap...
     try t.expectEqual(@as(usize, 131072), windowOf(RELAY, M, 131072).tokens);
     const said = turnTokenBudget(&env, RELAY, M, true, 131072, null);
     try t.expectEqual(@as(u32, 16384), said);
-    try t.expect(said > unsaid);
+    try t.expectEqual(said, unsaid);
+    // ...and a small window the service states never makes it a small model: the window shrinks, the capacity stays.
+    try t.expectEqual(@as(usize, 8192), windowOf(RELAY, M, 8192).tokens);
+    try t.expectEqual(cctx.Capacity.large, windowOf(RELAY, M, 8192).cap);
     // ...and never more than the plan lets one request write: an operator's 4096, an Agent plan's 2048, Chat's 1024.
     try t.expectEqual(@as(u32, 4096), turnTokenBudget(&env, RELAY, M, true, 131072, 4096));
     try t.expectEqual(@as(u32, 2048), turnTokenBudget(&env, RELAY, M, true, 131072, 2048));
@@ -18546,7 +18542,27 @@ test "through the Agent Garrett relay a turn is sized by the service's window an
 
     // Every other model is untouched by a window hint: its budget follows its id, as before.
     try t.expectEqual(turnTokenBudget(&env, "https://api.deepseek.com/v1", "deepseek-v4-pro", false, null, null), turnTokenBudget(&env, "https://api.deepseek.com/v1", "deepseek-v4-pro", false, 4096, null));
-    try t.expect(loopbackModel("http://localhost:11434/v1", 131072));
+    try t.expect(llm.isLocal("http://localhost:11434/v1"));
+    try t.expect(!llm.isLocal(RELAY));
+}
+
+test "through the Agent Garrett relay a turn gets the full belt and prompt: cast, scheduling and sub-chats are on it" {
+    const t = std.testing;
+    const RELAY = "http://127.0.0.1:8787/api/v1/garrett/model/v1";
+    // the expression runTurn picks the belt by (compact_belt), for both cyber models and an unknown future label
+    inline for (.{ garrett_model.MODEL, "cyber-advanced-2", "cyber-mini-8b" }) |id| {
+        try t.expect(llm.senseAt(id, RELAY).tier != .small);
+    }
+    // the full belt an admin turn is shown carries the orchestration verbs the compact one drops
+    inline for (.{ "cast", "steer_swarm", "swarm_status", "schedule_task", "open_subchat" }) |verb| {
+        try t.expect(knownToolName(TURN_TOOLS_FULL, verb));
+        try t.expect(std.mem.indexOf(u8, TURN_TOOLS_COMPACT, "\"name\":\"" ++ verb ++ "\"") == null);
+    }
+    // and the full prompt is the one that teaches them: the compact one says there are no sub-agents
+    try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "cast") != null);
+    try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT_COMPACT, "no sub-agents") != null);
+    // a model on this computer with no size in its name still gets the compact belt
+    try t.expect(llm.senseAt("my-custom-model:latest", "http://127.0.0.1:11434/v1").tier == .small);
 }
 
 // ---------------------------------------------------------------------------

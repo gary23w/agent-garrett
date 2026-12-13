@@ -84,6 +84,15 @@ pub fn seedTier(model: []const u8) Tier {
     return .assembler;
 }
 
+/// The seed for a model served at `base_url`. The Agent Garrett relay serves hosted frontier models whose labels
+/// (cyber-general-1, cyber-advanced-2) name no size, and the name prior read every one of them as unknown, so as
+/// assembler: the lean scaffold meant for a weak model. Through the relay the seed is author; RSI still demotes it
+/// from measured behavior like any other seed. Every other endpoint keeps the name prior.
+pub fn seedTierAt(model: []const u8, base_url: []const u8) Tier {
+    if (llm.onGarrettRelay(base_url)) return .author;
+    return seedTier(model);
+}
+
 /// Map an explicit tier string to a profile (PINNED path + the unit tests). null/auto/unknown → author.
 pub fn profileFor(tier_str: []const u8) CapacityProfile {
     return profileForTier(tierFromStr(tier_str) orelse .author);
