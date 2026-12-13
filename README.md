@@ -62,16 +62,16 @@ To carry a portable profile forward on the same computer, extract Agent Garrett 
 
 These scripts install Agent Garrett in your user account. They support Windows x64 and ARM64, Intel and Apple silicon Macs, and Linux x86-64 and ARM64 with glibc 2.35 or newer.
 
-Check the [signed file list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/SHA256SUMS-packages-v1.1.51-4.txt) and its [signature](https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/SHA256SUMS-packages-v1.1.51-4.txt.asc). Run the Windows installer in PowerShell.
+Check the [signed file list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/SHA256SUMS-packages-v1.1.52.txt) and its [signature](https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/SHA256SUMS-packages-v1.1.52.txt.asc). Run the Windows installer in PowerShell.
 
 ```powershell
-irm https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/install.ps1 | iex
+irm https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/install.ps1 | iex
 ```
 
 Run the Mac or Linux installer in a terminal.
 
 ```sh
-curl -fsSL https://github.com/gary23w/agent-garrett/releases/download/v1.1.51/install.sh | GARRETT_VERSION=v1.1.51 sh
+curl -fsSL https://github.com/gary23w/agent-garrett/releases/download/v1.1.52/install.sh | GARRETT_VERSION=v1.1.52 sh
 ```
 
 The installer verifies the downloaded package, adds **Agent Garrett** to your applications and provides a `garrett` command. Run the same script with `GARRETT_UNINSTALL=1` set to remove it. For Linux ARM64 and x64 systems running glibc 2.35–2.38, use a current installer for each new release or the [signed repositories](https://github.com/gary23w/agent-garrett-linux#install) for package manager updates.
