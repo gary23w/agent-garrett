@@ -7569,7 +7569,8 @@ test "a declared row the engine's shell cannot start runs in run_shell's shell a
     defer gpa.free(res.failures);
     try std.testing.expectEqual(@as(u32, 4), res.total); // the unrunnable row is out of the denominator
     try std.testing.expectEqual(@as(u32, 2), res.passed);
-    try std.testing.expect(std.mem.indexOf(u8, res.failures, "missing.txt` exit 1") != null);
+    // a failure line quotes the whole row: `cat missing.txt` on Windows, `[[ -f missing.txt ]]` on POSIX
+    try std.testing.expect(std.mem.indexOf(u8, res.failures, if (builtin.os.tag == .windows) "missing.txt` exit 1" else "missing.txt ]]` exit 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.failures, " exit 3") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.failures, "1 declared row(s) could NOT BE EXECUTED") != null);
     // the chat's swarm_status reads the round's note; a round where every row runs removes it
