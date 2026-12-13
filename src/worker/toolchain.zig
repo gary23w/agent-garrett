@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const bounded = @import("bounded.zig");
 const deps = @import("deps.zig"); // pythonBin: the interpreter pip runs under (NL_PYTHON_BIN, else the bare name)
+const tools = @import("tools.zig"); // prepChildEnv: the installs run in run_shell's child environment
 
 fn readSmall(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, name: []const u8, cap: usize) ?[]u8 {
     const p = std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name }) catch return null;
@@ -85,6 +86,9 @@ pub fn bootstrap(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process
     defer note.deinit(gpa);
     var env = environ.clone(gpa) catch return dupe(gpa, "");
     defer env.deinit();
+    // the tool_env overlay as run_shell's children get it: a python or node a mind installed and put on the tool PATH
+    // (or named with NL_PYTHON_BIN) is the one these installs run under
+    tools.prepChildEnv(gpa, io, &env);
     inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH" }) |k| env.put(k, "") catch {};
     var ran_npm = false;
     for (steps) |s| {

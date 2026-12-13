@@ -12081,7 +12081,51 @@ fn statusTool(app: *App, uid: u64, conv_dir: []const u8, ctrl_cursor: usize, arg
         "the hive is done — read its deliverable files (list_dir/read_file) and fold the results in"
     else
         "still working; this call WAITS while the hive runs — call swarm_status again to keep watching, steer_swarm to guide it, or do other useful work meanwhile. do NOT stop_swarm just because it is still running";
-    return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"tool\":\"swarm_status\",\"id\":\"{s}\",\"state\":\"{s}\",\"minds\":{d},\"alive\":{s},\"finished\":{s},\"waited_s\":{d},\"note\":\"{s}\"}}", .{ sw.id, @tagName(sw.state), sw.minds, if (ps.alive) "true" else "false", if (finished) "true" else "false", waited, note }) catch emptyRes();
+    const checks = checksNotRunField(app, sw.run_dir);
+    defer gpa.free(checks);
+    return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"tool\":\"swarm_status\",\"id\":\"{s}\",\"state\":\"{s}\",\"minds\":{d},\"alive\":{s},\"finished\":{s},\"waited_s\":{d},\"note\":\"{s}\"{s}}}", .{ sw.id, @tagName(sw.state), sw.minds, if (ps.alive) "true" else "false", if (finished) "true" else "false", waited, note, checks }) catch emptyRes();
+}
+
+/// What a hive's declared checks could not do on this computer (tools.checksNotRun), as
+/// `,"checks_not_run":...,"checks_note":...` for a swarm_status reply; "" when every check ran. gpa-owned.
+fn checksNotRunField(app: *App, run_dir: []const u8) []const u8 {
+    const gpa = app.gpa;
+    const text = tools.checksNotRun(gpa, app.io, run_dir);
+    defer gpa.free(text);
+    if (text.len == 0) return "";
+    const js = std.json.Stringify.valueAlloc(gpa, text, .{}) catch return "";
+    defer gpa.free(js);
+    return std.fmt.allocPrint(gpa, ",\"checks_not_run\":{s},\"checks_note\":\"{s}\"", .{ js, tools.CHECKS_NOT_RUN_NOTE }) catch "";
+}
+
+test "swarm_status says when a hive's declared checks could not run, and stays as it was when they all ran" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-engine-checks-not-run-tmp");
+    defer ta.deinit();
+    const app = &ta.app;
+    const run_dir = ta.root;
+    // every check ran: no field at all, so the reply is byte-for-byte the old one
+    const none = checksNotRunField(app, run_dir);
+    defer gpa.free(none);
+    try std.testing.expectEqualStrings("", none);
+    // the worker's two notes (adoption refusal + this round's unrunnable rows), one with a quote and a byte from a
+    // console code page
+    var pb: [512]u8 = undefined;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/.checks_refused", .{run_dir}), .data = "`make it work.` (refused as prose, not a command)" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/.checks_unrunnable", .{run_dir}), .data = "`cat \"notes.md\"` \x96 'cat' is not recognized" });
+    const f = checksNotRunField(app, run_dir);
+    defer gpa.free(f);
+    // the field parses as the tail of a JSON object and carries both notes
+    const obj = try std.fmt.allocPrint(gpa, "{{\"ok\":true{s}}}", .{f});
+    defer gpa.free(obj);
+    const parsed = try std.json.parseFromSlice(struct { ok: bool, checks_not_run: []const u8, checks_note: []const u8 }, gpa, obj, .{});
+    defer parsed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.checks_not_run, "refused as prose") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.checks_not_run, "`cat \"notes.md\"` ? 'cat' is not recognized") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.checks_note, "could not run on this computer") != null);
 }
 
 test "swarm waits treat a crashed worker the supervisor is relaunching as a live hive, and let go once it can't vouch for the relaunch" {
@@ -18561,6 +18605,9 @@ test "through the Agent Garrett relay a turn gets the full belt and prompt: cast
     // and the full prompt is the one that teaches them: the compact one says there are no sub-agents
     try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "cast") != null);
     try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT_COMPACT, "no sub-agents") != null);
+    // a turn whose python is missing is told to install it with run_shell, on either belt
+    try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT, "install it yourself with run_shell") != null);
+    try t.expect(std.mem.indexOf(u8, SYSTEM_PROMPT_COMPACT, "install it yourself with run_shell") != null);
     // a model on this computer with no size in its name still gets the compact belt
     try t.expect(llm.senseAt("my-custom-model:latest", "http://127.0.0.1:11434/v1").tier == .small);
 }

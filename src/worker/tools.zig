@@ -2634,7 +2634,77 @@ pub fn shellRunCapS(timeout_s: i64, host_cap_s: u32) u32 {
     return @intCast(@min(timeout_s, @as(i64, host_cap_s)));
 }
 
-const Shell = enum { powershell, bash, sh, cmd };
+pub const Shell = enum { powershell, bash, sh, cmd };
+
+/// The shell run_shell runs a script in for `shell: auto`: PowerShell on Windows, bash where the machine has it, else sh.
+/// The engine's acceptance checks (worker/run.zig) run a row here when their own shell cannot start it.
+pub fn autoShell(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Shell {
+    return parseShell(gpa, io, env, "auto") orelse unreachable; // "auto" always names a shell
+}
+
+/// The file extension run_shell gives a script for `shell`.
+pub fn shellScriptExt(shell: Shell) []const u8 {
+    return switch (shell) {
+        .powershell => "ps1",
+        .cmd => "cmd",
+        .bash, .sh => "sh",
+    };
+}
+
+/// The argv run_shell starts `shell` with to run the script at `script_arg`, a path relative to the child's cwd.
+pub fn shellArgv(buf: *[7][]const u8, shell: Shell, script_arg: []const u8) []const []const u8 {
+    switch (shell) {
+        .powershell => {
+            buf.* = .{ if (builtin.os.tag == .windows) "powershell" else "pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script_arg };
+            return buf[0..7];
+        },
+        .bash, .sh => {
+            buf[0] = if (shell == .bash) "bash" else "sh";
+            buf[1] = script_arg;
+            return buf[0..2];
+        },
+        .cmd => {
+            buf[0] = "cmd";
+            buf[1] = "/d";
+            buf[2] = "/c";
+            buf[3] = script_arg;
+            return buf[0..4];
+        },
+    }
+}
+
+/// Said beside a hive's checks that could not run (checksNotRun): a hive whose checks never ran finishes and scores
+/// exactly like one whose checks passed, so the chat is told what that means for the result and for the next cast.
+pub const CHECKS_NOT_RUN_NOTE = "Some checks the goal declared (VERIFY/SMOKE/PROBE) could not run on this computer (" ++ @tagName(builtin.os.tag) ++
+    "), so the hive was scored on its files instead of on those checks. Before you report its work done, check the deliverable yourself (read it back, or run it with run_shell). In a later goal write checks as commands that run here" ++
+    (if (builtin.os.tag == .windows) " (they run in cmd, then in PowerShell when cmd cannot start them)." else " (they run in sh, then in bash when sh cannot start them).");
+
+/// What a hive's declared checks could not do on this computer, as one line; "" when every check ran. Read from the
+/// worker's notes in its run dir (worker/run.zig leaveChecksNote: `.checks_refused` from adoption, `.checks_unrunnable`
+/// from its latest round). Valid UTF-8 (a shell can answer in the console's code page: such bytes become '?'). gpa-owned.
+pub fn checksNotRun(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8) []u8 {
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(gpa);
+    inline for (.{ ".checks_refused", ".checks_unrunnable" }) |name| {
+        var pb: [1280]u8 = undefined;
+        if (std.fmt.bufPrint(&pb, "{s}/" ++ name, .{run_dir})) |p| {
+            if (std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4096))) |raw| {
+                defer gpa.free(raw);
+                const t = std.mem.trim(u8, raw, " \r\n\t");
+                if (t.len > 0) {
+                    if (text.items.len > 0) text.appendSlice(gpa, "; ") catch {};
+                    text.appendSlice(gpa, t) catch {};
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    if (!std.unicode.utf8ValidateSlice(text.items)) {
+        for (text.items) |*c| {
+            if (c.* >= 0x80) c.* = '?';
+        }
+    }
+    return text.toOwnedSlice(gpa) catch dupe(gpa, "");
+}
 
 fn parseShell(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) ?Shell {
     const n = std.mem.trim(u8, name, " \r\n\t");
@@ -2668,11 +2738,7 @@ fn runShell(ctx: *ToolCtx, args_json: []const u8) []u8 {
     const shell = parseShell(gpa, ctx.io, ctx.environ, p.value.shell) orelse return dupe(gpa, "run_shell: shell must be auto, powershell, bash, sh or cmd");
     if (shell == .cmd and builtin.os.tag != .windows) return dupe(gpa, "run_shell: cmd is a Windows shell; on this host use bash, sh or powershell");
 
-    const ext: []const u8 = switch (shell) {
-        .powershell => "ps1",
-        .cmd => "cmd",
-        .bash, .sh => "sh",
-    };
+    const ext = shellScriptExt(shell);
     // slugified scope, as run_python's script name: ':' in chat:{conv}/sched:{tid} is an ADS/portability hazard
     var scope_buf: [64]u8 = undefined;
     const script_name = std.fmt.allocPrint(gpa, ".tool-{s}.{s}", .{ slugify(&scope_buf, ctx.scope), ext }) catch return dupe(gpa, "oom");
@@ -2695,31 +2761,9 @@ fn runShell(ctx: *ToolCtx, args_json: []const u8) []u8 {
     prepChildEnv(gpa, ctx.io, &env);
     inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH" }) |k| env.put(k, "") catch {};
 
-    const exe: []const u8 = switch (shell) {
-        .powershell => if (builtin.os.tag == .windows) "powershell" else "pwsh",
-        .bash => "bash",
-        .sh => "sh",
-        .cmd => "cmd",
-    };
     var argv_buf: [7][]const u8 = undefined;
-    const argv: []const []const u8 = switch (shell) {
-        .powershell => blk: {
-            argv_buf = .{ exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script_arg };
-            break :blk argv_buf[0..7];
-        },
-        .bash, .sh => blk: {
-            argv_buf[0] = exe;
-            argv_buf[1] = script_arg;
-            break :blk argv_buf[0..2];
-        },
-        .cmd => blk: {
-            argv_buf[0] = exe;
-            argv_buf[1] = "/d";
-            argv_buf[2] = "/c";
-            argv_buf[3] = script_arg;
-            break :blk argv_buf[0..4];
-        },
-    };
+    const argv = shellArgv(&argv_buf, shell, script_arg);
+    const exe = argv[0];
     const cap_s = shellRunCapS(p.value.timeout_s, shellCapS(ctx.environ));
     var r = bounded.run(gpa, ctx.io, .{ .argv = argv, .cwd = .{ .path = ctx.workdir }, .environ_map = &env, .bound_ms = @as(u64, cap_s) * 1000, .stdout_limit = 256 << 10, .stderr_limit = 64 << 10 });
     defer r.deinit(gpa);
@@ -2759,6 +2803,34 @@ fn pythonMissingForModel(gpa: std.mem.Allocator) []u8 {
     const h = deps.hint(gpa, "python");
     defer if (h.len > 0) gpa.free(h);
     return std.fmt.allocPrint(gpa, "{s}. {s}", .{ h, PYTHON_MISSING_DOCTRINE }) catch dupe(gpa, PYTHON_MISSING_DOCTRINE);
+}
+
+test "a computer without python: run_python names the fix, and every tool set that can run python carries the shell and the PATH refresh" {
+    const t = std.testing;
+    // what run_python answers when the interpreter cannot be started
+    const msg = pythonMissingForModel(t.allocator);
+    defer t.allocator.free(msg);
+    inline for (.{ "install it with run_shell", "winget install Python.Python.3", "brew install python", "apt install python3", "refresh_path" }) |s|
+        try t.expect(std.mem.indexOf(u8, msg, s) != null);
+    // a swarm mind's full schema, a chat's schema and the compact belt all carry the install path
+    inline for (.{ "run_python", "run_shell", "tool_env" }) |v| {
+        try t.expect(std.mem.indexOf(u8, SCHEMA, "\"name\":\"" ++ v ++ "\"") != null);
+        try t.expect(std.mem.indexOf(u8, CHAT_SCHEMA, "\"name\":\"" ++ v ++ "\"") != null);
+        try t.expect(compactAllowed(v));
+    }
+    // the lean assembler set has no run_python, so it is never told to install what it cannot run
+    try t.expect(std.mem.indexOf(u8, ASSEMBLER_SCHEMA, "\"name\":\"run_python\"") == null);
+}
+
+test "run_shell's argv is the one the engine's checks start their second shell with" {
+    var b: [7][]const u8 = undefined;
+    const ps = shellArgv(&b, .powershell, ".\\x.ps1");
+    try std.testing.expectEqual(@as(usize, 7), ps.len);
+    try std.testing.expectEqualStrings("-ExecutionPolicy", ps[3]);
+    try std.testing.expectEqualStrings(".\\x.ps1", ps[6]);
+    try std.testing.expectEqualStrings("bash", shellArgv(&b, .bash, "./x.sh")[0]);
+    try std.testing.expectEqualStrings("/c", shellArgv(&b, .cmd, ".\\x.cmd")[2]);
+    try std.testing.expectEqualStrings("ps1", shellScriptExt(.powershell));
 }
 
 fn runPython(ctx: *ToolCtx, args_json: []const u8) []u8 {
@@ -5435,6 +5507,13 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                     defer gpa.free(reason);
                     var vb: [280]u8 = undefined;
                     obs.line(gpa, &log, elapsed, std.fmt.bufPrint(&vb, "swarm DONE ({s})", .{std.mem.trim(u8, reason, " \r\n\t")}) catch "swarm DONE");
+                    const not_run = checksNotRun(gpa, ctx.io, ctx.run_dir);
+                    defer gpa.free(not_run);
+                    if (not_run.len > 0) {
+                        const ln = std.fmt.allocPrint(gpa, "checks not run: {s} — {s}", .{ not_run, CHECKS_NOT_RUN_NOTE }) catch "";
+                        defer if (ln.len > 0) gpa.free(ln);
+                        if (ln.len > 0) obs.line(gpa, &log, elapsed, ln);
+                    }
                     verdict = "done";
                     break;
                 }

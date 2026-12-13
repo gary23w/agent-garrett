@@ -7107,21 +7107,117 @@ fn probeRowExecutes(w: *Worker, run_dir: []const u8, row: []const u8) ?[]const u
     const gpa = w.gpa;
     const workdir = std.fmt.allocPrint(gpa, "{s}/work", .{run_dir}) catch return null;
     defer gpa.free(workdir);
-    const pe = w.mem.environ orelse return null;
-    var env = pe.clone(gpa) catch return null;
+    var env = checkEnv(w) orelse return null;
     defer env.deinit();
+    var rr = runCheckRow(w, run_dir, workdir, &env, row, true);
+    defer rr.deinit(gpa);
+    // cut at the bound or a limit (so it ran), or the probe itself failed: not proof (runCheckRow: `refused` needs an end)
+    if (!rr.refused) return null;
+    return gpa.dupe(u8, clip(std.mem.trim(u8, rr.diag(), " \r\n\t"), 300)) catch null;
+}
+
+/// A declared row's environment: the worker's own, built the way run_shell builds a child's (tools.prepChildEnv: the
+/// tool_env overlay, Python's UTF-8 mode), with the model keys blanked. A program a mind installed with run_shell and
+/// put on the tool PATH (tool_env refresh_path, or NL_PYTHON_BIN) is found by the checks as it is by the mind's own
+/// tools; before this a check kept answering "'python' is not recognized" after the mind had installed it.
+fn checkEnv(w: *Worker) ?std.process.Environ.Map {
+    const pe = w.mem.environ orelse return null;
+    var env = pe.clone(w.gpa) catch return null;
+    tools.prepChildEnv(w.gpa, w.io, &env);
     inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH" }) |k| env.put(k, "") catch {};
-    // own script slot: the probe must not race/replace the round runner's .chk_row.cmd
-    const via = winRowViaScript(w, run_dir, row, ".chk_probe.cmd");
+    return env;
+}
+
+/// Appended to a row run in PowerShell. `powershell -File` exits 0 after a failing program, a failing cmdlet and a
+/// command it cannot find alike (measured with Windows PowerShell 5.1), so the row's own verdict is carried out here:
+/// a program's non-zero exit code first, then a failed last statement as 1.
+const PS_ROW_EXIT = "\r\n$__ok = $?\r\nif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\r\nif (-not $__ok) { exit 1 }\r\nexit 0\r\n";
+
+/// PowerShell refusing to PARSE a row (`&&` in Windows PowerShell 5.1, a cmd-only form): it ran nothing. Read only
+/// from a run the engine itself started in PowerShell (runCheckRow's second shell).
+fn psParseRefusal(out: []const u8) bool {
+    return std.mem.indexOf(u8, out, "CategoryInfo") != null and std.mem.indexOf(u8, out, ": ParserError: (") != null;
+}
+
+/// One run of a declared row, and whether the shell that ran it last refused to START it (nothing of the row ran:
+/// shellNonExec's wording). A run cut at its bound never counts as refused: it was running.
+const RowRun = struct {
+    r: bounded.Result,
+    refused: bool,
+
+    fn deinit(rr: *RowRun, gpa: std.mem.Allocator) void {
+        rr.r.deinit(gpa);
+    }
+    /// What a refusal or a failure is read from: stderr when it says anything, else stdout.
+    fn diag(rr: *const RowRun) []const u8 {
+        return if (std.mem.trim(u8, rr.r.stderr, " \r\n\t").len > 0) rr.r.stderr else rr.r.stdout;
+    }
+};
+
+/// Run ONE declared row the way the benchmark scores it (runDeclaredChecks) and the adoption gate probes it (`probe`).
+/// 1. The engine's own shell, cmd /C on Windows and /bin/sh -c elsewhere, so every row written for it runs exactly as
+///    it always has: `&&` chains, cmd's switches (`dir /b`), its quoting (winRowViaScript).
+/// 2. When that shell cannot START the row ("'cat' is not recognized"), the shell run_shell uses (tools.autoShell:
+///    PowerShell on Windows, bash where the machine has it). A mind proves a command with run_shell and then writes
+///    it as a check: on Windows `cat notes.md` ran in run_shell and could never run as a check. Skipped when that is
+///    the shell that just refused it (sh). A row PowerShell cannot parse or start either stays refused.
+fn runCheckRow(w: *Worker, run_dir: []const u8, workdir: []const u8, env: *const std.process.Environ.Map, row: []const u8, probe: bool) RowRun {
+    const gpa = w.gpa;
+    const bound_ms: u64 = if (probe) 25_000 else 240_000;
+    const limit: usize = if (probe) 16 << 10 else 48 << 10;
+    // Own script slots: the probe must not race/replace the round runner's. Rows run one at a time, and each shell is
+    // gone before bounded.run returns (it waits for the exit, or kills the tree at the bound).
+    const via = winRowViaScript(w, run_dir, row, if (probe) ".chk_probe.cmd" else ".chk_row.cmd");
     defer if (via.len > 0) gpa.free(@constCast(via));
     const row_arg: []const u8 = if (via.len > 0) via else row;
     const argv: [3][]const u8 = if (builtin.os.tag == .windows) .{ "cmd", "/C", row_arg } else .{ "/bin/sh", "-c", row };
-    var r = bounded.run(gpa, w.io, .{ .argv = &argv, .cwd = .{ .path = workdir }, .environ_map = &env, .bound_ms = 25_000, .stdout_limit = 16 << 10, .stderr_limit = 16 << 10 });
-    defer r.deinit(gpa);
-    if (!r.finished()) return null; // cut at the bound or a limit (so it ran), or the probe itself failed: not proof
-    if (!shellNonExec(r.stderr) and !shellNonExec(r.stdout)) return null;
-    const src = if (shellNonExec(r.stderr)) r.stderr else r.stdout;
-    return gpa.dupe(u8, clip(std.mem.trim(u8, src, " \r\n\t"), 300)) catch null;
+    // The bound guards a HUNG toolchain only (see runDeclaredChecks); head_tail lets a round's row run to its exit.
+    const r = bounded.run(gpa, w.io, .{ .argv = &argv, .cwd = .{ .path = workdir }, .environ_map = env, .bound_ms = bound_ms, .stdout_limit = limit, .stderr_limit = limit, .head_tail = !probe });
+    var first: RowRun = .{ .r = r, .refused = r.finished() and (shellNonExec(r.stderr) or shellNonExec(r.stdout)) };
+    if (!first.refused) return first;
+
+    const shell = tools.autoShell(gpa, w.io, env);
+    if (shell == .sh) return first;
+    const name = std.fmt.allocPrint(gpa, ".chk_{s}.{s}", .{ if (probe) "probe" else "row", tools.shellScriptExt(shell) }) catch return first;
+    defer gpa.free(name);
+    const sp = std.fmt.allocPrint(gpa, "{s}/{s}", .{ run_dir, name }) catch return first;
+    defer gpa.free(sp);
+    // PowerShell: UTF-8 with a BOM (Windows PowerShell reads a .ps1 without one in the ANSI code page) + PS_ROW_EXIT
+    const body = (if (shell == .powershell)
+        std.fmt.allocPrint(gpa, "\u{FEFF}{s}{s}", .{ row, PS_ROW_EXIT })
+    else
+        std.fmt.allocPrint(gpa, "{s}\n", .{row})) catch return first;
+    defer gpa.free(body);
+    std.Io.Dir.cwd().writeFile(w.io, .{ .sub_path = sp, .data = body }) catch return first;
+    // relative to the row's workdir (run_dir/work), as run_shell names its script relative to its cwd
+    const script_arg = std.fmt.allocPrint(gpa, if (builtin.os.tag == .windows) "..\\{s}" else "../{s}", .{name}) catch return first;
+    defer gpa.free(script_arg);
+    var abuf: [7][]const u8 = undefined;
+    var r2 = bounded.run(gpa, w.io, .{ .argv = tools.shellArgv(&abuf, shell, script_arg), .cwd = .{ .path = workdir }, .environ_map = env, .bound_ms = bound_ms, .stdout_limit = limit, .stderr_limit = limit, .head_tail = !probe });
+    if (r2.end == .unstarted) {
+        r2.deinit(gpa); // that shell is not on this machine: the first refusal stands
+        return first;
+    }
+    first.deinit(gpa);
+    const refused = r2.finished() and (shellNonExec(r2.stderr) or shellNonExec(r2.stdout) or
+        (shell == .powershell and (psParseRefusal(r2.stderr) or psParseRefusal(r2.stdout))));
+    return .{ .r = r2, .refused = refused };
+}
+
+/// What of the goal's declared checks could not run on this computer, left in the run dir for the chat's swarm_status
+/// (worker/chat/engine.zig checksNotRun): `.checks_unrunnable` = this round's rows no shell could start (rewritten
+/// every round, removed once every row runs), `.checks_refused` = rows refused at adoption as prose. Without it a hive
+/// whose checks never ran reads exactly like one whose checks passed. "" removes the note.
+fn leaveChecksNote(w: *Worker, run_dir: []const u8, name: []const u8, text: []const u8) void {
+    var pb: [1280]u8 = undefined;
+    const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ run_dir, name }) catch return;
+    if (text.len == 0) {
+        std.Io.Dir.cwd().deleteFile(w.io, p) catch {};
+        return;
+    }
+    var n: usize = @min(text.len, 900);
+    while (n < text.len and n > 0 and text[n] & 0xC0 == 0x80) n -= 1; // never cut inside a UTF-8 sequence
+    std.Io.Dir.cwd().writeFile(w.io, .{ .sub_path = p, .data = text[0..n] }) catch {};
 }
 
 /// PROSE SHAPE — a row that reads like a sentence rather than a command: no executable-shaped first token,
@@ -7157,6 +7253,8 @@ fn rowLooksLikeProse(row: []const u8) bool {
 fn gateDeclaredChecks(w: *Worker, run_dir: []const u8, rows: []const u8) []const u8 {
     const gpa = w.gpa;
     var keep: std.ArrayListUnmanaged(u8) = .empty;
+    var refused: std.ArrayListUnmanaged(u8) = .empty; // for swarm_status (leaveChecksNote)
+    defer refused.deinit(gpa);
     var rejected: u32 = 0;
     var it = std.mem.splitScalar(u8, rows, '\n');
     while (it.next()) |raw| {
@@ -7168,6 +7266,7 @@ fn gateDeclaredChecks(w: *Worker, run_dir: []const u8, rows: []const u8) []const
         if (rowLooksLikeProse(row)) if (probeRowExecutes(w, run_dir, row)) |why| {
             defer gpa.free(@constCast(why));
             rejected += 1;
+            refused.print(gpa, "{s}`{s}` (refused as prose, not a command)", .{ if (refused.items.len > 0) "; " else "", row }) catch {};
             const note = std.fmt.allocPrint(gpa, "REFUSED as an acceptance check — this reads as prose, not a command, and the shell confirms it cannot execute it, so it could only ever score 0 and would pin the fitness curve there for the whole run: {s} The run falls back to required-file coverage. If this was meant to be a check, restate it as a runnable command (e.g. `npm test` or `python -m pytest -q`).", .{why}) catch (gpa.dupe(u8, "REFUSED as an acceptance check — prose, not a command.") catch "");
             defer if (note.len > 0) gpa.free(@constCast(note));
             w.act("engine", 0, "acceptance_reject", row, note);
@@ -7176,6 +7275,7 @@ fn gateDeclaredChecks(w: *Worker, run_dir: []const u8, rows: []const u8) []const
         if (keep.items.len > 0) keep.append(gpa, '\n') catch {};
         keep.appendSlice(gpa, row) catch {};
     }
+    leaveChecksNote(w, run_dir, ".checks_refused", refused.items);
     if (rejected == 0) {
         keep.deinit(gpa);
         return rows;
@@ -7226,13 +7326,11 @@ fn runDeclaredChecks(w: *Worker, run_dir: []const u8) BenchResult {
     const gpa = w.gpa;
     const workdir = std.fmt.allocPrint(gpa, "{s}/work", .{run_dir}) catch return .{ .status = .err };
     defer gpa.free(workdir);
-    const pe = w.mem.environ orelse return .{ .status = .err };
-    var env = pe.clone(gpa) catch return .{ .status = .err };
+    var env = checkEnv(w) orelse return .{ .status = .err };
     defer env.deinit();
-    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH" }) |k| env.put(k, "") catch {};
     var passed: u32 = 0;
     var total: u32 = 0;
-    var unrunnable: u32 = 0; // rows the SHELL refused to start — never counted as code failures (see shellNonExec)
+    var unrunnable: u32 = 0; // rows no shell would start — never counted as code failures (see shellNonExec)
     var fl: std.ArrayListUnmanaged(u8) = .empty;
     var hl: std.ArrayListUnmanaged(u8) = .empty;
     defer hl.deinit(gpa);
@@ -7241,12 +7339,7 @@ fn runDeclaredChecks(w: *Worker, run_dir: []const u8) BenchResult {
         const cmd = std.mem.trim(u8, raw, " \r\t");
         if (cmd.len == 0) continue;
         total += 1;
-        // Rows run sequentially, so one script slot is safely reused; the shell that reads it is gone
-        // before bounded.run returns (it waits for the exit, or kills the tree at the bound).
-        const via = winRowViaScript(w, run_dir, cmd, ".chk_row.cmd");
-        defer if (via.len > 0) gpa.free(@constCast(via));
-        const row_arg: []const u8 = if (via.len > 0) via else cmd;
-        const argv: [3][]const u8 = if (builtin.os.tag == .windows) .{ "cmd", "/C", row_arg } else .{ "/bin/sh", "-c", cmd };
+        // runCheckRow: the engine's shell, then run_shell's when that one cannot start the row.
         // The bound guards a HUNG toolchain only — deliberately generous, because a cold `cargo build` or
         // first `go build` legitimately takes minutes; per-test speed budgets belong in the declared command.
         // It is ONE deadline for the row: std.process.run's timeout restarted at every line the row printed,
@@ -7255,8 +7348,9 @@ fn runDeclaredChecks(w: *Worker, run_dir: []const u8) BenchResult {
         // `pytest -v` or verbose `cargo test` scored as a failure. The feedback below reads the first and last 48 KB of
         // each stream: errorHeaders' first failing points and checkDiag's first error are at the top (a compiler's
         // root cause), a test runner's summary and checkDiag's no-error fallback at the bottom.
-        var r = bounded.run(gpa, w.io, .{ .argv = &argv, .cwd = .{ .path = workdir }, .environ_map = &env, .bound_ms = 240_000, .stdout_limit = 48 << 10, .stderr_limit = 48 << 10, .head_tail = true });
-        defer r.deinit(gpa);
+        var rr = runCheckRow(w, run_dir, workdir, &env, cmd, false);
+        defer rr.deinit(gpa);
+        const r = &rr.r;
         if (!r.finished()) {
             if (fl.items.len > 0) fl.appendSlice(gpa, "; ") catch {};
             switch (r.end) {
@@ -7270,12 +7364,12 @@ fn runDeclaredChecks(w: *Worker, run_dir: []const u8) BenchResult {
             passed += 1;
             continue;
         }
-        const diag_src = if (std.mem.trim(u8, r.stderr, " \r\n\t").len > 0) r.stderr else r.stdout;
+        const diag_src = rr.diag();
         // HARNESS, NOT CODE. A row the shell never started tells us nothing about the project, so it must not
         // ride in the denominator: counted there it pins pct at 0 and the swarm burns the whole run "fixing" a
         // failure its edits cannot reach. Note the asymmetry that makes this safe — the test is the shell's own
         // refusal text, never the exit code, so a check that RAN and failed still lands in the normal path below.
-        if (shellNonExec(diag_src) or shellNonExec(r.stdout)) {
+        if (rr.refused) {
             unrunnable += 1;
             if (hl.items.len > 0) hl.appendSlice(gpa, "; ") catch {};
             const he = std.fmt.allocPrint(gpa, "`{s}` — {s}", .{ cmd, clip(std.mem.trim(u8, diag_src, " \r\n\t"), 200) }) catch "";
@@ -7301,6 +7395,7 @@ fn runDeclaredChecks(w: *Worker, run_dir: []const u8) BenchResult {
         defer gpa.free(entry);
         fl.appendSlice(gpa, entry) catch {};
     }
+    leaveChecksNote(w, run_dir, ".checks_unrunnable", if (unrunnable > 0) hl.items else "");
     if (total == 0) return .{ .status = .no_tests };
     const runnable = total - unrunnable;
     if (runnable == 0) {
@@ -7426,6 +7521,112 @@ test "a declared check is scored by its exit code however much it prints: a pass
     try std.testing.expect(std.mem.indexOf(u8, res.failures, " exit 1 — ALL failing points: error[E0001]: first failing point ; error[E0002]: last failing point || first in detail: error[E0001]: first failing point") != null);
 }
 
+test "a declared row the engine's shell cannot start runs in run_shell's shell and is scored by its own exit; one no shell can start is left for swarm_status (real shell)" {
+    const gpa = std.testing.allocator;
+    const environ: std.process.Environ = if (builtin.os.tag == .windows) .{ .block = .global } else .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-declared-shells-tmp";
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    _ = cwd.createDirPathStatus(io, root ++ "/work", .default_dir) catch {};
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/work/seen.txt", .data = "here\n" });
+    var env = try environ.createMap(gpa);
+    defer env.deinit();
+    var w = Worker{
+        .gpa = gpa,
+        .io = io,
+        .scratch = std.heap.ArenaAllocator.init(gpa),
+        .run_dir = root,
+        .ev_path = root ++ "/events.jsonl",
+        .ctl_path = root ++ "/control.jsonl",
+        .stop_path = root ++ "/STOP",
+        .mem = Mem.init(gpa, io, root ++ "/no-neuron.exe", root ++ "/hive.db"),
+        .base_url = "",
+        .key = "",
+        .model = "fake-model",
+    };
+    defer w.scratch.deinit();
+    w.mem.environ = &env;
+    // Each row's first word is one the engine's own shell (cmd / dash) does not know, except the chain, which stays there.
+    // Windows: `cat` and `$code` are PowerShell's; POSIX: `[[` is bash's (run straight by a /bin/sh that is bash).
+    const rows = if (builtin.os.tag == .windows)
+        "cat seen.txt\n" ++ // passes in PowerShell: the measured `cat notes.md` case
+            "cat missing.txt\n" ++ // a cmdlet that fails: exit 1, a code failure, not unrunnable
+            "$code = 3; cmd /c exit $code\n" ++ // a program that fails: its own code, where `powershell -File` said 0
+            "nosuch-program-xyz --version\n" ++ // neither shell can start it
+            "echo one&& echo two" // a cmd chain Windows PowerShell 5.1 cannot parse: cmd runs it, as before
+    else
+        "[[ -f seen.txt ]]\n" ++
+            "[[ -f missing.txt ]]\n" ++
+            "[[ 1 ]] && exit 3\n" ++
+            "nosuch-program-xyz --version\n" ++
+            "echo one && echo two";
+    w.checks_str = rows;
+    const res = runDeclaredChecks(&w, root);
+    defer gpa.free(res.failures);
+    try std.testing.expectEqual(@as(u32, 4), res.total); // the unrunnable row is out of the denominator
+    try std.testing.expectEqual(@as(u32, 2), res.passed);
+    try std.testing.expect(std.mem.indexOf(u8, res.failures, "missing.txt` exit 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.failures, " exit 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.failures, "1 declared row(s) could NOT BE EXECUTED") != null);
+    // the chat's swarm_status reads the round's note; a round where every row runs removes it
+    const note = tools.checksNotRun(gpa, io, root);
+    defer gpa.free(note);
+    try std.testing.expect(std.mem.indexOf(u8, note, "`nosuch-program-xyz --version`") != null);
+    w.checks_str = if (builtin.os.tag == .windows) "cat seen.txt" else "[[ -f seen.txt ]]";
+    const res2 = runDeclaredChecks(&w, root);
+    defer gpa.free(res2.failures);
+    try std.testing.expectEqual(@as(u32, 1), res2.passed);
+    const gone = tools.checksNotRun(gpa, io, root);
+    defer gpa.free(gone);
+    try std.testing.expectEqualStrings("", gone);
+}
+
+test "a declared row runs in run_shell's child environment: what a mind put in the tool-env overlay reaches the checks (real shell)" {
+    const gpa = std.testing.allocator;
+    const environ: std.process.Environ = if (builtin.os.tag == .windows) .{ .block = .global } else .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-declared-overlay-tmp";
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    _ = cwd.createDirPathStatus(io, root ++ "/work", .default_dir) catch {};
+    // what `tool_env set` / `refresh_path` leave in {data}/tool-env.json after a mind installs a program
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/tool-env.json", .data = "{\"NL_CHECK_MARK\":\"from-overlay\"}" });
+    tools.setToolEnvPath(root);
+    defer tools.clearToolEnvPath();
+    var env = try environ.createMap(gpa);
+    defer env.deinit();
+    var w = Worker{
+        .gpa = gpa,
+        .io = io,
+        .scratch = std.heap.ArenaAllocator.init(gpa),
+        .run_dir = root,
+        .ev_path = root ++ "/events.jsonl",
+        .ctl_path = root ++ "/control.jsonl",
+        .stop_path = root ++ "/STOP",
+        .mem = Mem.init(gpa, io, root ++ "/no-neuron.exe", root ++ "/hive.db"),
+        .base_url = "",
+        .key = "",
+        .model = "fake-model",
+    };
+    defer w.scratch.deinit();
+    w.mem.environ = &env;
+    w.checks_str = if (builtin.os.tag == .windows)
+        "if \"%NL_CHECK_MARK%\"==\"from-overlay\" (exit /b 0) else (exit /b 1)"
+    else
+        "[ \"$NL_CHECK_MARK\" = from-overlay ]";
+    const res = runDeclaredChecks(&w, root);
+    defer gpa.free(res.failures);
+    try std.testing.expectEqual(@as(u32, 1), res.total);
+    try std.testing.expectEqual(@as(u32, 1), res.passed);
+}
+
 /// GET `url`, returning just the HTTP status code (0 = nothing answered). Local-probe shaped: tight
 /// per-request timeouts; the retry cadence lives in the caller's boot window. A loopback url (the
 /// normal declared-PROBE shape) goes in-process; anything else still rides curl for TLS/remote.
@@ -7492,7 +7693,12 @@ fn declaredSmoke(w: *Worker, run_dir: []const u8, round: u32) void {
     const sep = std.fmt.allocPrint(gpa, "{s}/.smoke_stderr", .{run_dir}) catch "";
     defer if (sep.len > 0) gpa.free(sep);
     const sef: ?std.Io.File = if (sep.len > 0) (std.Io.Dir.cwd().createFile(w.io, sep, .{}) catch null) else null;
-    var child = std.process.spawn(w.io, .{ .argv = &argv, .cwd = .{ .path = workdir }, .stdin = .ignore, .stdout = .ignore, .stderr = if (sef) |f| .{ .file = f } else .ignore, .create_no_window = true }) catch {
+    // run_shell's child environment (tools.prepChildEnv), so a server a mind booted with run_shell after installing
+    // its runtime boots here too; without the worker's map the boot inherits this process's, as it always did
+    var smoke_env: ?std.process.Environ.Map = if (w.mem.environ) |pe| (pe.clone(gpa) catch null) else null;
+    defer if (smoke_env) |*m| m.deinit();
+    if (smoke_env) |*m| tools.prepChildEnv(gpa, w.io, m);
+    var child = std.process.spawn(w.io, .{ .argv = &argv, .cwd = .{ .path = workdir }, .environ_map = if (smoke_env) |*m| m else null, .stdin = .ignore, .stdout = .ignore, .stderr = if (sef) |f| .{ .file = f } else .ignore, .create_no_window = true }) catch {
         if (sef) |f| f.close(w.io);
         w.smoke_ok = false;
         w.smoke_str = std.fmt.allocPrint(gpa, "RUNTIME FAIL: the declared smoke `{s}` could not be spawned at all.", .{clip(w.smoke_cmd, 120)}) catch "";
