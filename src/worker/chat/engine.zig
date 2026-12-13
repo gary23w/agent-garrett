@@ -24,6 +24,7 @@ const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Ga
 const cftools = @import("../cftools.zig"); // and the belt entries those tools are advertised by
 const cf_garrett = @import("../../config/cf_garrett.zig"); // the user's own Agent Garrett: where it answers, the derived bearer
 const garrett = @import("../garrett.zig"); // and the two verbs that put it on a turn's belt
+const sentinel_local = @import("../../config/sentinel_local.zig"); // the sentinel run here, added to the account's Sentinel answer
 const recipes = @import("../recipes.zig"); // recipe tools: the per-turn granted set advertised in turn_tools + resolved onto ctx.grants
 const plugins = @import("../../plug/plugins.zig"); // user extensions: prompt/policy/tool hooks over the sandboxed Lua runtime
 const pixelrag = @import("../pixelrag.zig"); // browser-free image attachment ingest (OCR → pixel-RAG index)
@@ -13032,10 +13033,11 @@ fn runRouted(app: *App, ctx: *tools.ToolCtx, conv_dir: []const u8, ctrl_cursor: 
     // not be delegated to the client, whose MCP config files have never held it (garrett.fromMcpCall).
     if (garrett.fromMcpCall(app.gpa, name, args)) |gar_args| {
         defer app.gpa.free(gar_args);
-        return tools.execute(ctx, "garrett", gar_args);
+        return sentinel_local.withLocal(app, ctx.caps == .full, "garrett", gar_args, tools.execute(ctx, "garrett", gar_args));
     }
     return switch (toolRoute(tool_client, name)) {
-        .server => tools.execute(ctx, name, args),
+        // the account's Sentinel answer knows only computers enrolled with the service: the one run here is added
+        .server => sentinel_local.withLocal(app, ctx.caps == .full, name, args, tools.execute(ctx, name, args)),
         .client => delegateTool(app, conv_dir, id, name, args, ctrl_cursor, no_ack_streak),
         .cloudflare => cfClientTool(app, ctx, conv_dir, ctrl_cursor, name, args, no_ack_streak),
     };

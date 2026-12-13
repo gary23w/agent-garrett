@@ -24,6 +24,7 @@ const osc = @import("../oscillation.zig");
 const sup_mod = @import("../control/supervisor.zig"); // readTail (bounded event-log reads for swarm_status)
 const cpaths = @import("paths.zig"); // conv → build-tree mapping (scheduled runs live under _sched/{task}/runs/)
 const garrett = @import("../garrett.zig");
+const sentinel_local = @import("../../config/sentinel_local.zig"); // the sentinel run here, added to the account's Sentinel answer
 const cf_garrett = @import("../../config/cf_garrett.zig");
 const plugins = @import("../../plug/plugins.zig"); // plugin registry: policy gate + plug_* tool dispatch on the direct tool surface
 
@@ -157,7 +158,8 @@ pub fn chatTool(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             preg.policyGate(app.gpa, u.id, app.auth.isAdmin(u), safeSeg(body.dir), tool, body.args)
         else
             null;
-        const result = denial orelse garrett.run(.{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = if (pair) |c| c.mcp_url else "", .token = if (pair) |c| c.token else "" }, tool, body.args);
+        const answer = denial orelse garrett.run(.{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = if (pair) |c| c.mcp_url else "", .token = if (pair) |c| c.token else "" }, tool, body.args);
+        const result = if (denial == null) sentinel_local.withLocal(app, app.auth.isAdmin(u), tool, body.args, answer) else answer;
         scrubUtf8(result);
         defer if (result.len > 0) app.gpa.free(result);
         return res.json(.{ .ok = true, .tool = tool, .result = result }, .{});
