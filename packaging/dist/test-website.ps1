@@ -1,6 +1,8 @@
 param([Parameter(Mandatory)][ValidateSet('staged','live')][string]$Channel)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable hosted runner' }
+$candidateVersion = $env:GARRETT_VERSION
+if ($Channel -eq 'staged' -and !$candidateVersion) { throw 'Set GARRETT_VERSION for the staged installer' }
 $release = 'https://github.com/gary23w/agent-garrett/releases/download/v1.1.51'
 $previous = "$release/install-previous-v1.1.51.ps1"
 $location = Join-Path $env:LOCALAPPDATA 'Programs\Garrett'
@@ -25,8 +27,8 @@ $source = if ($Channel -eq 'live') {
     Invoke-RestMethod -UseBasicParsing -Uri 'https://agent.garrettstimpson.ca/install.ps1'
 } else { $expected }
 if ($source -isnot [string] -or $source -cne $expected) { throw 'Unexpected installer response' }
-# The published one-liner runs the script from memory, with no local script path or pinned version.
-Remove-Item -LiteralPath Env:GARRETT_VERSION
+# Only the live one-liner should resolve the latest stable release.
+$env:GARRETT_VERSION = if ($Channel -eq 'live') { $null } else { $candidateVersion }
 & ([scriptblock]::Create($source))
 if ((Get-ItemProperty -LiteralPath $key).InstallLocation -ne $location) { throw 'Missing install entry' }
 if ((New-Object -ComObject WScript.Shell).CreateShortcut($linkPath).TargetPath -ne "$location\garrett.exe") { throw 'Wrong shortcut' }

@@ -26,12 +26,13 @@ fi
 mkdir -p "$dir/data"
 echo saved > "$dir/data/state"
 if [ "$candidate" = source ]; then
+  : "${GARRETT_VERSION:?Set GARRETT_VERSION for the staged installer}"
   cp scripts/install.sh candidate.sh
 else
+  unset GARRETT_VERSION
   curl -fsSL --retry 3 "$candidate" -o candidate.sh
 fi
 cmp scripts/install.sh candidate.sh
-unset GARRETT_VERSION
 sh < candidate.sh
 test "$("$HOME/.local/bin/garrett" --build-version)" = 1.1.56
 if [[ "$RUNNER_OS" == macOS ]]; then
