@@ -63,13 +63,13 @@ echo preserved > "$profile/state"
 for cycle in 1 2; do
   "${install_cmd[@]}"
   if command -v pacman >/dev/null; then
-    test "$(pacman -Q agent-garrett-bin)" = 'agent-garrett-bin 1.1.54-1'
+    test "$(pacman -Q agent-garrett-bin)" = 'agent-garrett-bin 1.1.55-1'
   elif command -v dpkg-query >/dev/null; then
-    test "$(dpkg-query -W -f='${Version} ${Architecture}' agent-garrett)" = "1.1.54 $(dpkg --print-architecture)"
+    test "$(dpkg-query -W -f='${Version} ${Architecture}' agent-garrett)" = "1.1.55 $(dpkg --print-architecture)"
   else
-    test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE} %{ARCH}' agent-garrett)" = "1.1.54-1 $(uname -m)"
+    test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE} %{ARCH}' agent-garrett)" = "1.1.55-1 $(uname -m)"
   fi
-  python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.54
+  python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.55
   "${remove_cmd[@]}"
   test ! -e /usr/bin/agent-garrett
   grep -qx preserved "$profile/state"
