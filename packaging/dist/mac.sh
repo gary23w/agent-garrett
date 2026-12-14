@@ -6,11 +6,15 @@ app="Agent Garrett.app"
 mac="$app/Contents/MacOS"
 res="$app/Contents/Resources"
 mkdir -p "$mac/bin" "$res" output
+python3 test_mac_signing.py
 for cpu in arm64 x86_64; do
   python3 stage.py "macos-$cpu" "$cpu"
+  for program in garrett bin/neuron; do
+    python3 mac_signing.py prepare "$cpu/$program" "$cpu/$program.ready"
+  done
 done
 for program in garrett bin/neuron; do
-  lipo -create "arm64/$program" "x86_64/$program" -output "$mac/$program"
+  lipo -create "arm64/$program.ready" "x86_64/$program.ready" -output "$mac/$program"
   lipo "$mac/$program" -verify_arch x86_64 arm64
   chmod 755 "$mac/$program"
 done
@@ -45,6 +49,12 @@ for target in "$mac/bin/neuron" "$mac/garrett" "$app"; do
   codesign --force --sign - "$target"
 done
 codesign --verify --deep --strict --verbose=2 "$app"
+for cpu in arm64 x86_64; do
+  for program in garrett bin/neuron; do
+    lipo "$mac/$program" -thin "$cpu" -output "$cpu/$program.signed"
+    python3 mac_signing.py verify "$cpu/$program" "$cpu/$program.signed"
+  done
+done
 export HOME="$(mktemp -d)/Garrett Test"
 mkdir "$HOME"
 test "$("$mac/AgentGarrett" --build-version)" = "$version"
