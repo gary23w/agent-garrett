@@ -23,6 +23,7 @@ const http = @import("../gateway/http.zig");
 const cf_oauth = @import("cf_oauth.zig"); // the one curl transport, and the PKCE and encoding helpers
 const cf_garrett = @import("cf_garrett.zig");
 const garrett_account = @import("garrett_account.zig"); // its kept answer is dropped on sign-in and sign-out
+const garrett_seal = @import("garrett_seal.zig");
 const garrett_chats = @import("garrett_chats.zig"); // the web app's chats, mirrored down after a sign-in
 const App = http.App;
 
@@ -336,6 +337,7 @@ pub fn forget(app: *App, uid: u64) void {
     }
     app.vault.del(uid, PROVIDER);
     garrett_account.forget(app.io);
+    garrett_seal.forget(app.io); // the account's data key leaves memory with its sign-in
 }
 
 // ------------------------------------------------------------------------------ tests

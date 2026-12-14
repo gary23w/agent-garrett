@@ -22,6 +22,7 @@ test {
     _ = @import("config/sentinel_local.zig"); // the sentinel run here: gated routes, the agent's answers, cases, verdicts, the model's answer
     _ = @import("config/garrett_model.zig"); // the signed-in account, flattened for the desk
     _ = @import("config/garrett_chats.zig"); // the web app's chats, mirrored into the conversation list
+    _ = @import("config/garrett_seal.zig"); // another account's chats and workspaces: sealed to its key, opened by it alone
     _ = @import("config/cf_garrett.zig"); // Agent Garrett's derived pair, read back from the state file
     _ = @import("worker/garrett.zig"); // Agent Garrett's belt: the two verbs over one JSON-RPC POST each — via fakehttp
     _ = @import("config/cf_tunnel.zig"); // the tunnel: gated routes, token-free state, the permission explanation, Access claims, hostname changes — via fakehttp

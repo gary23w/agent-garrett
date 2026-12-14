@@ -17,6 +17,7 @@ const httpz = @import("httpz");
 const http = @import("../gateway/http.zig");
 const garrett = @import("../worker/garrett.zig"); // rpc: the one MCP call
 const garrett_oauth = @import("garrett_oauth.zig");
+const garrett_seal = @import("garrett_seal.zig"); // the signed-in account's chats opened, the others' sealed
 const App = http.App;
 
 const FRESH_S: i64 = 60;
@@ -296,6 +297,8 @@ pub fn account(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try render(a, &out, true, acct, nowS(app.io));
     // Only an answer the service gave is kept: an unreachable service is asked again on the next poll.
     if (acct.ok) keep(app.io, u.id, out.items, acct.member);
+    // The service has said whose sign-in this is: that account's chats are opened, every other account's sealed.
+    if (acct.ok) garrett_seal.kick(app, u.id, acct.email);
     res.body = try res.arena.dupe(u8, out.items);
 }
 

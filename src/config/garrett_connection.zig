@@ -10,6 +10,7 @@ const http = @import("../gateway/http.zig");
 const security_runtime = @import("../worker/garrett.zig");
 const garrett_oauth = @import("garrett_oauth.zig");
 const garrett_chats = @import("garrett_chats.zig");
+const garrett_seal = @import("garrett_seal.zig");
 const cf_garrett = @import("cf_garrett.zig");
 const App = http.App;
 const badReq = http.badReq;
@@ -22,6 +23,9 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const managed = cf_garrett.managedFor(app, u.id, a);
     const paired = managed.present and managed.creds != null;
     if (paired and garrett_oauth.signedIn(app, u.id)) garrett_chats.kick(app, u.id, false);
+    // Nobody is signed in or connected: every account's chats on this computer are sealed (garrett_seal.zig).
+    // This asks the sign-in kept here, not the network, so being offline never seals a signed-in account's own.
+    if (!paired and !garrett_oauth.signedIn(app, u.id)) garrett_seal.kick(app, u.id, null);
     try res.json(.{ .ok = true, .managed = true, .legacy = false, .launched = paired, .url = if (paired) cf_garrett.MCP_URL else "", .mcp_url = if (paired) cf_garrett.MCP_URL else "", .status = if (paired) "connected" else "disconnected", .runtime_phase = if (paired) "connected" else "none", .runtime_ready = paired, .runtime_building = false, .tools = managed.tools, .checked_at = managed.checked_at, .cloud_sync_pending = false, .@"error" = "", .dashboard = cf_garrett.DASHBOARD }, .{});
 }
 
