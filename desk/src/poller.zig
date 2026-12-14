@@ -559,7 +559,7 @@ pub const Poller = struct {
             const n = @min(key.len, self.store.settings.token.len);
             @memcpy(self.store.settings.token[0..n], key[0..n]);
             self.store.settings.token_len = @intCast(n);
-            log.info("token synced from .desktop_key ({d} chars, prefix {s})", .{ key.len, key[0..@min(key.len, 8)] });
+            log.info("token synced from .desktop_key ({d} chars)", .{key.len});
         }
     }
 
@@ -1119,7 +1119,7 @@ pub const Poller = struct {
     /// browser), takes it as a plain argv element (no cmd re-quoting), is a GUI-subsystem binary (no
     /// console flash), and our URLs are fully percent-encoded so its one known quirk (spaces) can't bite.
     fn openUrl(self: *Poller, url: []const u8) void {
-        log.info("poller.openUrl {s}", .{url[0..@min(url.len, 80)]});
+        log.info("poller.openUrl ({d}b) {s}", .{ url.len, log.content(url, 80) });
         const argv: []const []const u8 = switch (builtin.os.tag) {
             .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
             .macos => &.{ "open", url },

@@ -7440,7 +7440,7 @@ pub const Chat = struct {
         }
         const full = std.mem.trim(u8, self.stream.content.items, " \r\n\t");
         const reason = std.mem.trim(u8, self.stream.reasoningStr(), " \r\n\t");
-        log.info("chat turn done in {d}s ({d} chars, {d} reasoning); cast_detected={} reply_head={s}", .{ now - self.stream.started_s, self.stream.content.items.len, self.stream.reasoning.items.len, castGoal(full) != null, full[0..@min(full.len, 90)] });
+        log.info("chat turn done in {d}s ({d} chars, {d} reasoning); cast_detected={} reply_head={s}", .{ now - self.stream.started_s, self.stream.content.items.len, self.stream.reasoning.items.len, castGoal(full) != null, log.content(full, 90) });
         self.recordMetric(kind, true, self.stream.content.items.len); // one perf sample per completed turn (Metrics tab)
         // Assume this turn is a plain answer; the action dispatchers (tool/shell/cast) flip it true. maybeLoop
         // reads it to decide whether the auto-loop keeps going (working) or stops (the veil just replied).
@@ -8608,7 +8608,7 @@ pub const Chat = struct {
                             var nb: [420]u8 = undefined;
                             const note = std.fmt.bufPrint(&nb, "(steered the hive: {s})", .{body[0..@min(body.len, 360)]}) catch "(steered the hive)";
                             self.appendMsg(dd, .cast_note, note);
-                            log.info("chat steer: {s}", .{body[0..@min(body.len, 120)]});
+                            log.info("chat steer ({d}b): {s}", .{ body.len, log.content(body, 120) });
                         } else self.appendMsg(dd, .cast_note, "(could not deliver the steer to the hive)");
                     } else self.appendMsg(dd, .cast_note, "(no live cast to steer)");
                 }
@@ -9106,7 +9106,7 @@ pub const Chat = struct {
 
         var stbuf: [96]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&stbuf, "running {s}...", .{name}) catch "running a tool...");
-        log.info("chat tool: run {s} args={s}", .{ name, args[0..@min(args.len, 100)] });
+        log.info("chat tool: run {s} args({d}b)={s}", .{ name, args.len, log.content(args, 100) });
 
         // the active conversation id → a per-conversation build workdir the server writes into + the console cd's to.
         // The veil's PARALLEL attempt (in_veil_work) targets this SAME dir too — it joins the hive's build rather
@@ -9146,7 +9146,7 @@ pub const Chat = struct {
             tool_failed = true;
         } else if (self.runner().runTool(self.io, self.gpa, w.buffered())) |resp| {
             defer if (resp.body.len > 0) self.gpa.free(resp.body);
-            log.info("chat tool: {s} -> status={d} body={s}", .{ name, resp.status, resp.body[0..@min(resp.body.len, 160)] });
+            log.info("chat tool: {s} -> status={d} body({d}b)={s}", .{ name, resp.status, resp.body.len, log.content(resp.body, 160) });
             result = extractToolResult(resp.body, &rbuf);
             // the server marks a failed tool with "ok":false (a non-200 is a transport/route failure) — either
             // way this call did not succeed, which the same-tool-same-arg escalation below counts.
@@ -9324,7 +9324,7 @@ pub const Chat = struct {
         }
         var stbuf: [96]u8 = undefined;
         self.setStatus(std.fmt.bufPrint(&stbuf, "running: {s}", .{cmdbuf[0..@min(cn, 60)]}) catch "running a command...");
-        log.info("chat RUN (approved): {s}", .{cmdbuf[0..@min(cn, 120)]});
+        log.info("chat RUN (approved, {d}b): {s}", .{ cn, log.content(cmdbuf[0..cn], 120) });
         self.consoleStart(dd, true, cmdbuf[0..cn]);
     }
 

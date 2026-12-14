@@ -94,6 +94,29 @@ pub fn err(comptime fmt: []const u8, args: anytype) void {
     emit(.err, fmt, args);
 }
 
+/// What a log line may carry in place of the user's own words: chat text, a reply, a steer, a tool's
+/// arguments or output, a shell command, a URL. The log file sits in the data dir as plain text and outlives
+/// the chat it quotes (deleting a conversation does not edit the log), so a caller never formats such text
+/// straight into a line: it passes it through here with the most it would have shown, and logs the length
+/// beside it. Returns the slice the line should print.
+pub fn content(text: []const u8, cap: usize) []const u8 {
+    // Trace mode changes how many events we record. Never include their payloads.
+    const marker = "[redacted]";
+    return if (text.len == 0) "" else marker[0..@min(cap, marker.len)];
+}
+
+test "desktop log redacts private text even with tracing enabled" {
+    const previous = traceEnabled();
+    defer setTraceEnabled(previous);
+    for ([_]bool{ false, true }) |enabled| {
+        setTraceEnabled(enabled);
+        try std.testing.expectEqualStrings("[redacted]", content("private chat text", 90));
+        try std.testing.expectEqualStrings("[redacted]", content("https://example.org/private", 80));
+        try std.testing.expectEqualStrings("", content("", 100));
+        try std.testing.expectEqualStrings("", content("private", 0));
+    }
+}
+
 /// Function-entry tracing: one call at the top of (almost) every non-hot-path function in the desktop app,
 /// so a live run's veil-desk.log reads as a call trace (which function ran, in what order, with what key
 /// arguments). Deliberately excluded from main.zig's per-frame draw/render functions (60fps would flood the
