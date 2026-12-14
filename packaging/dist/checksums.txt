@@ -1,9 +1,14 @@
 4eec48ca27b7a93abcfc0c67568896db356040be28e988aa8b188ac33699da80  agent-garrett_1.1.56_amd64.deb
 901830cbd5a83ecb6b044f120b2cd976e0586442cf066d51d7b5d004dd99a67c  agent-garrett_1.1.56_arm64.deb
 f337ef08698d6b4e07c35c70ec9b630de2d1a197975f94bf7d6d1045346a6ee7  Agent-Garrett-1.1.56-aarch64.AppImage
+ec4e10a466449907c7ebd785fe39d1a8aa8897de7a1ec442ab6d21a06ee50c9e  Agent-Garrett-1.1.56-aarch64.flatpak
 d099c126214f81fd9f6be44573145f7ac4f49b4887b81eaac14d99e2266ad993  agent-garrett-1.1.56-linux-arm64.tar.gz
 4da954493f6d0a64608d0a93a2510c14b8e85f4604a59da9562b1ec0095d5137  agent-garrett-1.1.56-linux-x86_64.tar.gz
+8ccd83232baa8ec3611c9baada4abdb0cf20d93103e9c2871fb282dd587e1a55  Agent-Garrett-1.1.56-universal-macos.zip
+e1e864537e1de41c036063be129c5f9cd9a319d9dc9bad6809f7469c2bfcb32a  Agent-Garrett-1.1.56-windows-arm64-setup.exe
+1a395186f1b551ccaf5b8d95965605ca265f31a0b5e3bc8fbec2bc120f03d125  Agent-Garrett-1.1.56-windows-x64-setup.exe
 1d3843e990389aa4a21180455d1ac05727d3c5c12d342637c610bdfc6b26c330  Agent-Garrett-1.1.56-x86_64.AppImage
+e294765f53843edc46d08364871488f5d9bf6f060f162fc0bbdb724608d9e852  Agent-Garrett-1.1.56-x86_64.flatpak
 2468956be9e9629f9ed77c990bb0af7699377fe3d39beaa57fc63b7aa979be74  agent-garrett-bin-1.1.56-1-aarch64.pkg.tar.zst
 111edcc35d31b34490c1f2eb2e77dbbd5be592a03f41ac9b721b297632021cea  agent-garrett-bin-1.1.56-1-x86_64.pkg.tar.zst
 3618538e635f70c5fba8c5c3f52149fdc1e7acad01d09fca9430b5e94475fc3c  agent-garrett-v1.1.56-linux-x86_64-avx2.zip
