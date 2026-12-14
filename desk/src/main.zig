@@ -3893,8 +3893,10 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     var mb: [16]u8 = undefined;
     if (a.email.len > 0) y = helpPara(t.z("{s}{s}{s}", .{ a.email.str(), if (a.workspace.len > 0) "  -  workspace: " else "", a.workspace.str() }), x, y, colw);
     y = helpPara(if (!a.active) t.z("No active plan.", .{}) else if (a.cancel) t.z("Plan: {s} (ends at the close of this period)", .{a.plan_name.str()}) else t.z("Plan: {s}", .{a.plan_name.str()}), x, y, colw);
-    if (a.day_on) y = helpPara(if (a.day_limit < 0) t.z("Hosted model requests today: {d} (no daily limit)", .{a.day_used}) else t.z("Hosted model requests today: {d} of {d} used, {d} left", .{ a.day_used, a.day_limit, @max(a.day_remaining, 0) }), x, y, colw);
-    if (a.month_on) y = helpPara(t.z("AI credits this month: {d} of {d} used, {d} left", .{ a.month_used, a.month_limit, @max(a.month_remaining, 0) }), x, y, colw);
+    // An allowance is shown only where a plan is there to spend it: with no active plan the service may still
+    // report the last plan's counts (1000 credits, 993 left), which read as credits the account can use.
+    if (a.active and a.day_on) y = helpPara(if (a.day_limit < 0) t.z("Hosted model requests today: {d} (no daily limit)", .{a.day_used}) else t.z("Hosted model requests today: {d} of {d} used, {d} left", .{ a.day_used, a.day_limit, @max(a.day_remaining, 0) }), x, y, colw);
+    if (a.active and a.month_on) y = helpPara(t.z("AI credits this month: {d} of {d} used, {d} left", .{ a.month_used, a.month_limit, @max(a.month_remaining, 0) }), x, y, colw);
     if (a.wallet >= 0) y = helpPara(t.z("Purchased credits: {d}", .{a.wallet}), x, y, colw);
     // USAGE: the same counter the chat shows, with a bar of what is left.
     if (a.usage()) |u| {
@@ -6683,6 +6685,28 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         }
     } else if (status.len > 0) {
         t.textClip(status, @intFromFloat(r.x + 4), @intFromFloat(sy), 12, t.comment, status_clip_w);
+    } else if (accountSnap(store).stopDoor()) |door| stop: {
+        // The account cannot run hosted work, so a message sent now is refused (the transcript's "server
+        // error" line). Say why on the row right under it, with the page that ends it one click away: the
+        // same billing link the Settings buttons ask for. Nothing is charged from here.
+        const acct = accountSnap(store);
+        var ub: [96]u8 = undefined;
+        var mb: [16]u8 = undefined;
+        const why = acct.usageLine(&ub) orelse break :stop;
+        const label = switch (door) {
+            .plans => t.z("See plans", .{}),
+            .credits => t.z("Buy {d} credits ({s})", .{ acct.pack_credits, garrett_setup.money(&mb, acct.pack_cents) }),
+            .billing => t.z("Manage billing", .{}),
+        };
+        const bw = t.btnW(label, 18);
+        const room: f32 = r.width - ltw - gtw - 28 - 4;
+        const why_w: f32 = @floatFromInt(t.measure(t.zs(why), 12));
+        // the button always fits; the reason is clipped to what is left beside it
+        const text_w: f32 = @min(why_w, @max(0, room - bw - 10));
+        if (text_w >= 1) t.textClip(why, @intFromFloat(r.x + 4), @intFromFloat(sy), 12, t.red, @intFromFloat(text_w));
+        const br = t.Rect{ .x = r.x + 4 + text_w + (if (text_w >= 1) @as(f32, 10) else 0), .y = sy - 3, .width = bw, .height = 18 };
+        if (br.x + bw <= r.x + 4 + room and t.buttonGhost(br, label, t.green, true))
+            store.pushCmd(store_mod.mkCmd(.garrett_billing, door.intent(), ""));
     }
     // AUTO-LOOP toggle (full-auto: the AI writes + sends its own next message toward the goal until DONE or the
     // 12-step cap). Plain clickable label — no button chrome; the TEXT alone turns green when engaged.

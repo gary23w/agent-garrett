@@ -212,7 +212,181 @@ pub const Account = struct {
         if (a.wallet > 0) return std.fmt.bufPrint(buf, "{d} of {d} credits left + {d} bought", .{ u.left, u.limit, a.wallet }) catch null;
         return std.fmt.bufPrint(buf, "{d} of {d} credits left", .{ u.left, u.limit }) catch null;
     }
+
+    /// The billing page that ends a refusal: where the chat sends an account that cannot run hosted work.
+    pub const Door = enum {
+        plans,
+        credits,
+        billing,
+
+        /// The `intent` the billing link is asked for (POST /api/v1/garrett/billing).
+        pub fn intent(d: Door) []const u8 {
+            return if (d == .credits) "credits" else "manage";
+        }
+    };
+
+    /// Null while the account is unread or can still spend. With no active plan the door is the plans; with
+    /// a plan whose allowance is spent it is the credit pack where the service offers one, else billing.
+    pub fn stopDoor(a: *const Account) ?Door {
+        if (!a.known or a.canSpend()) return null;
+        if (!a.active) return .plans;
+        return if (a.pack_credits > 0) .credits else .billing;
+    }
 };
+
+test "an account that cannot spend is shown the page that ends it" {
+    var a: Account = .{};
+    try std.testing.expect(a.stopDoor() == null); // not read yet: nothing is claimed about it
+    a.known = true;
+    try std.testing.expectEqual(Account.Door.plans, a.stopDoor().?); // no active plan
+    a.pack_credits = 1000; // a pack on offer does not stand in for a plan
+    try std.testing.expectEqual(Account.Door.plans, a.stopDoor().?);
+    a.active = true;
+    a.month_on = true;
+    a.month_limit = 1000;
+    a.month_remaining = 993;
+    a.wallet = 0;
+    try std.testing.expect(a.stopDoor() == null); // can spend
+    a.month_remaining = 0;
+    try std.testing.expectEqual(Account.Door.credits, a.stopDoor().?);
+    try std.testing.expectEqualStrings("credits", a.stopDoor().?.intent());
+    a.pack_credits = 0;
+    try std.testing.expectEqual(Account.Door.billing, a.stopDoor().?);
+    try std.testing.expectEqualStrings("manage", Account.Door.plans.intent());
+}
+
+// ------------------------------------------------------------------------------ whose chats these are
+//
+// The chats on this computer are kept per computer, and the web chats of whoever signs in are copied down
+// beside them. So each chat is given an owner, the account signed in when the list first saw it, and the
+// list shows an account only its own. Nothing is deleted or moved: another account's chats stay on disk and
+// show again when that account signs in. A chat with no owner yet (every chat made before this rule) goes
+// to the first account the service confirms.
+
+pub const Owners = struct {
+    /// An account as the ledger names it: 16 hex digits of a hash of its address, so the ledger holds no
+    /// address and two accounts never share a name.
+    pub const Key = [16]u8;
+
+    pub fn accountKey(email: []const u8) ?Key {
+        const e = std.mem.trim(u8, email, " \t\r\n");
+        var lower: [96]u8 = undefined;
+        if (e.len == 0 or e.len > lower.len) return null;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("agent-garrett-account\n");
+        h.update(std.ascii.lowerString(&lower, e));
+        var d: [32]u8 = undefined;
+        h.final(&d);
+        return std.fmt.bytesToHex(d[0..8].*, .lower);
+    }
+
+    /// Who is looking at the list.
+    pub const Viewer = union(enum) {
+        /// The account the service answered for during this run.
+        account: Key,
+        /// The last account it answered for, while it has not answered yet this run (starting up, offline).
+        remembered: Key,
+        signed_out,
+        /// Signed in or not is not known yet, and no account is remembered.
+        unread,
+    };
+
+    /// `seen`: the sign-in state has been read at least once. `a` counts only while signed in.
+    pub fn viewer(seen: bool, signed_in: bool, a: *const Account, remembered: ?Key) Viewer {
+        if (seen and !signed_in) return .signed_out;
+        if (seen and a.known) {
+            if (accountKey(a.email.str())) |k| return .{ .account = k };
+        }
+        if (remembered) |k| return .{ .remembered = k };
+        return .unread;
+    }
+
+    pub const Verdict = enum { show, hide, claim };
+
+    /// What the list does with a chat whose recorded owner is `owner` (null: none recorded). Only an
+    /// account the service confirmed takes an unowned chat; a remembered one may be stale.
+    pub fn verdict(v: Viewer, owner: ?[]const u8) Verdict {
+        const o = owner orelse return if (v == .account) .claim else .show;
+        return switch (v) {
+            .account, .remembered => |k| if (std.mem.eql(u8, &k, o)) .show else .hide,
+            .signed_out, .unread => .hide,
+        };
+    }
+
+    /// The ledger: one "<chat id>\t<key>\n" line per owned chat. The FIRST line for an id is its owner, so a
+    /// line added later for the same chat changes nothing.
+    pub const Ledger = struct {
+        map: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        /// The entries point into `text`, which must outlive the ledger.
+        pub fn parse(gpa: std.mem.Allocator, text: []const u8) Ledger {
+            var l: Ledger = .{};
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |raw| {
+                const row = std.mem.trimEnd(u8, raw, "\r");
+                const tab = std.mem.indexOfScalar(u8, row, '\t') orelse continue;
+                const id = row[0..tab];
+                const key = row[tab + 1 ..];
+                if (id.len == 0 or key.len != @sizeOf(Key)) continue;
+                const slot = l.map.getOrPut(gpa, id) catch continue;
+                if (!slot.found_existing) slot.value_ptr.* = key;
+            }
+            return l;
+        }
+
+        pub fn deinit(l: *Ledger, gpa: std.mem.Allocator) void {
+            l.map.deinit(gpa);
+        }
+
+        pub fn ownerOf(l: *const Ledger, id: []const u8) ?[]const u8 {
+            return l.map.get(id);
+        }
+    };
+};
+
+test "a chat is shown to its owner alone, and only a confirmed account takes an unowned one" {
+    const O = Owners;
+    const ann = O.accountKey(" Ann@Example.com\n").?;
+    const bob = O.accountKey("bob@example.com").?;
+    try std.testing.expectEqualStrings(&ann, &O.accountKey("ann@example.com").?); // one account, however it is typed
+    try std.testing.expect(!std.mem.eql(u8, &ann, &bob));
+    try std.testing.expect(O.accountKey("") == null);
+
+    // who is looking
+    var a: Account = .{};
+    try std.testing.expect(O.viewer(false, false, &a, null) == .unread);
+    try std.testing.expectEqualStrings(&ann, &O.viewer(false, false, &a, ann).remembered);
+    try std.testing.expect(O.viewer(true, false, &a, ann) == .signed_out); // signed out forgets the last account
+    try std.testing.expectEqualStrings(&ann, &O.viewer(true, true, &a, ann).remembered); // signed in, not read yet
+    a.known = true;
+    a.email.set("bob@example.com");
+    try std.testing.expectEqualStrings(&bob, &O.viewer(true, true, &a, ann).account); // the service's answer wins
+
+    // what each sees
+    const as_bob: O.Viewer = .{ .account = bob };
+    try std.testing.expectEqual(O.Verdict.show, O.verdict(as_bob, &bob));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(as_bob, &ann));
+    try std.testing.expectEqual(O.Verdict.claim, O.verdict(as_bob, null));
+    const was_ann: O.Viewer = .{ .remembered = ann };
+    try std.testing.expectEqual(O.Verdict.show, O.verdict(was_ann, &ann));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, &bob));
+    try std.testing.expectEqual(O.Verdict.show, O.verdict(was_ann, null)); // shown, never taken on a memory
+    for ([_]O.Viewer{ .signed_out, .unread }) |v| {
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, &ann));
+        try std.testing.expectEqual(O.Verdict.show, O.verdict(v, null));
+    }
+}
+
+test "the ledger keeps a chat's first owner and skips a line it cannot read" {
+    const text = "c1\t0123456789abcdef\r\nc2\tfedcba9876543210\nc1\tfedcba9876543210\nbad line\n\tfedcba9876543210\nc3\tshort\n";
+    var l = Owners.Ledger.parse(std.testing.allocator, text);
+    defer l.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("0123456789abcdef", l.ownerOf("c1").?);
+    try std.testing.expectEqualStrings("fedcba9876543210", l.ownerOf("c2").?);
+    try std.testing.expect(l.ownerOf("c3") == null);
+    try std.testing.expect(l.ownerOf("") == null);
+    try std.testing.expect(l.ownerOf("bad line") == null);
+}
 
 /// The account's setup switches as the service reports them. `err` is why the last change was refused.
 pub const Switches = struct {

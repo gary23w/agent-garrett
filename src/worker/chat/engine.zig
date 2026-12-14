@@ -14632,8 +14632,8 @@ fn runInnerAgentic(
                 var sb: [600]u8 = undefined;
                 // Signed out (the relay's code 401) is ended by signing in, which its own sentence already says.
                 const signed_out = std.mem.indexOf(u8, step.content, "\"code\":\"401\"") != null;
-                const next: []const u8 = if (signed_out) "Then send your message again." else "Open Settings > Agent to buy credits or change your plan, then send your message again.";
-                const text = std.fmt.bufPrint(&sb, "{s}{s}{s}", .{ clipBytes(why, 300), if (why.len > 0) " " else "", next }) catch "Your Agent Garrett plan or credits need attention. Open Settings > Agent.";
+                const next: []const u8 = if (signed_out) "Then send your message again." else "Open Settings > Agent Garrett to buy credits or change your plan, then send your message again.";
+                const text = std.fmt.bufPrint(&sb, "{s}{s}{s}", .{ clipBytes(why, 300), if (why.len > 0) " " else "", next }) catch "Your Agent Garrett plan or credits need attention. Open Settings > Agent Garrett.";
                 emitKV(app, conv_dir, "error", "err", text);
             } else {
                 // Provider errors quote ACCOUNT MATERIAL back at us — observed live: a suspension error

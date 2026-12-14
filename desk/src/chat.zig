@@ -23,6 +23,7 @@ const catalog = @import("catalog.zig");
 const log = @import("log.zig");
 const neurondb = @import("neuron.zig");
 const mdutil = @import("mdutil.zig");
+const garrett = @import("garrett.zig"); // Owners: which account's chats the list shows
 const term = @import("term.zig"); // the micro-console's terminal rules: prompt echo, PowerShell colours, format width
 
 const Store = store_mod.Store;
@@ -6220,6 +6221,23 @@ pub const Chat = struct {
         var stage: ConvStage = .{};
         var pb: [700]u8 = undefined;
         const cdir = std.fmt.bufPrint(&pb, "{s}/.veil-desk/chats", .{dd}) catch return;
+        // WHOSE CHATS (garrett.Owners): the list shows the signed-in account only its own. `.owners` beside the
+        // chats records each chat's owner; a chat with none is taken by the account the service confirmed.
+        // The ledger is read whole once per refresh and asked per entry BEFORE the stat, so another account's
+        // chats cost no file call at all. A ledger that is there but cannot be read ends this refresh with the
+        // list as it was: reading it as empty would show every chat to whoever is signed in.
+        var ob: [760]u8 = undefined;
+        const owners_path = std.fmt.bufPrint(&ob, "{s}/{s}", .{ cdir, OWNERS_FILE }) catch return;
+        const ledger_text: []const u8 = Io.Dir.cwd().readFileAlloc(self.io, owners_path, self.gpa, .limited(8 << 20)) catch |e| switch (e) {
+            error.FileNotFound => "",
+            else => return,
+        };
+        defer if (ledger_text.len > 0) self.gpa.free(ledger_text);
+        var ledger = garrett.Owners.Ledger.parse(self.gpa, ledger_text);
+        defer ledger.deinit(self.gpa);
+        const viewer = self.chatViewer(cdir);
+        var claims: std.ArrayListUnmanaged(u8) = .empty;
+        defer claims.deinit(self.gpa);
         var dir = Io.Dir.cwd().openDir(self.io, cdir, .{ .iterate = true }) catch return;
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -6230,6 +6248,13 @@ pub const Chat = struct {
             // scheduled-task runs stay OUT of the primary Chats list (user direction) — they're reachable via
             // the sidebar's Scheduled inner tab and the Scheduled top tab, where they belong.
             if (std.mem.startsWith(u8, stem, "scheduled_")) continue;
+            // Every unowned chat is taken here, not only one new enough to be listed: an old chat left unowned
+            // would be taken by the next account once the first one's newer chats are hidden from it.
+            switch (garrett.Owners.verdict(viewer, ledger.ownerOf(stem))) {
+                .hide => continue,
+                .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ stem, &viewer.account }) catch {},
+                .show => {},
+            }
             var fpb: [760]u8 = undefined;
             const fp = std.fmt.bufPrint(&fpb, "{s}/{s}", .{ cdir, e.name }) catch continue;
             // STAT ONLY — the timestamp alone decides whether this chat can reach the sidebar, and one stat is
@@ -6290,6 +6315,13 @@ pub const Chat = struct {
                                 break;
                             }
                         }
+                        // A server row is another account's as much as a local one (the web chats copied down
+                        // for it). A chat staged above was already let through, so only a new id is asked.
+                        if (dup == null) switch (garrett.Owners.verdict(viewer, ledger.ownerOf(row.idStr()))) {
+                            .hide => continue,
+                            .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ row.idStr(), &viewer.account }) catch {},
+                            .show => {},
+                        };
                         if (dup) |di| {
                             // ONE CLOCK for the sort key, taking the MORE RECENT of the two. The server's
                             // `updated` is its last-message time; the local row's is the conv FILE's mtime, which
@@ -6326,10 +6358,59 @@ pub const Chat = struct {
             out[oi] = stage.rows[si];
             if (stage.needs_title[si]) self.fillConvTitle(cdir, &out[oi]);
         }
+        // The owners taken on this pass, written before the list is shown: one append, each line whole.
+        if (claims.items.len > 0) {
+            const size: u64 = if (Io.Dir.cwd().statFile(self.io, owners_path, .{})) |st| st.size else |_| 0;
+            if (Io.Dir.cwd().createFile(self.io, owners_path, .{ .truncate = false })) |f| {
+                defer f.close(self.io);
+                f.writePositionalAll(self.io, claims.items, size) catch |e| log.err("chat owners: cannot write the ledger: {t}", .{e});
+            } else |e| log.err("chat owners: cannot open the ledger: {t}", .{e});
+        }
         self.store.lock();
         defer self.store.unlock();
         @memcpy(self.store.convs[0..keep], out[0..keep]);
         self.store.conv_count = keep;
+        // The open chat is another account's (a different account signed in, or this one signed out): leave it,
+        // the way a deleted chat is left. Its file stays where it is.
+        const active = self.store.conv_active[0..self.store.conv_active_len];
+        if (active.len > 0 and garrett.Owners.verdict(viewer, ledger.ownerOf(active)) == .hide) {
+            self.store.conv_active_len = 0;
+            self.store.msg_count = 0;
+            self.conv_epoch += 1; // a continuation of that chat must not post into the next one
+        }
+    }
+
+    /// The ledger of chat owners, and the last account the service confirmed, both beside the chats. Neither
+    /// ends in .jsonl, so the list's scan passes over them.
+    const OWNERS_FILE = ".owners";
+    const ACCOUNT_FILE = ".account";
+
+    /// Who the chat list is shown to (garrett.Owners.Viewer), keeping ACCOUNT_FILE in step: written when the
+    /// service confirms an account, removed on a sign-out. That file is what lets the list show the right
+    /// chats before the service has answered, and with no connection at all.
+    fn chatViewer(self: *Chat, cdir: []const u8) garrett.Owners.Viewer {
+        var pb: [760]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "{s}/{s}", .{ cdir, ACCOUNT_FILE }) catch return .unread;
+        var kb: [32]u8 = undefined;
+        const remembered: ?garrett.Owners.Key = blk: {
+            const got = std.mem.trim(u8, Io.Dir.cwd().readFile(self.io, path, &kb) catch break :blk null, " \r\n\t");
+            if (got.len != @sizeOf(garrett.Owners.Key)) break :blk null;
+            for (got) |ch| if (!std.ascii.isHex(ch)) break :blk null;
+            break :blk got[0..@sizeOf(garrett.Owners.Key)].*;
+        };
+        const v = blk: {
+            self.store.lock();
+            defer self.store.unlock();
+            break :blk garrett.Owners.viewer(self.store.garrett_seen, self.store.garrett_deployed and self.store.garrett_managed, &self.store.garrett_acct, remembered);
+        };
+        switch (v) {
+            .account => |k| if (remembered == null or !std.mem.eql(u8, &remembered.?, &k)) {
+                Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = &k }) catch |e| log.err("chat owners: cannot remember the account: {t}", .{e});
+            },
+            .signed_out => if (remembered != null) Io.Dir.cwd().deleteFile(self.io, path) catch {},
+            .remembered, .unread => {},
+        }
+        return v;
     }
 
     fn convPath(dd: []const u8, id: []const u8, buf: []u8) ?[]const u8 {
@@ -16937,4 +17018,84 @@ test "a send the server does not take is answered in the chat, never by a local 
         try std.testing.expectEqualStrings("?", store.msgs[store.msg_count - 2].textStr());
         try std.testing.expect(std.mem.startsWith(u8, store.msgs[store.msg_count - 1].textStr(), cs.says));
     }
+}
+
+test "the chat list shows an account only its own chats, and the first confirmed account takes the unowned ones" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .environ = llm.osEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dd = "zig-owners-tmp";
+    const cdir = dd ++ "/.veil-desk/chats";
+    _ = Io.Dir.cwd().createDirPathStatus(io, cdir, .default_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dd) catch {};
+    var store = std.testing.allocator.create(Store) catch unreachable;
+    defer std.testing.allocator.destroy(store);
+    store.* = .{};
+    @memcpy(store.settings.data_dir[0..dd.len], dd);
+    store.settings.data_dir_len = dd.len;
+    store.settings.port = 1; // nothing listens there: the list is the local files alone
+    var chat = std.testing.allocator.create(Chat) catch unreachable;
+    defer std.testing.allocator.destroy(chat);
+    chat.* = .{ .io = io, .gpa = std.testing.allocator, .store = store };
+    const T = struct {
+        fn listed(s: *Store, id: []const u8) bool {
+            for (s.convs[0..s.conv_count]) |*r| if (std.mem.eql(u8, r.idStr(), id)) return true;
+            return false;
+        }
+        fn there(tio: Io, comptime name: []const u8) bool {
+            _ = Io.Dir.cwd().statFile(tio, cdir ++ "/" ++ name, .{}) catch return false;
+            return true;
+        }
+    };
+    for ([_][]const u8{ cdir ++ "/c1.jsonl", cdir ++ "/c2.jsonl" }) |p| try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = "{\"title\":\"old\"}\n" });
+
+    // before anything is known about the sign-in, the chats made before this rule show and nobody takes them
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 2), store.conv_count);
+    try std.testing.expect(!T.there(io, Chat.OWNERS_FILE));
+
+    // the first account the service confirms takes them
+    store.garrett_seen = true;
+    store.garrett_deployed = true;
+    store.garrett_managed = true;
+    store.garrett_acct.known = true;
+    store.garrett_acct.email.set("ann@example.com");
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 2), store.conv_count);
+    try std.testing.expect(T.there(io, Chat.OWNERS_FILE) and T.there(io, Chat.ACCOUNT_FILE));
+
+    // another account signs in with ann's chat open: it sees only its own, and the open chat is left
+    store.garrett_acct.email.set("bob@example.com");
+    @memcpy(store.conv_active[0..2], "c1");
+    store.conv_active_len = 2;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cdir ++ "/c3.jsonl", .data = "{\"title\":\"new\"}\n" });
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 1), store.conv_count);
+    try std.testing.expect(T.listed(store, "c3") and !T.listed(store, "c1"));
+    try std.testing.expectEqual(@as(u8, 0), store.conv_active_len);
+    try std.testing.expect(T.there(io, "c1.jsonl") and T.there(io, "c2.jsonl")); // hidden, not removed
+
+    // signed out, no account's chats show and the last account is forgotten
+    store.garrett_deployed = false;
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 0), store.conv_count);
+    try std.testing.expect(!T.there(io, Chat.ACCOUNT_FILE));
+
+    // ann signs in again and has her chats back, never bob's
+    store.garrett_deployed = true;
+    store.garrett_acct.email.set("ann@example.com");
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 2), store.conv_count);
+    try std.testing.expect(T.listed(store, "c1") and T.listed(store, "c2") and !T.listed(store, "c3"));
+
+    // the next start, before the sign-in state is read: the remembered account's chats, and nothing is taken
+    store.garrett_seen = false;
+    store.garrett_acct = .{};
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cdir ++ "/c4.jsonl", .data = "{\"title\":\"unowned\"}\n" });
+    chat.refreshConvs(dd, true);
+    try std.testing.expect(T.listed(store, "c1") and T.listed(store, "c4") and !T.listed(store, "c3"));
+    const ledger = try Io.Dir.cwd().readFileAlloc(io, cdir ++ "/" ++ Chat.OWNERS_FILE, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(ledger);
+    try std.testing.expect(std.mem.indexOf(u8, ledger, "c4\t") == null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ledger, "\n")); // c1, c2, c3: one line each, no repeats
 }
