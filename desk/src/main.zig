@@ -6047,13 +6047,38 @@ fn drawChatProgress(r: t.Rect, status: []const u8) f32 {
     return height + 8;
 }
 
+const subchat_close_size: f32 = 16;
+
+fn subchatCloseRect(tab: t.Rect) t.Rect {
+    return .{
+        .x = tab.x + tab.width - subchat_close_size - 1,
+        .y = tab.y + tab.height - subchat_close_size - 1,
+        .width = subchat_close_size,
+        .height = subchat_close_size,
+    };
+}
+
+test "sub-chat close target stays inside the lower right corner and clear of the status dot" {
+    for ([_]t.Rect{
+        .{ .x = 151, .y = 76, .width = 39 + subchat_close_size, .height = 30 },
+        .{ .x = 82, .y = 115, .width = t.TAB_MIN_W + subchat_close_size, .height = 34 },
+    }) |tab| {
+        const close = subchatCloseRect(tab);
+        try std.testing.expect(close.x > tab.x + tab.width / 2);
+        try std.testing.expect(close.y > tab.y + 7 + 4); // bottom of the status dot
+        try std.testing.expectEqual(tab.x + tab.width - 1, close.x + close.width);
+        try std.testing.expectEqual(tab.y + tab.height - 1, close.y + close.height);
+    }
+}
+
 /// The family view's mark on one chat tab: a status dot in the tab's corner and, under the pointer, what the server last
 /// said of that member (status, title, the head of its newest answer) and, with the server's NL_FAMILY_MSG, the newest
 /// family ledger record it sent or was sent. Nothing without a reading of the member.
-fn famMark(r: t.Rect, m: ?*const store_mod.FamMember, label: []const u8, logs: []const store_mod.FamLog) void {
+fn famMark(r: t.Rect, close: ?t.Rect, m: ?*const store_mod.FamMember, label: []const u8, logs: []const store_mod.FamLog) void {
     const fm = m orelse return;
     if (fm.status == .none) return;
-    t.statusDot(@intFromFloat(r.x + r.width - 7), @intFromFloat(r.y + 7), famStatusColor(fm.status));
+    const dot_x = if (close) |xr| xr.x + xr.width / 2 else r.x + r.width - 7;
+    t.statusDot(@intFromFloat(dot_x), @intFromFloat(r.y + 7), famStatusColor(fm.status));
     if (t.hovering(r)) {
         var newest: ?*const store_mod.FamLog = null;
         for (logs) |*l| {
@@ -6291,7 +6316,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         const can_branch = have_n < store_mod.MAX_BRANCHES and msgs.len > 0;
         const plus_label: [:0]const u8 = if (r.width >= 380) "+ Sub-chat" else "+ Sub";
         const plus_w = if (can_branch) t.btnW(plus_label, 22) + 2 else 0;
-        const delete_w: f32 = if (!on_primary) 22 else 0;
+        const delete_w: f32 = if (!on_primary) subchat_close_size else 0;
         var family_tabs: [store_mod.MAX_BRANCHES + 1]f32 = @splat(t.tabW("s1"));
         family_tabs[0] = t.tabW("Main");
         const family_w = (if (have_n > 0) family_tabs[0] + 4 + @as(f32, @floatFromInt(have_n)) * (family_tabs[1] + 4) + delete_w else 0) + plus_w;
@@ -6311,7 +6336,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             const main_r = t.Rect{ .x = tx, .y = family_y, .width = family_tabs[0], .height = tab_h };
             if (t.tab(main_r, tl_main, on_primary) and !on_primary)
                 store.pushChatCmd(store_mod.mkChatCmd(.select_conv, primary, ""));
-            famMark(main_r, famFind(fam[0..fam_n], primary), "Main", fam_log[0..fam_log_n]);
+            famMark(main_r, null, famFind(fam[0..fam_n], primary), "Main", fam_log[0..fam_log_n]);
             tx += family_tabs[0] + 4;
             var bi: u8 = 0;
             var ti: usize = 1;
@@ -6321,20 +6346,20 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
                 const bid = std.fmt.bufPrint(&idb, "{s}__s{d}", .{ primary, bi + 1 }) catch continue;
                 const is_on = std.mem.eql(u8, active, bid);
                 const lbl = t.z("s{d}", .{bi + 1});
-                const tab_r = t.Rect{ .x = tx, .y = family_y, .width = family_tabs[ti], .height = tab_h };
-                if (t.tab(tab_r, lbl, is_on) and !is_on)
+                // Keep the close button inside the active tab, below its status dot.
+                const trailing = if (is_on) delete_w else 0;
+                const tab_r = t.Rect{ .x = tx, .y = family_y, .width = family_tabs[ti] + trailing, .height = tab_h };
+                if (t.tabWithTrailingSpace(tab_r, lbl, is_on, trailing) and !is_on)
                     store.pushChatCmd(store_mod.mkChatCmd(.select_conv, bid, ""));
-                famMark(tab_r, famFind(fam[0..fam_n], bid), lbl, fam_log[0..fam_log_n]);
-                tx += family_tabs[ti] + 4;
-                ti += 1;
-                // the ACTIVE sub-chat carries its delete — sub-chats have no rail row (delete lived there),
-                // so the tab is the one place the affordance can exist. Lands back on Main (cmdDeleteConv).
-                if (is_on) {
-                    const xr = t.Rect{ .x = tx, .y = family_y + 3, .width = 18, .height = 20 };
-                    if (t.buttonGhost(xr, t.z("x", .{}), t.red, true))
+                const close = if (is_on) subchatCloseRect(tab_r) else null;
+                famMark(tab_r, close, famFind(fam[0..fam_n], bid), lbl, fam_log[0..fam_log_n]);
+                if (close) |xr| {
+                    if (t.hovering(xr)) t.tip(xr, t.z("Delete sub-chat {s}", .{lbl}));
+                    if (t.buttonGhost(xr, "X", t.red, true))
                         store.pushChatCmd(store_mod.mkChatCmd(.delete_conv, bid, ""));
-                    tx += 22;
                 }
+                tx += tab_r.width + 4;
+                ti += 1;
             }
         }
         if (can_branch) {

@@ -1192,6 +1192,11 @@ test "a tab row that is too wide for its pane shrinks to fit; one that fits is l
 /// A tab in a tab strip: active = a soft accent pill (works on ANY backdrop, unlike a bg-fill pill which
 /// vanishes on same-color panels); hover = a quiet highlight. Minimal: no underline.
 pub fn tab(r: Rect, label: [:0]const u8, active: bool) bool {
+    return tabWithTrailingSpace(r, label, active, 0);
+}
+
+/// Keep the whole tab highlighted while leaving room for a control to the right of the label.
+pub fn tabWithTrailingSpace(r: Rect, label: [:0]const u8, active: bool, trailing: f32) bool {
     const hot = mouse.over(r);
     const rn = roundnessFor(r, @min(8.0, r.height * 0.32));
     if (active) {
@@ -1201,11 +1206,12 @@ pub fn tab(r: Rect, label: [:0]const u8, active: bool) bool {
     }
     const c = if (active) fg else if (hot) fg_dim else comment;
     const tw = measure(label, 13);
+    const label_w = r.width - trailing;
     // a label wider than its tab (a row made to fit a narrow pane, fitTabs) is cut inside it, never drawn past it
-    if (@as(f32, @floatFromInt(tw)) > r.width - 8)
-        textClip(label, @intFromFloat(r.x + 4), @intFromFloat(r.y + (r.height - textH(13)) / 2), 13, c, @intFromFloat(@max(r.width - 8, 1)))
+    if (@as(f32, @floatFromInt(tw)) > label_w - 8)
+        textClip(label, @intFromFloat(r.x + 4), @intFromFloat(r.y + (r.height - textH(13)) / 2), 13, c, @intFromFloat(@max(label_w - 8, 1)))
     else
-        text(label, @intFromFloat(r.x + (r.width - @as(f32, @floatFromInt(tw))) / 2), @intFromFloat(r.y + (r.height - textH(13)) / 2), 13, c);
+        text(label, @intFromFloat(r.x + (label_w - @as(f32, @floatFromInt(tw))) / 2), @intFromFloat(r.y + (r.height - textH(13)) / 2), 13, c);
     if (hot and !active and !clicks_blocked) wantCursor(.pointing_hand);
     const kb = kbRegister(r, label, "tab");
     return kb or (hot and rl.isMouseButtonPressed(.left) and !clicks_blocked);
