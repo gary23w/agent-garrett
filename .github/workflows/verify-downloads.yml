@@ -48,13 +48,17 @@ jobs:
       - name: Verify the AppImage catalog installer on an empty filesystem
         run: bash packaging/dist/test-am.sh
   mac:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test the exact universal archive built on Apple silicon
+      - name: Test the published universal Mac application
         run: |
           archive=Agent-Garrett-1.1.55-universal-macos.zip
           curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/$archive" -o "$archive"
