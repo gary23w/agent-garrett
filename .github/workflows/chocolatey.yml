@@ -28,9 +28,9 @@ jobs:
           $dir = "$env:LOCALAPPDATA\Programs\AgentGarrett"
           $sentinel = "$dir\data\keep.txt"
           foreach ($attempt in 1,2) {
-            choco install agent-garrett -y --source "$packages;https://community.chocolatey.org/api/v2/" --version=1.1.55 --no-progress
+            choco install agent-garrett -y --source "$packages;https://community.chocolatey.org/api/v2/" --version=1.1.56 --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
-            python packaging/dist/smoke-managed.py "$dir\garrett.exe" 1.1.55
+            python packaging/dist/smoke-managed.py "$dir\garrett.exe" 1.1.56
             if ($LASTEXITCODE -ne 0) { throw 'Launch failed' }
             if ($attempt -eq 1) {
               New-Item -ItemType Directory -Force -Path "$dir\data" | Out-Null

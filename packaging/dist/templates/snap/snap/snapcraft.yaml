@@ -1,6 +1,6 @@
 name: agent-garrett
 base: core24
-version: '1.1.55'
+version: '1.1.56'
 summary: Desktop AI assistant for chat, scheduled tasks and local tools
 description: |
   Use Agent Garrett for chat, local tasks and automation.
@@ -35,12 +35,12 @@ parts:
     override-build: |
       set -eu
       case "$CRAFT_ARCH_BUILD_FOR" in
-        amd64) cpu=x86_64; digest=c60aab976f060a7f49778f2174e472ffea63aa5775c240f874dab4a0c796113d ;;
-        arm64) cpu=arm64; digest=8be23b57e2434ad85f22a563344c5fb6fe5c94b4556e5ccc1047d605e2aecb64 ;;
+        amd64) cpu=x86_64; digest=4da954493f6d0a64608d0a93a2510c14b8e85f4604a59da9562b1ec0095d5137 ;;
+        arm64) cpu=arm64; digest=d099c126214f81fd9f6be44573145f7ac4f49b4887b81eaac14d99e2266ad993 ;;
         *) exit 2 ;;
       esac
-      file="agent-garrett-1.1.55-linux-$cpu.tar.gz"
-      curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/$file" -o "$file"
+      file="agent-garrett-1.1.56-linux-$cpu.tar.gz"
+      curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.56/$file" -o "$file"
       echo "$digest  $file" | sha256sum -c -
       tar --no-same-owner -xf "$file" --strip-components=1 -C "$CRAFT_PART_INSTALL"
       sed -i 's|^Icon=.*|Icon=${SNAP}/share/icons/hicolor/128x128/apps/agent-garrett.png|' "$CRAFT_PART_INSTALL/share/applications/agent-garrett.desktop"
