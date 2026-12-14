@@ -12,10 +12,12 @@
     <bugTrackerUrl>https://github.com/gary23w/agent-garrett/issues</bugTrackerUrl>
     <licenseUrl>https://github.com/gary23w/agent-garrett/blob/v1.1.56/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
-    <iconUrl>https://raw.githubusercontent.com/gary23w/agent-garrett/v1.1.56/packaging/extension-store/images/store-icon-128.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/gary23w/agent-garrett@v1.1.56/packaging/extension-store/images/store-icon-128.png</iconUrl>
     <tags>agent-garrett ai assistant desktop chat automation</tags>
     <summary>Desktop assistant with local tools and scheduled tasks.</summary>
-    <description>Agent Garrett runs tools on your computer and uses hosted AI with an active Agent Garrett account. Install for the current Windows user on x64 or ARM64. This package uses the same per-user installer as standalone Windows Setup and WinGet. Use only one of those channels at a time. Neuron requires the matching Microsoft Visual C++ v14 runtime.</description>
+    <description>The Agent Garrett desktop app requires an Agent Garrett account with a paid plan. It runs tools on your computer and uses hosted AI.
+
+Install for the current Windows user on x64 or ARM64. This package uses the same per-user installer as standalone Windows Setup and WinGet. Use only one of those channels at a time. Neuron requires the matching Microsoft Visual C++ v14 runtime.</description>
     <releaseNotes>https://github.com/gary23w/agent-garrett/releases/tag/v1.1.56</releaseNotes>
     <dependencies>
       <dependency id="vcredist140" />
