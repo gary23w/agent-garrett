@@ -1,9 +1,10 @@
-## What changed in 1.1.54
+## What changed in 1.1.55
 
-- Garrett keeps your mid-turn corrections when it shortens a long conversation. In hosted chat, a stopped request stays in the history without taking over your next reply.
-- Failed commands now report their exit status and stay out of long-term recall. Folder checks distinguish an empty folder from a file or a missing path. Site-specific searches keep the requested scope.
-- On shared computers, each account sees its own chat list. Garrett protects saved chats and workspace files when you switch accounts. Desktop logs redact private chat text even with tracing enabled.
-- When a plan restriction blocks a message, the desktop app offers a direct link to billing.
+- The chat activity counter now counts tools that actually ran. You can tell when Garrett skipped a step and when a command ran but failed.
+- Garrett keeps failed web requests out of long-term memory. A successful page can still contain examples of error messages.
+- Shell commands that print error examples can now finish successfully when their exit status is zero.
+- After an interruption, Garrett cleans up abandoned request files once the active request window has passed. It leaves ongoing requests and saved replays alone.
+- The universal Mac app now reserves space for signing on Intel. The packaging checks compare the signed code with the original Intel and Apple silicon builds.
 
 To keep your existing profile, quit Garrett and update through the same installation method. Back up your data before changing installation methods.
 
@@ -19,10 +20,10 @@ To keep your existing profile, quit Garrett and update through the same installa
 winget install --id 9MVQ78SK0CW6 --exact --source msstore
 ```
 
-- Get standalone setup for [Windows x64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-windows-x64-setup.exe) or [Windows ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-windows-arm64-setup.exe). The installers are unsigned and install for the current user. Neuron needs the matching [Microsoft Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+- Get standalone setup for [Windows x64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-windows-x64-setup.exe) or [Windows ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-windows-arm64-setup.exe). The installers are unsigned and install for the current user. Neuron needs the matching [Microsoft Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 - [Scoop](https://github.com/gary23w/scoop-agent-garrett) installs a separate profile and the command `agent-garrett` on x64 and ARM64.
-- For Chocolatey, download the [local package](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett.1.1.54.nupkg) into an empty folder. Run `choco install agent-garrett --version=1.1.54 --source=".;https://community.chocolatey.org/api/v2/"` there in PowerShell. It uses the same setup as the standalone installer. Choose a single update method.
-- Portable ZIPs for [Windows x64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-v1.1.54-windows-x86_64.zip) and [Windows ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-v1.1.54-windows-arm64.zip) include `garrett.exe` and its helper. Keep them together.
+- For Chocolatey, download the [local package](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett.1.1.55.nupkg) into an empty folder. Run `choco install agent-garrett --version=1.1.55 --source=".;https://community.chocolatey.org/api/v2/"` there in PowerShell. It uses the same setup as the standalone installer. Choose a single update method.
+- Portable ZIPs for [Windows x64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-v1.1.55-windows-x86_64.zip) and [Windows ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-v1.1.55-windows-arm64.zip) include `garrett.exe` and its helper. Keep them together.
 
 ### Mac
 
@@ -33,7 +34,7 @@ brew install gary23w/tap/agent-garrett
 agent-garrett
 ```
 
-For an icon in Applications, run `brew install --cask gary23w/tap/agent-garrett-desktop`. The [universal Mac application](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-universal-macos.zip) is locally signed for testing and has not been notarized by Apple. macOS may block it. Individual [Apple silicon](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-v1.1.54-macos-arm64.zip) and [Intel](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-v1.1.54-macos-x86_64.zip) archives are also available.
+For an icon in Applications, run `brew install --cask gary23w/tap/agent-garrett-desktop`. The [universal Mac application](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-universal-macos.zip) is locally signed for testing and has not been notarized by Apple. macOS may block it. Individual [Apple silicon](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-v1.1.55-macos-arm64.zip) and [Intel](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-v1.1.55-macos-x86_64.zip) archives are also available.
 
 ### Linux
 
@@ -43,14 +44,14 @@ Use a desktop with OpenGL and X11 or XWayland. Native packages require glibc 2.3
 
 | Format | x86-64 | ARM64 |
 | --- | --- | --- |
-| Ubuntu, Debian, Mint | [DEB](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett_1.1.54_amd64.deb) | [DEB](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett_1.1.54_arm64.deb) |
-| Fedora, openSUSE | [RPM](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-1.1.54-1.x86_64.rpm) | [RPM](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-1.1.54-1.aarch64.rpm) |
-| Arch | [pacman](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-bin-1.1.54-1-x86_64.pkg.tar.zst) | [pacman](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-bin-1.1.54-1-aarch64.pkg.tar.zst) |
-| AppImage | [x86-64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-x86_64.AppImage) | [ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-aarch64.AppImage) |
-| Flatpak | [x86-64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-x86_64.flatpak) | [ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/Agent-Garrett-1.1.54-aarch64.flatpak) |
-| Portable archive | [tar.gz](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-1.1.54-linux-x86_64.tar.gz) | [tar.gz](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-1.1.54-linux-arm64.tar.gz) |
+| Ubuntu, Debian, Mint | [DEB](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett_1.1.55_amd64.deb) | [DEB](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett_1.1.55_arm64.deb) |
+| Fedora, openSUSE | [RPM](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-1.1.55-1.x86_64.rpm) | [RPM](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-1.1.55-1.aarch64.rpm) |
+| Arch | [pacman](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-bin-1.1.55-1-x86_64.pkg.tar.zst) | [pacman](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-bin-1.1.55-1-aarch64.pkg.tar.zst) |
+| AppImage | [x86-64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-x86_64.AppImage) | [ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-aarch64.AppImage) |
+| Flatpak | [x86-64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-x86_64.flatpak) | [ARM64](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/Agent-Garrett-1.1.55-aarch64.flatpak) |
+| Portable archive | [tar.gz](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-1.1.55-linux-x86_64.tar.gz) | [tar.gz](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-1.1.55-linux-arm64.tar.gz) |
 
-When installing an RPM directly, verify the [Linux release key](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/agent-garrett-linux.asc) with `gpg --show-keys --fingerprint agent-garrett-linux.asc`. The fingerprint is `E6A2 1C1C F0EB AA4E 35ED 1F69 12B6 DBA0 30A6 9177`. If it matches, use `sudo rpm --import agent-garrett-linux.asc` before installing.
+When installing an RPM directly, verify the [Linux release key](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/agent-garrett-linux.asc) with `gpg --show-keys --fingerprint agent-garrett-linux.asc`. The fingerprint is `E6A2 1C1C F0EB AA4E 35ED 1F69 12B6 DBA0 30A6 9177`. If it matches, use `sudo rpm --import agent-garrett-linux.asc` before installing.
 
 Install downloaded system packages using `sudo apt install ./file.deb`, `sudo dnf install ./file.rpm`, `sudo zypper install ./file.rpm` or `sudo pacman -U ./file.pkg.tar.zst` with the actual filename. Open Agent Garrett from your applications menu or run `agent-garrett`. For AppImage, make the downloaded file executable and run it. For a portable tarball, extract the entire folder and launch `agent-garrett/bin/agent-garrett`.
 
@@ -68,12 +69,12 @@ For Flatpak updates, open the [publisher’s Flatpak reference](https://gary23w.
 
 ### User install scripts
 
-If you installed with a script, use the [Windows script](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/install.ps1) or the revised [macOS and Linux script](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/install.sh). The [signed checksum list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/SHA256SUMS-packages-v1.1.54.txt) includes both scripts. The short installer links on [the website](https://agent.garrettstimpson.ca/install) serve the current scripts. The original 1.1.54 macOS and Linux script remains available as `install-previous-v1.1.54.sh` for compatibility testing. The Linux installer for 1.1.54 supports x86-64 and ARM64 with glibc 2.35 or newer. Update ARM64 and older Linux systems through the installer or a signed repository.
+If you installed with a script, use the [Windows script](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/install.ps1) or the revised [macOS and Linux script](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/install.sh). The [signed checksum list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/SHA256SUMS-packages-v1.1.55.txt) includes both scripts. The short installer links on [the website](https://agent.garrettstimpson.ca/install) serve the current scripts. The original 1.1.55 macOS and Linux script remains available as `install-previous-v1.1.55.sh` for compatibility testing. The Linux installer for 1.1.55 supports x86-64 and ARM64 with glibc 2.35 or newer. Update ARM64 and older Linux systems through the installer or a signed repository.
 
 ### Upgrading and verifying
 
 - Back up the existing profile before switching methods. Windows Store, Setup, Scoop and portable installations each keep separate local profiles. Use the original channel to update. Switching installers does not automatically transfer local history.
 - For an old nl-veil portable ZIP, follow the [profile migration instructions](https://github.com/gary23w/agent-garrett#moving-from-nl-veil) before removing the original folder.
 - Linux system packages, AppImage, the Mac app and Homebrew use `~/.local/share/garrett/data` by default. Close the previous copy before switching. Raw ZIP builds keep their profile next to the executable.
-- Compare your file with the [SHA-256 list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/SHA256SUMS-packages-v1.1.54.txt). Check its [detached signature](https://github.com/gary23w/agent-garrett/releases/download/v1.1.54/SHA256SUMS-packages-v1.1.54.txt.asc) with the Linux release key above. This list covers the installers, scripts and RPMs.
+- Compare your file with the [SHA-256 list](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/SHA256SUMS-packages-v1.1.55.txt). Check its [detached signature](https://github.com/gary23w/agent-garrett/releases/download/v1.1.55/SHA256SUMS-packages-v1.1.55.txt.asc) with the Linux release key above. This list covers the installers, scripts and RPMs.
 - Choose the desktop downloads above for everyday use. Files beginning with `agent-garrett-update-` or `agent-garrett-server-` are separate components for the updater and server.
