@@ -5737,11 +5737,27 @@ fn memoryEchoTool(name: []const u8) bool {
     return false;
 }
 
-/// The tool may deliver output even though its command failed.
-/// Inspect only the exit header, never an exit code printed in stdout.
-fn toolReturned(result: []const u8) bool {
-    if (result.len == 0 or result[0] == '(') return false;
-    return std.mem.startsWith(u8, result, "exit=") or std.mem.indexOf(u8, result, "\"ok\":false") == null;
+/// Only the outer object's boolean "ok" describes the tool. Read it as soon as
+/// it arrives because recall may only have a prefix, or an engine note may follow.
+fn jsonToolFailed(result: []const u8) bool {
+    const json = std.mem.trimStart(u8, result, " \r\n\t");
+    if (json.len == 0 or json[0] != '{') return false;
+    var buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), json);
+    defer scanner.deinit();
+    _ = scanner.next() catch return false; // opening brace
+    while (true) {
+        const key: []const u8 = switch (scanner.nextAlloc(fba.allocator(), .alloc_if_needed) catch return false) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return false,
+        };
+        if (std.mem.eql(u8, key, "ok")) return (scanner.next() catch return false) == .false;
+        // A clipped result can end immediately after a key. skipValue requires a value.
+        if ((scanner.peekNextTokenType() catch return false) == .end_of_document) return false;
+        scanner.skipValue() catch return false;
+    }
 }
 
 fn errorStatus(text: []const u8) bool {
@@ -5759,12 +5775,11 @@ fn readerFailed(name: []const u8, result: []const u8) bool {
     if (std.ascii.startsWithIgnoreCase(head, "HTTP ")) return errorStatus(head[5..]);
     if (head[0] == '{') {
         // A top-level API error, never a nested record in a successful response.
-        const ApiError = struct { message: []const u8 = "", status: ?u16 = null, ok: ?bool = null };
+        const ApiError = struct { message: []const u8 = "", status: ?u16 = null };
         var buf: [4096]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         const json = if (std.mem.indexOf(u8, head, "}\n(")) |i| head[0 .. i + 1] else head;
         const api = std.json.parseFromSliceLeaky(ApiError, fba.allocator(), json, .{ .ignore_unknown_fields = true }) catch return false;
-        if (api.ok == false) return true;
         if (api.message.len == 0) return false;
         if (api.status) |status| return status >= 400 and status < 600;
         return std.ascii.eqlIgnoreCase(api.message, "Not Found") or std.ascii.eqlIgnoreCase(api.message, "Bad credentials") or
@@ -5783,13 +5798,18 @@ fn readerFailed(name: []const u8, result: []const u8) bool {
     return false;
 }
 
-fn toolOutcomeOk(name: []const u8, result: []const u8) bool {
-    if (!toolReturned(result)) return false;
+/// A tool can deliver output even when the command or HTTP request failed.
+fn toolOutcome(name: []const u8, result: []const u8) enum { no_result, failed, success } {
+    if (result.len == 0 or result[0] == '(' or jsonToolFailed(result)) return .no_result;
     if (std.mem.startsWith(u8, result, "exit=")) {
         const end = std.mem.indexOfAny(u8, result, "\r\n") orelse result.len;
-        return std.mem.eql(u8, result[0..end], "exit=0");
+        return if (std.mem.eql(u8, result[0..end], "exit=0")) .success else .failed;
     }
-    return !readerFailed(name, result);
+    return if (readerFailed(name, result)) .failed else .success;
+}
+
+fn toolOutcomeOk(name: []const u8, result: []const u8) bool {
+    return toolOutcome(name, result) == .success;
 }
 
 /// THE STORE'S GATE (store.zig): what of a tool result the conversation store keeps. A get_credential result, or one
@@ -5820,6 +5840,31 @@ test "chat recovery: exit codes drive event success and failed commands stay out
     try std.testing.expect(toolOutcomeOk("list_dir", "empty directory"));
     try std.testing.expectEqual(nstore.Gate.no_docs, storeGate("run_shell", failed));
     try std.testing.expectEqual(nstore.Gate.keep, storeGate("run_python", "exit=0\nstdout:\n42"));
+}
+
+test "chat recovery: only a top-level JSON failure changes tool status and recall" {
+    const successes = [_][]const u8{
+        "{\"status\":200,\"ok\":true,\"example\":{\"ok\":false}}",
+        "{\"status\": 200, \"ok\": true, \"example\": {\"ok\": false}}",
+        "{\"examples\":[{\"ok\":false}],\"status\":200}",
+        "[{\"ok\":false}]",
+        "An example: {\"ok\":false}",
+    };
+    const failures = [_][]const u8{
+        "{\"ok\":false}",
+        " \r\n{\"example\":{\"ok\":true},\"ok\" : false}\n(engine: retry)",
+        "{\"ok\":false,\"error\":\"" ++ "x" ** 3000, // clipped before the end of the string
+    };
+    for ([_][]const u8{ "fetch_json", "web_fetch", "read_url", "web_search" }) |name| {
+        for (successes) |result| {
+            try std.testing.expect(toolOutcomeOk(name, result));
+            try std.testing.expectEqual(nstore.Gate.keep, storeGate(name, result));
+        }
+        for (failures) |result| {
+            try std.testing.expect(!toolOutcomeOk(name, result));
+            try std.testing.expectEqual(nstore.Gate.no_docs, storeGate(name, result));
+        }
+    }
 }
 
 test "chat recovery: failed reads stay out of recall without treating examples as errors" {
@@ -15148,12 +15193,11 @@ fn runInnerAgentic(
                 } else |_| {}
             }
             const dt = nowMillis(app.io) - t_call;
-            const ok = toolReturned(result);
-            const outcome_bad = !toolOutcomeOk(name_fixed orelse c.name, result);
+            const outcome = toolOutcome(name_fixed orelse c.name, result);
+            const outcome_bad = outcome != .success;
             // TOOL-PERFORMANCE LEARNING: record only genuinely-executed calls (dedup/budget guards never ran the
-            // tool, so counting them would smear its stats). `ok` mirrors the observe gate — a real result, not
-            // an engine error string or an `"ok":false` payload.
-            if (executed) tool_perf.record(c.name, ok, !outcome_bad, if (dt > 0) @intCast(dt) else 0);
+            // tool, so counting them would smear its stats). Track delivery separately from outcome.
+            if (executed) tool_perf.record(c.name, outcome != .no_result, !outcome_bad, if (dt > 0) @intCast(dt) else 0);
             // FAILURE-STREAK DELIBERATION NUDGE: the OUTCOME failed — engine-refusal (`(…`), an "ok":false
             // payload, or a non-zero `exit=` result (the run_python/run_tests contract; toolperf's `ok`
             // deliberately counts those as tool-healthy). Two failed outcomes of the SAME tool in a row means

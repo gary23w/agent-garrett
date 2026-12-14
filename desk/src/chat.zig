@@ -1194,8 +1194,8 @@ pub const Chat = struct {
     held_conv: [64]u8 = undefined,
     held_conv_len: usize = 0,
     // METRICS for a SERVER turn: the local recordMetric fires only on the LOCAL turn-settle path, so with the brain
-    // server-side the Metrics tab went empty. These accumulate from the server frames (pumpServerChat) and record
-    // one sample on {done}, exactly like a local turn — the same numbers, sourced from the backend's own stream.
+    // server-side the Metrics tab went empty. Use the individual model calls when available and fall back
+    // to a single sample on {done} for older servers.
     sc_turn_start_ms: i64 = 0, // wall-clock ms the server send was accepted
     sc_fb_ms: u32 = 0, //        ms to the FIRST streamed frame (first token/reasoning delta)
     sc_chars: usize = 0, //      content chars streamed this turn (the ~4x token proxy, matching recordMetric)
@@ -1208,6 +1208,8 @@ pub const Chat = struct {
     //                           per-call samples ARE the record (one per model, which is the point of the trio
     //                           breakdown) and the coarse whole-turn sample is skipped so the ring never mixes
     //                           per-call and per-turn rows. Zero ⇒ older server: fall back to the turn sample.
+    sc_llm_metric: ?usize = null, // latest model sample in this turn
+    sc_tool_metric: ?usize = null, // sample at tool start, before any auxiliary calls
     // ADAPTIVE /events poll: pumpServerChat is called every ~34ms tick while sc_active, and each call opens a FRESH
     // localhost TCP socket (Connection: close) for a full round-trip. Through the ~1.6s TTFT dead-window and the
     // inter-token lulls that is tens of empty 0-byte polls per turn — a sustained ~30 connect+close/sec piling up
@@ -1460,6 +1462,18 @@ pub const Chat = struct {
         }, self.turn_model[0..self.turn_model_len], self.turn_model_kind, self.turn_model_byok);
     }
 
+    fn beginServerMetrics(self: *Chat) void {
+        self.sc_turn_start_ms = self.nowMs();
+        self.sc_fb_ms = 0;
+        self.sc_chars = 0;
+        self.sc_tools = 0;
+        self.sc_tokens_out = 0;
+        self.sc_err = false;
+        self.sc_llm_frames = 0;
+        self.sc_llm_metric = null;
+        self.sc_tool_metric = null;
+    }
+
     /// Record one completed SERVER turn's performance into the Metrics ring — the server-path twin of recordMetric,
     /// sourced from the backend's own event stream (accumulated in renderScFrame). Keeps the Metrics tab live now
     /// that the brain is server-side (the local settle path that calls recordMetric never runs for a served conv).
@@ -1523,14 +1537,15 @@ pub const Chat = struct {
         const gen_ms = if (total_ms > fb_ms) total_ms - fb_ms else total_ms;
         const tok_s: f32 = if (gen_ms > 0 and out_tok > 0) @as(f32, @floatFromInt(out_tok)) / (@as(f32, @floatFromInt(gen_ms)) / 1000.0) else 0;
         self.sc_llm_frames +|= 1;
-        self.store.pushMetric(.{
+        self.sc_llm_metric = self.store.pushTrackedMetric(.{
             .first_byte_ms = fb_ms,
             .total_ms = total_ms,
             // out_chars is the char/4 token PROXY everywhere else; this frame carries real tokens, so re-express
             // them in the field's own unit rather than storing two different meanings in one column.
             .out_chars = out_tok *| 4,
             .tok_per_s = tok_s,
-            .tools = 0, // an LLM call is not a tool call; tool counts belong to the whole-turn sample
+            // Carry forward any completions that preceded the first usable model frame.
+            .tools = if (self.sc_llm_frames == 1) @intCast(@min(self.sc_tools, std.math.maxInt(u16))) else 0,
             .kind = @intFromEnum(Turn.user),
             .role = role,
             .ok = jBool(line, "ok") orelse true,
@@ -2096,15 +2111,7 @@ pub const Chat = struct {
         }
 
         if (handled) {
-            // METRICS: start this server turn's perf sample (recorded on {done} in renderScFrame) so the Metrics tab
-            // stays live now that the brain is server-side.
-            self.sc_turn_start_ms = self.nowMs();
-            self.sc_fb_ms = 0;
-            self.sc_chars = 0;
-            self.sc_tools = 0;
-            self.sc_tokens_out = 0;
-            self.sc_err = false;
-            self.sc_llm_frames = 0;
+            self.beginServerMetrics();
             // Commit to the server for this turn. The SERVER now owns the loop (we passed loop_mode in the body), so
             // the desk's LOCAL auto-loop must NOT also drive turns — but do NOT clear the toggle (that would discard
             // the user's auto-loop/afk intent): sc_serving standing down the local maybeLoop keeps the desk from
@@ -2532,7 +2539,12 @@ pub const Chat = struct {
             const tool = scRawField(line, "tool") orelse "";
             const state = scRawField(line, "state") orelse "";
             const activity = toolActivity(line, state);
-            if (activity.count) self.sc_tools +|= 1;
+            if (std.mem.eql(u8, state, "start")) self.sc_tool_metric = self.sc_llm_metric;
+            if (activity.count) {
+                self.sc_tools +|= 1;
+                if (self.sc_tool_metric orelse self.sc_llm_metric) |sample| self.store.countMetricTool(sample);
+            }
+            if (std.mem.eql(u8, state, "done")) self.sc_tool_metric = null;
             // A SERVER veil just cast a swarm — arm a DISPLAY-ONLY watch (once per cast, on its "start" frame) so the
             // right-pane Activity shows the run. The desk never runs the local cast lifecycle here (the server veil
             // composes the answer via swarm_status). cast_active stays FALSE (see startServerCastWatch).
@@ -2633,7 +2645,7 @@ pub const Chat = struct {
             return;
         }
         if (std.mem.eql(u8, kind, "done")) {
-            self.recordServerMetric(); // one perf sample per server turn — keeps the Metrics tab live server-side
+            self.recordServerMetric(); // whole-turn fallback when the server emitted no model samples
             self.refreshMemory(dd); // a memory frame missed mid-turn (a reconnect, a cursor skip) is caught up here
             self.scClearStream(); // any unsealed preview is stale now
             self.setServerActive(false);
@@ -5120,13 +5132,7 @@ pub const Chat = struct {
         self.sc_next_poll_ms = 0;
         self.sc_empty_polls = 0;
         self.scClearStream();
-        self.sc_turn_start_ms = self.nowMs();
-        self.sc_fb_ms = 0;
-        self.sc_chars = 0;
-        self.sc_tools = 0;
-        self.sc_tokens_out = 0;
-        self.sc_err = false;
-        self.sc_llm_frames = 0;
+        self.beginServerMetrics();
         self.sc_serving = true; // the SERVER drives this conv — the local loop stands down
         self.setServerActive(true);
         self.setBusy(true);
@@ -14995,6 +15001,59 @@ test "recordLlmFrame records ONE per-model sample per server LLM call, failures 
     try std.testing.expectEqual(true, store.turn_metrics[0].streamed);
     try std.testing.expectEqual(false, store.turn_metrics[1].streamed); // said false
     try std.testing.expectEqual(false, store.turn_metrics[2].streamed); // said NOTHING — same conclusion
+}
+
+test "server metrics credit executed tools once to the requesting call, even across an auxiliary call" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .environ = llm.osEnviron() });
+    defer threaded.deinit();
+    const store = try std.testing.allocator.create(Store);
+    defer std.testing.allocator.destroy(store);
+    store.* = .{};
+    const chat = try std.testing.allocator.create(Chat);
+    defer std.testing.allocator.destroy(chat);
+    chat.* = .{ .io = threaded.io(), .gpa = std.testing.allocator, .store = store, .sc_turn_start_ms = 1 };
+
+    const start = "{\"kind\":\"tool\",\"state\":\"start\",\"tool\":\"fetch_json\"}";
+    const done = "{\"kind\":\"tool\",\"state\":\"done\",\"tool\":\"fetch_json\",\"executed\":true,\"ok\":true}";
+    chat.renderScFrame("", "{\"kind\":\"llm\",\"model\":\"first\"}");
+    chat.renderScFrame("", start);
+    chat.renderScFrame("", done);
+    chat.renderScFrame("", start);
+    chat.renderScFrame("", "{\"kind\":\"llm\",\"model\":\"helper\"}");
+    chat.renderScFrame("", "{\"kind\":\"tool\",\"state\":\"done\",\"tool\":\"fetch_json\",\"executed\":true,\"ok\":false}");
+    chat.renderScFrame("", "{\"kind\":\"llm\",\"model\":\"second\"}");
+    chat.renderScFrame("", start);
+    chat.renderScFrame("", "{\"kind\":\"tool\",\"state\":\"done\",\"tool\":\"fetch_json\",\"executed\":false,\"ok\":false}");
+    chat.renderScFrame("", start);
+    chat.renderScFrame("", done);
+    chat.recordServerMetric();
+
+    try std.testing.expectEqual(@as(u32, 3), chat.sc_tools);
+    try std.testing.expectEqual(@as(usize, 3), store.turn_metric_count);
+    try std.testing.expectEqual(@as(u16, 2), store.turn_metrics[0].tools);
+    try std.testing.expectEqual(@as(u16, 0), store.turn_metrics[1].tools);
+    try std.testing.expectEqual(@as(u16, 1), store.turn_metrics[2].tools);
+
+    // A tool before the first model frame belongs to this turn only.
+    chat.beginServerMetrics();
+    chat.renderScFrame("", done);
+    chat.renderScFrame("", "{\"kind\":\"llm\",\"model\":\"next\"}");
+    chat.renderScFrame("", "{\"kind\":\"llm\",\"model\":\"final\"}");
+    chat.recordServerMetric();
+    try std.testing.expectEqual(@as(usize, 5), store.turn_metric_count);
+    try std.testing.expectEqual(@as(u16, 1), store.turn_metrics[2].tools);
+    try std.testing.expectEqual(@as(u16, 1), store.turn_metrics[3].tools);
+    try std.testing.expectEqual(@as(u16, 0), store.turn_metrics[4].tools);
+
+    // No model frames at all: the single unattributed sample carries the count.
+    chat.beginServerMetrics();
+    chat.renderScFrame("", done);
+    chat.recordServerMetric();
+    chat.recordServerMetric();
+    try std.testing.expectEqual(@as(usize, 6), store.turn_metric_count);
+    try std.testing.expectEqual(@as(u16, 0), store.turn_metrics[4].tools);
+    try std.testing.expectEqual(@as(u16, 1), store.turn_metrics[5].tools);
+    try std.testing.expectEqual(store_mod.METRIC_MODEL_NONE, store.turn_metrics[5].model);
 }
 
 test "a server turn that errored is recorded as a FAILURE, and per-call samples suppress the coarse turn row" {

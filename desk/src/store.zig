@@ -577,7 +577,7 @@ pub const TurnMetric = struct {
     total_ms: u32 = 0, // wall-clock for the whole call
     out_chars: u32 = 0, // characters produced (a ~4x proxy for output tokens)
     tok_per_s: f32 = 0, // approx output tokens/sec (out_chars/4 over the generation window)
-    tools: u16 = 0, // tool calls fired on this turn
+    tools: u16 = 0, // executed tools for this call (or the whole turn on older servers)
     // Turn tag = @intFromEnum(chat.Turn), which has NO explicit tag values: 0 idle / 1 user / 2 collect /
     // 3 tool_follow / 4 reflect / 5 loop_infer / 6 consolidate. (The old comment here started at "0 user" and
     // was off by one against that enum — anything decoding it named the wrong turn kind.)
@@ -1489,13 +1489,28 @@ pub const Store = struct {
     /// `model` records an UNATTRIBUTED sample — the tab shows those in their own bucket rather than crediting
     /// them to a model that may not have produced them.
     pub fn pushMetric(s: *Store, m0: TurnMetric, model: []const u8, prov_kind: u8, prov_byok: u8) void {
+        _ = s.pushTrackedMetric(m0, model, prov_kind, prov_byok);
+    }
+
+    /// A tool result can arrive after other calls. Return the absolute sample
+    /// number so a late completion can never update a reused ring slot.
+    pub fn pushTrackedMetric(s: *Store, m0: TurnMetric, model: []const u8, prov_kind: u8, prov_byok: u8) usize {
         log.trace("store.pushMetric kind={d} role={d} ok={} first_byte_ms={d} total_ms={d} tools={d} model={s}", .{ m0.kind, m0.role, m0.ok, m0.first_byte_ms, m0.total_ms, m0.tools, model });
         s.lock();
         defer s.unlock();
         var m = m0;
         m.model = s.internMetricModel(model, prov_kind, prov_byok);
-        s.turn_metrics[s.turn_metric_count % METRIC_RING] = m;
+        const sample = s.turn_metric_count;
+        s.turn_metrics[sample % METRIC_RING] = m;
         s.turn_metric_count += 1;
+        return sample;
+    }
+
+    pub fn countMetricTool(s: *Store, sample: usize) void {
+        s.lock();
+        defer s.unlock();
+        if (sample >= s.turn_metric_count or s.turn_metric_count - sample > METRIC_RING) return;
+        s.turn_metrics[sample % METRIC_RING].tools +|= 1;
     }
 
     /// Intern one (model name, provider) pair into the metric model table, returning its index. CALLER MUST HOLD
@@ -1708,6 +1723,19 @@ pub fn mkChatCmd(kind: ChatCmdKind, id: []const u8, text: []const u8) ChatComman
     @memcpy(c.text[0..tl], text[0..tl]);
     c.text_len = @intCast(tl);
     return c;
+}
+
+test "a late tool completion cannot update a reused metric slot" {
+    const s = try std.testing.allocator.create(Store);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    const sample = s.pushTrackedMetric(.{}, "first", 0, 0);
+    for (1..METRIC_RING) |_| s.pushMetric(.{}, "other", 0, 0);
+    s.countMetricTool(sample);
+    try std.testing.expectEqual(@as(u16, 1), s.turn_metrics[0].tools);
+    s.pushMetric(.{}, "replacement", 0, 0);
+    s.countMetricTool(sample);
+    try std.testing.expectEqual(@as(u16, 0), s.turn_metrics[0].tools);
 }
 
 test "pushMetric interns per (model, provider) and leaves a nameless sample unattributed" {
