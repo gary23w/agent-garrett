@@ -118,6 +118,10 @@ pub const Store = struct {
     /// asks and answers of this turn and later ride in the recency window verbatim (assembleHistory sets it)
     dialog_before_turn: u32 = std.math.maxInt(u32),
     calls: std.ArrayListUnmanaged(Call) = .empty,
+    /// Only messages received through control.jsonl. The engine also emits
+    /// user-role prompts for planning, so role alone cannot identify these.
+    steers: std.ArrayListUnmanaged([]u8) = .empty,
+    steer_bytes: usize = 0,
     /// pending neuron-db document lines (`{"scope":…,"fact":…}` per line) not yet imported
     docs: std.ArrayListUnmanaged(u8) = .empty,
     /// what the last assemble did, for the engine's trace
@@ -172,12 +176,28 @@ pub const Store = struct {
             s.gpa.free(c.name);
         }
         s.calls.deinit(s.gpa);
+        for (s.steers.items) |steer| s.gpa.free(steer);
+        s.steers.deinit(s.gpa);
         s.past.deinit(s.gpa);
         s.cur.deinit(s.gpa);
         s.cur_obj.deinit(s.gpa);
         s.docs.deinit(s.gpa);
         s.gpa.free(s.path);
         s.gpa.free(s.scope);
+    }
+
+    /// Keep complete, already-escaped messages (including the leading comma).
+    /// The newest instruction always wins space over an earlier one.
+    pub fn rememberSteer(s: *Store, fragment: []const u8) !void {
+        const copy = try s.gpa.dupe(u8, fragment);
+        errdefer s.gpa.free(copy);
+        try s.steers.append(s.gpa, copy);
+        s.steer_bytes += copy.len;
+        while (s.steer_bytes > 16 * 1024 and s.steers.items.len > 1) {
+            const old = s.steers.orderedRemove(0);
+            s.steer_bytes -= old.len;
+            s.gpa.free(old);
+        }
     }
 
     /// The turn's assembled prefix is everything in conv_buf now: capture starts after it.
@@ -341,6 +361,14 @@ pub const Store = struct {
     pub fn assemble(s: *Store, items: []const u8, budget: usize) ![]u8 {
         const gpa = s.gpa;
         const cut = s.cuts(items);
+        // Once a correction leaves the live rounds, the graph excludes it
+        // as current-turn dialogue. Reserve space ahead of older evidence.
+        var corrections: std.ArrayListUnmanaged(u8) = .empty;
+        defer corrections.deinit(gpa);
+        for (s.steers.items) |steer| {
+            if (std.mem.indexOf(u8, items[cut.live_start..], steer) == null)
+                try corrections.appendSlice(gpa, steer);
+        }
         var span: std.ArrayListUnmanaged(u8) = .empty;
         defer span.deinit(gpa);
         try span.ensureTotalCapacity(gpa, s.past.items.len + s.cur.items.len);
@@ -359,7 +387,7 @@ pub const Store = struct {
             var g = try dag.Graph.fromSpanWith(gpa, span.items, .{ .store = true });
             defer g.deinit();
             s.last_nodes = g.nodes.items.len;
-            net = try g.unfoldWith(gpa, budget, "", .{ .tail_from = tail_from, .dialog = true, .no_next = true, .ids = true, .dialog_before_turn = s.dialog_before_turn });
+            net = try g.unfoldWith(gpa, budget -| corrections.items.len, "", .{ .tail_from = tail_from, .dialog = true, .no_next = true, .ids = true, .dialog_before_turn = s.dialog_before_turn });
             // THE FAMILY: only with a hook, cued by where this conversation stands
             if (s.family) |f| {
                 var cue: std.ArrayListUnmanaged(u8) = .empty;
@@ -391,6 +419,7 @@ pub const Store = struct {
             try http.jstr(gpa, &out, content.items);
             try out.append(gpa, '}');
         }
+        try out.appendSlice(gpa, corrections.items);
         try out.appendSlice(gpa, items[cut.live_start..]);
         return out.toOwnedSlice(gpa);
     }
@@ -676,6 +705,47 @@ test "capture stores each message once, stamped, withholds a credential, queues 
     defer gpa.free(line);
     try tt.expect(std.mem.indexOf(u8, line, "zebracorn42") != null);
     try tt.expect(nodeLine(gpa, io, dir, 99) == null);
+}
+
+test "chat recovery: a real correction survives tool rounds once and in order" {
+    const gpa = tt.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var s = try Store.init(gpa, std.testing.io, dir, "chat:correct", testGate);
+    defer s.deinit();
+    var b: std.ArrayListUnmanaged(u8) = .empty;
+    defer b.deinit(gpa);
+    try testPrefix(&b, gpa);
+    s.captureAsk("Read the alpha ledger.");
+    s.setPrefix(b.items);
+    s.dialog_before_turn = s.turn;
+    try testRound(&b, gpa, "c1", "read_file", "alpha.md", "old evidence");
+    const steer = ",{\"role\":\"user\",\"content\":\"Use \\\"beta\\\" now\"}";
+    try b.appendSlice(gpa, steer);
+    try s.rememberSteer(steer);
+    try testRound(&b, gpa, "c2", "read_file", "beta.md", "beta data");
+    s.capture(b.items);
+    const live = try s.assemble(b.items, 4000);
+    defer gpa.free(live);
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, live, steer));
+    try testRound(&b, gpa, "c3", "read_file", "gamma.md", "gamma data");
+    try testRound(&b, gpa, "c4", "read_file", "delta.md", "delta data");
+    const latest = ",{\"role\":\"user\",\"content\":\"Only the last page\"}";
+    try b.appendSlice(gpa, latest);
+    try s.rememberSteer(latest);
+    s.capture(b.items);
+    const req = try s.assemble(b.items, 4000);
+    defer gpa.free(req);
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, steer));
+    try tt.expect(std.mem.endsWith(u8, req, latest));
+    const wrapped = try std.fmt.allocPrint(gpa, "[{s}]", .{req});
+    defer gpa.free(wrapped);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, wrapped, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.array.items;
+    try tt.expectEqualStrings("Use \"beta\" now", msgs[msgs.len - 6].object.get("content").?.string);
 }
 
 test "assemble: the prefix, one net of the earlier work with ids, then the newest rounds verbatim" {

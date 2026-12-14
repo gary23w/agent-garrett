@@ -25,6 +25,7 @@ test {
     _ = @import("config/garrett_seal.zig"); // another account's chats and workspaces: sealed to its key, opened by it alone
     _ = @import("config/cf_garrett.zig"); // Agent Garrett's derived pair, read back from the state file
     _ = @import("worker/garrett.zig"); // Agent Garrett's belt: the two verbs over one JSON-RPC POST each — via fakehttp
+    _ = @import("worker/search_scope.zig");
     _ = @import("config/cf_tunnel.zig"); // the tunnel: gated routes, token-free state, the permission explanation, Access claims, hostname changes — via fakehttp
     _ = @import("worker/wsock.zig"); // the loopback client's blocking round trip: IPv4 literals, the sockaddr layout
     _ = @import("threads.zig"); // every thread: a 256 KiB Windows stack commit (not 16 MiB), deep stacks still grow, names

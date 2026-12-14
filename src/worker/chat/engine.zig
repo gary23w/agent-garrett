@@ -19,6 +19,7 @@ const vthread = @import("../../threads.zig"); // every thread: small Windows sta
 const builtin = @import("builtin");
 const http = @import("../../gateway/http.zig");
 const tools = @import("../tools.zig");
+const search_scope = @import("../search_scope.zig");
 const cf_oauth = @import("../../config/cf_oauth.zig"); // per-turn Cloudflare credentials for the cf_ tool family
 const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett relay: its window and output cap
 const cftools = @import("../cftools.zig"); // and the belt entries those tools are advertised by
@@ -4157,7 +4158,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         }
         // CONTROL (between drive steps): a `stop` op ends the turn; a `steer`/`say` op injects the user's text as a
         // mid-turn user message (posting to steer a running turn) so the next inference picks it up.
-        switch (drainChatControl(app, conv_dir, &steer_cursor, &conv_buf)) {
+        switch (drainChatControl(app, conv_dir, &steer_cursor, &conv_buf, if (store) |*s| s else null)) {
             .stop => {
                 // The step a picker-route pass earned is injected but has not run: the empty reply that took the
                 // route committed nothing, so the Stop is what the turn's row says - never "(no reply)", and
@@ -5736,6 +5737,15 @@ fn memoryEchoTool(name: []const u8) bool {
     return false;
 }
 
+/// The tool may deliver output even though its command failed.
+/// Inspect only the exit header, never an exit code printed in stdout.
+fn toolOutcomeOk(result: []const u8) bool {
+    if (result.len == 0 or result[0] == '(' or std.mem.indexOf(u8, result, "\"ok\":false") != null) return false;
+    if (!std.mem.startsWith(u8, result, "exit=")) return true;
+    const end = std.mem.indexOfAny(u8, result, "\r\n") orelse result.len;
+    return std.mem.eql(u8, result[0..end], "exit=0");
+}
+
 /// THE STORE'S GATE (store.zig): what of a tool result the conversation store keeps. A get_credential result, or one
 /// whose opening carries a credential-shaped key, is withheld entirely: the store re-shows earlier results in later
 /// turns, and a secret must never recirculate. Narrower than containsCredentialKey on purpose — the store is the
@@ -5747,8 +5757,22 @@ fn storeGate(name: []const u8, head: []const u8) nstore.Gate {
     const lower = std.ascii.lowerString(lb[0..@min(head.len, lb.len)], head[0..@min(head.len, lb.len)]);
     const keys = [_][]const u8{ "authorization:", "bearer ", "api_key", "api-key", "apikey", "password", "passwd", "set-cookie", "csrf", "client_secret", "secret_key", "access_token", "refresh_token", "private key" };
     for (keys) |k| if (std.mem.indexOf(u8, lower, k) != null) return .withhold;
-    if (memoryEchoTool(name)) return .no_docs;
+    if (memoryEchoTool(name) or !toolOutcomeOk(head)) return .no_docs;
     return .keep;
+}
+
+test "chat recovery: exit codes drive event success and failed commands stay out of recall" {
+    const failed = "exit=1\nstdout:\n\nstderr:\nInvalidEndOfLine";
+    try std.testing.expect(!toolOutcomeOk(failed));
+    try std.testing.expect(!toolOutcomeOk("exit=124\nTIMEOUT"));
+    try std.testing.expect(!toolOutcomeOk("exit=01\nstderr:"));
+    try std.testing.expect(!toolOutcomeOk("exit=oops"));
+    try std.testing.expect(!toolOutcomeOk("(directory not found)"));
+    try std.testing.expect(!toolOutcomeOk("{\"ok\":false}"));
+    try std.testing.expect(toolOutcomeOk("exit=0\nstdout:\nexit=1"));
+    try std.testing.expect(toolOutcomeOk("empty directory"));
+    try std.testing.expectEqual(nstore.Gate.no_docs, storeGate("run_shell", failed));
+    try std.testing.expectEqual(nstore.Gate.keep, storeGate("run_python", "exit=0\nstdout:\n42"));
 }
 
 /// May another member's tool result ride in this conversation's net (NL_FAMILY_NET)? Exactly what the store keeps of a
@@ -14383,11 +14407,13 @@ fn runInnerAgentic(
         // COOPERATIVE CONTROL (before each inference): a stop aborts with whatever narration we have; a steer is
         // folded straight into conv_buf as a user turn so THIS upcoming inference already honors it — folding only
         // at the outer drive-step boundary would delay it by however long a tool loop runs (minutes).
-        switch (drainChatControl(app, conv_dir, steer_cursor, conv_buf)) {
+        const before_control = conv_buf.items.len;
+        switch (drainChatControl(app, conv_dir, steer_cursor, conv_buf, store)) {
             .stop => return .{ .outcome = .stopped, .content = gpa.dupe(u8, last_content) catch empty },
             .none => {},
         }
 
+        if (conv_buf.items.len > before_control) loop_refusals = 0;
         // LOOP HARD STOP (see loop_refusals above). Checked HERE — before spending another inference —
         // because the refusals that got us here already proved the next one has nothing new to work with.
         // End the turn honestly rather than grinding to MAX_ITERS: say the loop was cut, keep whatever the
@@ -14779,7 +14805,7 @@ fn runInnerAgentic(
             // seconds — checking only per-inference lets a Stop (or a steer) wait minutes. A stop aborts with the
             // narration so far; a steer SKIPS the still-queued calls (each still gets a result row — the shape
             // requires one per call id) so the next inference honors it in seconds.
-            switch (drainChatControl(app, conv_dir, steer_cursor, &pending_steer)) {
+            switch (drainChatControl(app, conv_dir, steer_cursor, &pending_steer, store)) {
                 .stop => return .{ .outcome = .stopped, .content = gpa.dupe(u8, last_content) catch empty },
                 .none => {},
             }
@@ -15047,7 +15073,7 @@ fn runInnerAgentic(
             }
             const dt = nowMillis(app.io) - t_call;
             const ok = result.len > 0 and result[0] != '(' and std.mem.indexOf(u8, result, "\"ok\":false") == null;
-            const outcome_bad = !ok or (std.mem.startsWith(u8, result, "exit=") and !std.mem.startsWith(u8, result, "exit=0"));
+            const outcome_bad = !toolOutcomeOk(result);
             // TOOL-PERFORMANCE LEARNING: record only genuinely-executed calls (dedup/budget guards never ran the
             // tool, so counting them would smear its stats). `ok` mirrors the observe gate — a real result, not
             // an engine error string or an `"ok":false` payload.
@@ -15148,11 +15174,8 @@ fn runInnerAgentic(
                 }
             }
             // A fetched credential value must never land in the event stream (events.jsonl outlives the turn).
-            // duration + outcome on the DONE frame, so a slow or failing tool is visible in the trace itself
-            // rather than only by correlating against the separate llm/status streams. `ok` mirrors the read
-            // the engine already makes for perf learning: a real result, not an engine refusal string or an
-            // "ok":false payload.
-            const trace_ok = result.len > 0 and result[0] != '(' and std.mem.indexOf(u8, result, "\"ok\":false") == null;
+            // Use the original outcome before any failure guidance was appended.
+            const trace_ok = !outcome_bad;
             emitToolState(app, conv_dir, c.name, "done", if (std.mem.eql(u8, c.name, "get_credential")) "(credential value withheld from the event log)" else clipBytes(result, TOOL_PREVIEW_BYTES), "", @intCast(nowMillis(app.io) - t_call), trace_ok);
 
             // HIPPOCAMPUS (observe): a SUCCESSFUL tool finding is durable knowledge. Gate out engine error strings
@@ -15170,7 +15193,7 @@ fn runInnerAgentic(
                 const lower = std.ascii.lowerString(rl2[0..head.len], head);
                 break :blk_rc containsCredentialKey(lower);
             };
-            if (result.len > 0 and result[0] != '(' and std.mem.indexOf(u8, result, "\"ok\":false") == null and !std.mem.eql(u8, c.name, "get_credential") and !memoryEchoTool(c.name) and !result_credentialed and tool_obs.items.len < 200) {
+            if (trace_ok and !std.mem.eql(u8, c.name, "get_credential") and !memoryEchoTool(c.name) and !result_credentialed and tool_obs.items.len < 200) {
                 // CUE THREADING: the fact carries the call's ARGS head alongside the result — the query
                 // terms, the path, the URL. neuron-db is lexical-associative: a later step phrased like the
                 // ORIGINAL CUE can only hop to this finding if the cue's words live in the fact. Without
@@ -15339,8 +15362,10 @@ fn runInnerAgentic(
             conv_buf.appendSlice(gpa, post_note.items) catch return .{ .outcome = .hard_error, .content = empty };
         // MID-BATCH STEER SPLICE — after compaction, so the literal user instruction can never be folded into a
         // summary note. The next completion sees: assistant tool_calls → results (real + skipped) → user steer.
-        if (pending_steer.items.len > 0)
+        if (pending_steer.items.len > 0) {
+            loop_refusals = 0;
             conv_buf.appendSlice(gpa, pending_steer.items) catch return .{ .outcome = .hard_error, .content = empty };
+        }
         // loop: feed the tool results back for the next completion
     }
 
@@ -15482,7 +15507,7 @@ test "searchQuerySpan: extracts a plain query, declines escaped or missing ones"
 /// already been tried is what makes the next query land somewhere new instead of one synonym away.
 fn formulateSearch(app: *App, run_root: []const u8, p: Provider, intent: []const u8, raw_query: []const u8, tried: []const []u8) ?[]u8 {
     const gpa = app.gpa;
-    if (raw_query.len == 0) return null;
+    if (raw_query.len == 0 or search_scope.scoped(raw_query)) return null;
     var ask: std.ArrayListUnmanaged(u8) = .empty;
     defer ask.deinit(gpa);
     ask.appendSlice(gpa, "What the user wants: ") catch return null;
@@ -16364,7 +16389,7 @@ fn takeUnreadSteers(app: *App, uid: u64, conv: []const u8, followups: u8) ?[]u8 
 /// is appended to `buf` as a `,{"role":"user","content":…}` fragment (the CALLER decides when that buffer is in
 /// a position where a user turn is legal — directly conv_buf before an inference, or a pending list mid-tool-batch)
 /// AND persisted as a durable user message. Emits a "steering:" status frame per folded op so the client sees it land.
-fn drainChatControl(app: *App, conv_dir: []const u8, cursor: *usize, buf: *std.ArrayListUnmanaged(u8)) CtlResult {
+fn drainChatControl(app: *App, conv_dir: []const u8, cursor: *usize, buf: *std.ArrayListUnmanaged(u8), store: ?*nstore.Store) CtlResult {
     const gpa = app.gpa;
     const tail = readControlTail(app, conv_dir, cursor.*) orelse return .none;
     defer gpa.free(tail);
@@ -16380,9 +16405,17 @@ fn drainChatControl(app: *App, conv_dir: []const u8, cursor: *usize, buf: *std.A
             return .stop;
         }
         if ((std.mem.eql(u8, p.value.op, "steer") or std.mem.eql(u8, p.value.op, "say")) and std.mem.trim(u8, p.value.text, " \r\n\t").len > 0) {
+            const start = buf.items.len;
             buf.appendSlice(gpa, ",{\"role\":\"user\",\"content\":") catch continue;
-            http.jstr(gpa, buf, p.value.text) catch {};
-            buf.append(gpa, '}') catch {};
+            http.jstr(gpa, buf, p.value.text) catch {
+                buf.shrinkRetainingCapacity(start);
+                continue;
+            };
+            buf.append(gpa, '}') catch {
+                buf.shrinkRetainingCapacity(start);
+                continue;
+            };
+            if (store) |s| s.rememberSteer(buf.items[start..]) catch {};
             // DURABLE: a folded steer is a real user turn — persist it so the NEXT turn's history replay (and a
             // turn that ends before acting on it) still carries the user's course correction instead of dropping
             // it when the next turn re-snapshots the control cursor past it.

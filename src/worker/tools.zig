@@ -13,6 +13,7 @@ const commons = @import("commons.zig");
 const llm = @import("llm.zig");
 const rerank = @import("rerank.zig");
 const crawl = @import("crawl.zig");
+const search_scope = @import("search_scope.zig");
 const browser_mgr = @import("browser/manager.zig");
 const browser_broker = @import("browser/broker.zig");
 const browser_host = @import("browser/host.zig");
@@ -1233,7 +1234,7 @@ pub const MAX_TOOL_PARAMS = 4 * 1024;
 /// The OpenAI `tools` array contents (comma-separated function defs, no outer brackets).
 pub const SCHEMA =
     \\{"type":"function","function":{"name":"run_python","description":"Run Python (no GUI) in the build workdir; returns stdout/stderr. This is your general-purpose EXECUTOR and the DEFAULT whenever no other tool fits, because it (with run_shell for plain commands) is the only way you can execute anything: HTTP and API calls with your own headers/auth/POST body (requests works, the network is up), computation, data wrangling, generating files. Provider API keys are stripped from the environment, but a credential written into the code itself is used as-is. Each run has a hard wall-clock cap (120 s unless the host set another): a timeout= inside your code cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll. If it answers that python is not found, install python with run_shell, then tool_env refresh_path, then retry.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"the Python source to execute"}},"required":["code"]}}},
-    \\{"type":"function","function":{"name":"run_shell","description":"Run a shell script in the build workdir — PowerShell (the Windows default), bash or sh (the POSIX default), or cmd — and return exit code, stdout and stderr in the same shape as run_python. Use it for anything that is a command rather than Python: package managers, build tools, git, system utilities. This is also HOW YOU INSTALL MISSING TOOLING: when run_python reports that python is not found, install it here (Windows: winget install Python.Python.3; macOS: brew install python; Debian/Ubuntu: apt install python3), then call tool_env with action refresh_path (or tool_env set NL_PYTHON_BIN=<full path>) so the next run_python finds it — no veil restart needed. Provider API keys are stripped from the environment. Each run has a hard wall-clock cap (120 s unless the host set another): a sleep or timeout inside the script cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll.","parameters":{"type":"object","properties":{"script":{"type":"string","description":"the script text to run, in the chosen shell's own language"},"shell":{"type":"string","enum":["auto","powershell","bash","sh","cmd"],"description":"auto (the default) is powershell on Windows, bash if present else sh elsewhere"},"timeout_s":{"type":"integer","description":"optional cap for this call in seconds; never above the host's cap"}},"required":["script"]}}},
+    \\{"type":"function","function":{"name":"run_shell","description":"Run a shell script in the build workdir — Windows PowerShell 5.1 (default on Windows, use if ($?) or if (-not $?) instead of && or ||), bash or sh (the POSIX default), or cmd — and return exit code, stdout and stderr in the same shape as run_python. Use it for anything that is a command rather than Python: package managers, build tools, git, system utilities. This is also HOW YOU INSTALL MISSING TOOLING: when run_python reports that python is not found, install it here (Windows: winget install Python.Python.3; macOS: brew install python; Debian/Ubuntu: apt install python3), then call tool_env with action refresh_path (or tool_env set NL_PYTHON_BIN=<full path>) so the next run_python finds it — no veil restart needed. Provider API keys are stripped from the environment. Each run has a hard wall-clock cap (120 s unless the host set another): a sleep or timeout inside the script cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll.","parameters":{"type":"object","properties":{"script":{"type":"string","description":"the script text to run, in the chosen shell's own language"},"shell":{"type":"string","enum":["auto","powershell","bash","sh","cmd"],"description":"auto (the default) is powershell on Windows, bash if present else sh elsewhere"},"timeout_s":{"type":"integer","description":"optional cap for this call in seconds; never above the host's cap"}},"required":["script"]}}},
     \\{"type":"function","function":{"name":"tool_env","description":"Persist an environment change for every tool run from now on in this veil — run_python, run_shell, run_tests and the rest — with no restart, and it survives restarts. action set: name + value (name PATH puts value in front of the tool PATH; NL_PYTHON_BIN points run_python at a specific interpreter). action refresh_path: re-read the machine's live PATH (the registry on Windows, a login shell elsewhere) so a program an installer just added (winget/brew/apt) is found without restarting veil. action show: print the stored overlay. The install flow: run_shell installs the program, tool_env refresh_path, then retry the tool that could not find it.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["set","refresh_path","show"]},"name":{"type":"string","description":"for set: the variable name (PATH to prepend a directory)"},"value":{"type":"string","description":"for set: the value, or the directory for PATH"}},"required":["action"]}}},
     \\{"type":"function","function":{"name":"stop_process","description":"KILL a process YOU started (and its children) by pid — the background server, fuzzer, watcher or build you launched with run_python and no longer want. Ending a turn does NOT reap what a script spawned, so a run left behind keeps holding the machine and its ports. Use it when the user says stop, when you are done watching something, or before relaunching a service on the same port.","parameters":{"type":"object","properties":{"pid":{"type":"integer","description":"the process id to terminate, together with its child tree"}},"required":["pid"]}}},
     \\{"type":"function","function":{"name":"write_file","description":"Write a UTF-8 text file at a relative path inside the build workdir (creates parent dirs). To GROW a long document (e.g. add the next scene to a chapter) pass mode:\"append\" with ONLY the new text — it is concatenated onto the existing file, so you never resend (or truncate) prior content. mode:\"overwrite\" (default) replaces the file. To CHANGE an existing file, prefer edit_file (never re-emit a large file).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string","enum":["overwrite","append"]}},"required":["path","content"]}}},
@@ -1344,7 +1345,7 @@ pub const MCP_SCHEMA =
 /// copy is caught, while an intentional adaptation has to be written down.
 pub const CHAT_SCHEMA =
     \\{"type":"function","function":{"name":"run_python","description":"Run Python (no GUI) in the build workdir; returns stdout/stderr. This is your general-purpose EXECUTOR and the DEFAULT whenever no other tool fits, because it (with run_shell for plain commands) is the only way you can execute anything: HTTP and API calls with your own headers/auth/POST body (requests works, the network is up), computation, data wrangling, generating files. Provider API keys are stripped from the environment, but a credential written into the code itself is used as-is. Each run has a hard wall-clock cap (120 s unless the host set another): a timeout= inside your code cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll. If it answers that python is not found, install python with run_shell, then tool_env refresh_path, then retry.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"the Python source to execute"}},"required":["code"]}}},
-    \\{"type":"function","function":{"name":"run_shell","description":"Run a shell script in the build workdir — PowerShell (the Windows default), bash or sh (the POSIX default), or cmd — and return exit code, stdout and stderr in the same shape as run_python. Use it for anything that is a command rather than Python: package managers, build tools, git, system utilities. This is also HOW YOU INSTALL MISSING TOOLING: when run_python reports that python is not found, install it here (Windows: winget install Python.Python.3; macOS: brew install python; Debian/Ubuntu: apt install python3), then call tool_env with action refresh_path (or tool_env set NL_PYTHON_BIN=<full path>) so the next run_python finds it — no veil restart needed. Provider API keys are stripped from the environment. Each run has a hard wall-clock cap (120 s unless the host set another): a sleep or timeout inside the script cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll.","parameters":{"type":"object","properties":{"script":{"type":"string","description":"the script text to run, in the chosen shell's own language"},"shell":{"type":"string","enum":["auto","powershell","bash","sh","cmd"],"description":"auto (the default) is powershell on Windows, bash if present else sh elsewhere"},"timeout_s":{"type":"integer","description":"optional cap for this call in seconds; never above the host's cap"}},"required":["script"]}}},
+    \\{"type":"function","function":{"name":"run_shell","description":"Run a shell script in the build workdir — Windows PowerShell 5.1 (default on Windows, use if ($?) or if (-not $?) instead of && or ||), bash or sh (the POSIX default), or cmd — and return exit code, stdout and stderr in the same shape as run_python. Use it for anything that is a command rather than Python: package managers, build tools, git, system utilities. This is also HOW YOU INSTALL MISSING TOOLING: when run_python reports that python is not found, install it here (Windows: winget install Python.Python.3; macOS: brew install python; Debian/Ubuntu: apt install python3), then call tool_env with action refresh_path (or tool_env set NL_PYTHON_BIN=<full path>) so the next run_python finds it — no veil restart needed. Provider API keys are stripped from the environment. Each run has a hard wall-clock cap (120 s unless the host set another): a sleep or timeout inside the script cannot raise it, so start a longer job in the background with its output sent to a file, then watch that file with poll.","parameters":{"type":"object","properties":{"script":{"type":"string","description":"the script text to run, in the chosen shell's own language"},"shell":{"type":"string","enum":["auto","powershell","bash","sh","cmd"],"description":"auto (the default) is powershell on Windows, bash if present else sh elsewhere"},"timeout_s":{"type":"integer","description":"optional cap for this call in seconds; never above the host's cap"}},"required":["script"]}}},
     \\{"type":"function","function":{"name":"tool_env","description":"Persist an environment change for every tool run from now on in this veil — run_python, run_shell, run_tests and the rest — with no restart, and it survives restarts. action set: name + value (name PATH puts value in front of the tool PATH; NL_PYTHON_BIN points run_python at a specific interpreter). action refresh_path: re-read the machine's live PATH (the registry on Windows, a login shell elsewhere) so a program an installer just added (winget/brew/apt) is found without restarting veil. action show: print the stored overlay. The install flow: run_shell installs the program, tool_env refresh_path, then retry the tool that could not find it.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["set","refresh_path","show"]},"name":{"type":"string","description":"for set: the variable name (PATH to prepend a directory)"},"value":{"type":"string","description":"for set: the value, or the directory for PATH"}},"required":["action"]}}},
     \\{"type":"function","function":{"name":"stop_process","description":"KILL a process YOU started (and its children) by pid — the background server, fuzzer, watcher or build you launched with run_python and no longer want. Ending a turn does NOT reap what a script spawned, so a run left behind keeps holding the machine and its ports. Use it when the user says stop, when you are done watching something, or before relaunching a service on the same port.","parameters":{"type":"object","properties":{"pid":{"type":"integer","description":"the process id to terminate, together with its child tree"}},"required":["pid"]}}},
     \\{"type":"function","function":{"name":"write_file","description":"Write a UTF-8 text file at a relative path inside the build workdir (creates parent dirs). To GROW a long document (e.g. add the next scene to a chapter) pass mode:\"append\" with ONLY the new text — it is concatenated onto the existing file, so you never resend (or truncate) prior content. mode:\"overwrite\" (default) replaces the file. To CHANGE an existing file, prefer edit_file (never re-emit a large file).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string","enum":["overwrite","append"]}},"required":["path","content"]}}},
@@ -2787,7 +2788,10 @@ fn runShell(ctx: *ToolCtx, args_json: []const u8) []u8 {
         .killed => std.fmt.allocPrint(gpa, "\nTIMEOUT: the run_shell cap is {d} s and this run reached it. The script was killed with everything it started; the output above is what it printed before that. A sleep or timeout inside the script cannot raise this cap. Split the work into shorter runs, or start a long job in the background with its output sent to a file and watch that file with poll.", .{cap_s}) catch "",
         .overflow => "\nOUTPUT LIMIT: the script printed past run_shell's limit (256 KB stdout / 64 KB stderr) and was stopped there. Send bulk output to a file and read it with read_file.",
         .signal => "\n(the script ended on a signal)",
-        else => "",
+        else => if (builtin.os.tag == .windows and shell == .powershell and exit != 0 and std.mem.indexOf(u8, r.stderr, "InvalidEndOfLine") != null)
+            "\nWindows PowerShell rejected the syntax. Use separate statements and if ($?) or if (-not $?) instead of && or ||."
+        else
+            "",
     };
     defer if (r.end == .killed and note.len > 0) gpa.free(@constCast(note));
     const head, const tail = clipEnds(r.stderr, 1500);
@@ -5849,11 +5853,46 @@ fn patchSystem(ctx: *ToolCtx, args_json: []const u8) []u8 {
     return dupe(gpa, "patch_system mode must be read/write/replace/patch");
 }
 
+test "chat recovery: list_dir distinguishes missing, file and empty directory" {
+    const gpa = std.testing.allocator;
+    var f: PollFixture = undefined;
+    try f.init(gpa);
+    defer f.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var ctx = f.ctx(gpa);
+    ctx.workdir = root;
+    ctx.run_dir = root;
+    const missing = listDir(&ctx, "{\"path\":\"missing\"}");
+    defer gpa.free(missing);
+    if (std.mem.indexOf(u8, missing, "python") != null) return error.SkipZigTest;
+    try std.testing.expectEqualStrings("(directory not found)", std.mem.trim(u8, missing, " \r\n"));
+    const empty = listDir(&ctx, "{}");
+    defer gpa.free(empty);
+    try std.testing.expectEqualStrings("empty directory", std.mem.trim(u8, empty, " \r\n"));
+    try tmp.dir.writeFile(ctx.io, .{ .sub_path = "note.txt", .data = "hello" });
+    const file = listDir(&ctx, "{\"path\":\"note.txt\"}");
+    defer gpa.free(file);
+    try std.testing.expectEqualStrings("(not a directory)", std.mem.trim(u8, file, " \r\n"));
+    const full = listDir(&ctx, "{}");
+    defer gpa.free(full);
+    try std.testing.expectEqualStrings("note.txt (5 b)", std.mem.trim(u8, full, " \r\n"));
+}
+
 const LIST_DIR_PY =
-    \\import os,sys
+    \\import os,sys,stat
     \\base=sys.argv[1]
+    \\try:
+    \\    if not stat.S_ISDIR(os.stat(base).st_mode): sys.exit('(not a directory)')
+    \\except FileNotFoundError: sys.exit('(directory not found)')
+    \\except NotADirectoryError: sys.exit('(not a directory)')
+    \\except PermissionError: sys.exit('(directory access denied)')
+    \\except OSError: sys.exit('(directory unavailable)')
     \\out=[]
-    \\for root,dirs,files in os.walk(base):
+    \\errors=[]
+    \\for root,dirs,files in os.walk(base,onerror=errors.append):
     \\    dirs[:]=[x for x in dirs if not x.startswith('.') and x not in ('__pycache__','node_modules','zig-cache','zig-out','.git')]
     \\    rel=os.path.relpath(root,base)
     \\    for f in sorted(files):
@@ -5863,7 +5902,9 @@ const LIST_DIR_PY =
     \\        out.append('%s (%d b)'%(p,sz))
     \\        if len(out)>=300: break
     \\    if len(out)>=300: break
-    \\print('\n'.join(out) if out else '(empty directory)')
+    \\if errors and not out: sys.exit('(directory could not be read)')
+    \\if errors: out.append('(some nested directories could not be read)')
+    \\print('\n'.join(out) if out else 'empty directory')
 ;
 
 /// LIST_DIR — see the file tree (the swarm could read a known path but never LIST what exists). Lists the build
@@ -7034,8 +7075,22 @@ pub fn crawlSearchPrim(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, tag:
             cd[i] = now + 900;
             continue;
         }
-        const res = crawl.searchResults(gpa, raw, e.base, max);
-        if (std.mem.count(u8, res, "\n  http") >= 2) {
+        var res = crawl.searchResults(gpa, raw, e.base, max);
+        const restricted = search_scope.scoped(query);
+        if (restricted) {
+            const hits = search_scope.filter(gpa, query, res) catch {
+                gpa.free(res);
+                continue;
+            };
+            gpa.free(res);
+            res = hits;
+            // Zero matches for this query does not make the provider unhealthy.
+            if (res.len == 0) {
+                gpa.free(res);
+                continue;
+            }
+        }
+        if (restricted or std.mem.count(u8, res, "\n  http") >= 2) {
             cd[i] = 0;
             gpa.free(result);
             result = res;
@@ -7451,11 +7506,18 @@ fn enrichResults(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, tag: []con
     defer seen_host.deinit(gpa);
     var got: usize = 0;
     var tried: usize = 0;
+    const restricted = search_scope.scoped(query);
+    var address_line = false;
     var it = std.mem.splitScalar(u8, list, '\n');
     while (it.next()) |ln| {
         out.appendSlice(gpa, ln) catch {};
         out.append(gpa, '\n') catch {};
         if (got >= k or tried >= k + 3) continue;
+        if (restricted) {
+            const is_address = address_line;
+            address_line = std.mem.startsWith(u8, ln, "- ");
+            if (!is_address) continue;
+        }
         const t = std.mem.trim(u8, ln, " \r\t");
         const hp = std.mem.indexOf(u8, t, "http") orelse continue;
         var url = t[hp..];
@@ -7535,8 +7597,12 @@ pub fn searchWeb(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process
         defer r.deinit(gpa);
         if (r.end == .unstarted) return if (deps.isSpawnMissing(r.err.?)) deps.hint(gpa, "python") else dupe(gpa, "");
         if (!r.finished()) return dupe(gpa, "");
-        links = r.stdout;
-        r.stdout = &.{};
+        if (search_scope.scoped(query)) {
+            links = search_scope.filter(gpa, query, r.stdout) catch return dupe(gpa, "");
+        } else {
+            links = r.stdout;
+            r.stdout = &.{};
+        }
     }
     if (std.mem.trim(u8, links, " \r\n\t").len == 0) return links;
     const enriched = enrichResults(io, gpa, run_dir, tag, query, links, 3);
@@ -7600,6 +7666,14 @@ fn webSearch(ctx: *ToolCtx, args_json: []const u8) []u8 {
     const query = std.mem.trim(u8, p.value.query, " \r\n\t");
     if (query.len == 0) return dupe(gpa, "empty query");
     if (ctx.egress_allow.len > 0) return dupe(gpa, "web_search is disabled under an egress allowlist (search returns arbitrary hosts) — fetch a specific allowlisted URL with web_fetch/fetch_json");
+    const lim = if (p.value.limit == 0 or p.value.limit > 10) 5 else p.value.limit;
+    if (search_scope.scoped(query)) {
+        // Unscoped local recall cannot establish a hit inside the requested site.
+        const hits = searchWeb(ctx.io, gpa, ctx.environ, ctx.run_dir, ctx.workdir, ctx.mind, p.value.source, query, lim);
+        defer gpa.free(hits);
+        if (std.mem.trim(u8, hits, " \r\n\t").len == 0) return dupe(gpa, "(no results within the requested site or path) Use a known source URL or report that the source could not be verified.");
+        return dupe(gpa, clip(hits, 4000));
+    }
 
     // RAG-first consult: gather what our own knowledge base already holds for this exact query.
     const k_local = ctx.mem.assoc(KNOWLEDGE_SCOPE, query, 1, 10);
@@ -7621,7 +7695,6 @@ fn webSearch(ctx: *ToolCtx, args_json: []const u8) []u8 {
         return std.fmt.allocPrint(gpa, "LOCAL RAG (nl-rag + hive) answered this — checked FIRST per policy; cite these. If you still need FRESH or external detail the hive lacks, refine the query and web_search again:\n{s}", .{clip(local.items, 3600)}) catch dupe(gpa, "local");
     }
 
-    const lim = if (p.value.limit == 0 or p.value.limit > 10) 5 else p.value.limit;
     const out = searchWeb(ctx.io, gpa, ctx.environ, ctx.run_dir, ctx.workdir, ctx.mind, p.value.source, query, lim);
     defer gpa.free(@constCast(out));
     const web = std.mem.trim(u8, out, " \r\n\t");
