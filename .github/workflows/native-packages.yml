@@ -38,9 +38,17 @@ jobs:
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
-          Invoke-WebRequest 'https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip' -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne '68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e') { throw 'Zig checksum mismatch' }
+          $file = 'zig-x86_64-windows-0.16.0.zip'
+          $expected = '68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e'
+          foreach ($base in 'https://ziglang.org/download/0.16.0', 'https://pkg.hexops.org/zig') {
+            Write-Host "Downloading $file from $base"
+            curl.exe --fail --silent --show-error --location --proto '=https' --connect-timeout 15 --max-time 120 --output $zip "$base/$file"
+            if ($LASTEXITCODE -eq 0) { break }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Zig compiler' }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Zig checksum mismatch' }
           tar -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Zig compiler' }
           Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.16.0' >> $env:GITHUB_PATH
       - uses: dtolnay/rust-toolchain@stable
       - name: Install desktop libraries
