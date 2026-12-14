@@ -142,6 +142,8 @@ pub const Supervisor = struct {
     bg_stop: std.atomic.Value(bool) = .init(false),
     gc_data_dir: []const u8 = "",
     gc_days: u32 = 0,
+    // Collected before bgLoop starts. Only the maintenance thread owns this list afterwards.
+    pending_scratch: std.ArrayListUnmanaged(PendingScratch) = .empty,
     /// TEST ONLY: a pid that pidAlive reads as a live worker on every OS. A unit test cannot start a veil worker, and
     /// on Windows only a live veil.exe image counts. 0, the default, matches no pid.
     test_live_pid: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
@@ -156,9 +158,11 @@ pub const Supervisor = struct {
     /// handler starves the pool and wedges the server. Request handlers just read the in-memory map; this loop
     /// keeps it fresh. Fire-and-forget (detached).
     pub fn bgLoop(self: *Supervisor) void {
+        defer self.clearPendingScratch();
         while (!self.bg_stop.load(.monotonic)) {
             self.enforceBudget();
             self.reconcile();
+            if (self.pending_scratch.items.len != 0) _ = self.recheckScratch(std.Io.Timestamp.now(self.io, .real).nanoseconds);
             if (self.gc_days > 0) self.maybeGc(self.gc_data_dir, self.gc_days);
             // real sleep on a raw thread (see threadSleepMs) — 5s in 100ms slices so stop stays responsive
             var slept: usize = 0;
@@ -741,6 +745,7 @@ pub const Supervisor = struct {
     /// server). A call's own body holds no key, and a killed call is the only one that leaves it. No later call writes
     /// over it, since each names its own, so the dirs would otherwise keep one body per call a kill cut short.
     pub fn sweepKeyScratch(self: *Supervisor, data_dir: []const u8) usize {
+        self.clearPendingScratch();
         const now_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
         var removed: usize = 0;
         var runs = self.listRunDirs(data_dir);
@@ -771,6 +776,40 @@ pub const Supervisor = struct {
         return removed;
     }
 
+    const stale_ns = @as(i96, llm.KEY_CFG_STALE_S) * std.time.ns_per_s;
+    const PendingScratch = struct {
+        path: []const u8,
+        mtime: i96,
+        inode: std.Io.File.INode,
+        size: u64,
+    };
+
+    fn clearPendingScratch(self: *Supervisor) void {
+        for (self.pending_scratch.items) |p| self.gpa.free(p.path);
+        self.pending_scratch.deinit(self.gpa);
+        self.pending_scratch = .empty;
+    }
+
+    // A restart immediately after an interruption finds a file still inside the live-call
+    // window. Revisit only those names once they age out. Never rescan the chat tree, or
+    // take a file that has been replaced, written to, or promoted to a replay since startup.
+    fn recheckScratch(self: *Supervisor, now_ns: i96) usize {
+        var removed: usize = 0;
+        var i = self.pending_scratch.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (now_ns - self.pending_scratch.items[i].mtime <= stale_ns) continue;
+            const p = self.pending_scratch.swapRemove(i);
+            defer self.gpa.free(p.path);
+            const st = std.Io.Dir.cwd().statFile(self.io, p.path, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind != .file or st.inode != p.inode or st.mtime.nanoseconds != p.mtime or st.size != p.size) continue;
+            std.Io.Dir.cwd().deleteFile(self.io, p.path) catch continue;
+            removed += 1;
+        }
+        if (self.pending_scratch.items.len == 0) self.clearPendingScratch();
+        return removed;
+    }
+
     /// sweepKeyScratch for one dir, its top level only.
     fn sweepScratchIn(self: *Supervisor, dir_path: []const u8, now_ns: i96) usize {
         var dir = std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .iterate = true }) catch return 0;
@@ -790,11 +829,17 @@ pub const Supervisor = struct {
                 continue;
             };
         }
-        const stale_ns = @as(i96, llm.KEY_CFG_STALE_S) * std.time.ns_per_s;
         var removed: usize = 0;
         for (names.items) |n| {
-            const st = dir.statFile(self.io, n, .{}) catch continue;
-            if (now_ns - st.mtime.nanoseconds <= stale_ns) continue;
+            const st = dir.statFile(self.io, n, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind != .file) continue;
+            if (now_ns - st.mtime.nanoseconds <= stale_ns) {
+                // Bound retained paths even on an abnormal startup. Overflow waits for the next launch.
+                if (self.pending_scratch.items.len >= 512) continue;
+                const path = std.fs.path.join(self.gpa, &.{ dir_path, n }) catch continue;
+                self.pending_scratch.append(self.gpa, .{ .path = path, .mtime = st.mtime.nanoseconds, .inode = st.inode, .size = st.size }) catch self.gpa.free(path);
+                continue;
+            }
             dir.deleteFile(self.io, n) catch continue;
             removed += 1;
         }
@@ -2069,6 +2114,7 @@ test "the key sweep removes the curl configs and call bodies no running call can
 
     var sup = Supervisor.init(gpa, io, "");
     defer sup.swarms.deinit(gpa);
+    defer sup.clearPendingScratch();
     const removed = sup.sweepKeyScratch(root);
     var wrong: usize = 0;
     for (files) |f| {
@@ -2082,6 +2128,21 @@ test "the key sweep removes the curl configs and call bodies no running call can
     try std.testing.expectEqual(@as(usize, 0), wrong);
     try std.testing.expectEqual(swept, removed); // the count it reports is the files it took
     try std.testing.expectEqual(@as(usize, 0), sup.sweepKeyScratch(root)); // and a second pass finds nothing
+    try std.testing.expectEqual(@as(usize, 4), sup.pending_scratch.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sup.recheckScratch(now_ns + 30 * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 2), sup.recheckScratch(now_ns + 90 * std.time.ns_per_s));
+    const body = conv ++ "/.streamreq-chat-fedcba9876543210.json";
+    const later = conv ++ "/.stream-chat-fedcba9876543210.sse";
+    const cwd = std.Io.Dir.cwd();
+    try cwd.access(io, body, .{});
+    try cwd.writeFile(io, .{ .sub_path = body, .data = "updated while running" });
+    try cwd.writeFile(io, .{ .sub_path = later, .data = "new call" });
+    try std.testing.expectEqual(@as(usize, 1), sup.recheckScratch(now_ns + stale * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 0), sup.pending_scratch.items.len);
+    try cwd.access(io, body, .{});
+    try cwd.access(io, later, .{});
+    try cwd.access(io, conv ++ "/.stream-chat.sse", .{});
+    try cwd.access(io, conv ++ "/messages.jsonl", .{});
 }
 
 test "retiring a conversation's cast leaves the request bodies of calls still running in its dir, and takes the rest of its scratch" {

@@ -5739,11 +5739,57 @@ fn memoryEchoTool(name: []const u8) bool {
 
 /// The tool may deliver output even though its command failed.
 /// Inspect only the exit header, never an exit code printed in stdout.
-fn toolOutcomeOk(result: []const u8) bool {
-    if (result.len == 0 or result[0] == '(' or std.mem.indexOf(u8, result, "\"ok\":false") != null) return false;
-    if (!std.mem.startsWith(u8, result, "exit=")) return true;
-    const end = std.mem.indexOfAny(u8, result, "\r\n") orelse result.len;
-    return std.mem.eql(u8, result[0..end], "exit=0");
+fn toolReturned(result: []const u8) bool {
+    if (result.len == 0 or result[0] == '(') return false;
+    return std.mem.startsWith(u8, result, "exit=") or std.mem.indexOf(u8, result, "\"ok\":false") == null;
+}
+
+fn errorStatus(text: []const u8) bool {
+    return text.len >= 3 and (text[0] == '4' or text[0] == '5') and std.ascii.isDigit(text[1]) and std.ascii.isDigit(text[2]) and
+        (text.len == 3 or std.mem.indexOfScalar(u8, " :\r\n\t", text[3]) != null);
+}
+
+/// A reader can return text even on a failed HTTP request. Inspect its response headers
+/// only. The page itself can contain examples of every one of these failures.
+fn readerFailed(name: []const u8, result: []const u8) bool {
+    if (!std.mem.eql(u8, name, "web_fetch") and !std.mem.eql(u8, name, "read_url") and !std.mem.eql(u8, name, "fetch_json")) return false;
+    const head = std.mem.trim(u8, result[0..@min(result.len, 2600)], " \r\n\t");
+    if (head.len == 0 or std.mem.startsWith(u8, head, "blocked: host ") or std.mem.startsWith(u8, head, "blocked url (") or
+        std.mem.startsWith(u8, head, "read_url is disabled under an egress allowlist")) return true;
+    if (std.ascii.startsWithIgnoreCase(head, "HTTP ")) return errorStatus(head[5..]);
+    if (head[0] == '{') {
+        // A top-level API error, never a nested record in a successful response.
+        const ApiError = struct { message: []const u8 = "", status: ?u16 = null, ok: ?bool = null };
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const json = if (std.mem.indexOf(u8, head, "}\n(")) |i| head[0 .. i + 1] else head;
+        const api = std.json.parseFromSliceLeaky(ApiError, fba.allocator(), json, .{ .ignore_unknown_fields = true }) catch return false;
+        if (api.ok == false) return true;
+        if (api.message.len == 0) return false;
+        if (api.status) |status| return status >= 400 and status < 600;
+        return std.ascii.eqlIgnoreCase(api.message, "Not Found") or std.ascii.eqlIgnoreCase(api.message, "Bad credentials") or
+            std.ascii.startsWithIgnoreCase(api.message, "API rate limit exceeded");
+    }
+    if (!std.ascii.startsWithIgnoreCase(head, "Title:")) return false;
+    var lines = std.mem.tokenizeAny(u8, head, "\r\n");
+    _ = lines.next();
+    const url = lines.next() orelse return false;
+    if (!std.ascii.startsWithIgnoreCase(url, "URL Source: https://") and !std.ascii.startsWithIgnoreCase(url, "URL Source: http://")) return false;
+    const warning = "Warning: Target URL returned error ";
+    while (lines.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "Markdown Content:")) return result.len <= 2600 and std.ascii.endsWithIgnoreCase(head, "\nMarkdown Content:");
+        if (std.ascii.startsWithIgnoreCase(line, warning) and errorStatus(line[warning.len..])) return true;
+    }
+    return false;
+}
+
+fn toolOutcomeOk(name: []const u8, result: []const u8) bool {
+    if (!toolReturned(result)) return false;
+    if (std.mem.startsWith(u8, result, "exit=")) {
+        const end = std.mem.indexOfAny(u8, result, "\r\n") orelse result.len;
+        return std.mem.eql(u8, result[0..end], "exit=0");
+    }
+    return !readerFailed(name, result);
 }
 
 /// THE STORE'S GATE (store.zig): what of a tool result the conversation store keeps. A get_credential result, or one
@@ -5757,22 +5803,47 @@ fn storeGate(name: []const u8, head: []const u8) nstore.Gate {
     const lower = std.ascii.lowerString(lb[0..@min(head.len, lb.len)], head[0..@min(head.len, lb.len)]);
     const keys = [_][]const u8{ "authorization:", "bearer ", "api_key", "api-key", "apikey", "password", "passwd", "set-cookie", "csrf", "client_secret", "secret_key", "access_token", "refresh_token", "private key" };
     for (keys) |k| if (std.mem.indexOf(u8, lower, k) != null) return .withhold;
-    if (memoryEchoTool(name) or !toolOutcomeOk(head)) return .no_docs;
+    if (memoryEchoTool(name) or !toolOutcomeOk(name, head)) return .no_docs;
     return .keep;
 }
 
 test "chat recovery: exit codes drive event success and failed commands stay out of recall" {
     const failed = "exit=1\nstdout:\n\nstderr:\nInvalidEndOfLine";
-    try std.testing.expect(!toolOutcomeOk(failed));
-    try std.testing.expect(!toolOutcomeOk("exit=124\nTIMEOUT"));
-    try std.testing.expect(!toolOutcomeOk("exit=01\nstderr:"));
-    try std.testing.expect(!toolOutcomeOk("exit=oops"));
-    try std.testing.expect(!toolOutcomeOk("(directory not found)"));
-    try std.testing.expect(!toolOutcomeOk("{\"ok\":false}"));
-    try std.testing.expect(toolOutcomeOk("exit=0\nstdout:\nexit=1"));
-    try std.testing.expect(toolOutcomeOk("empty directory"));
+    try std.testing.expect(!toolOutcomeOk("run_shell", failed));
+    try std.testing.expect(!toolOutcomeOk("run_shell", "exit=124\nTIMEOUT"));
+    try std.testing.expect(!toolOutcomeOk("run_shell", "exit=01\nstderr:"));
+    try std.testing.expect(!toolOutcomeOk("run_shell", "exit=oops"));
+    try std.testing.expect(!toolOutcomeOk("list_dir", "(directory not found)"));
+    try std.testing.expect(!toolOutcomeOk("web_search", "{\"ok\":false}"));
+    try std.testing.expect(toolOutcomeOk("run_shell", "exit=0\nstdout:\nexit=1"));
+    try std.testing.expect(toolOutcomeOk("run_shell", "exit=0\r\nstdout:\n{\"ok\":false}"));
+    try std.testing.expect(toolOutcomeOk("list_dir", "empty directory"));
     try std.testing.expectEqual(nstore.Gate.no_docs, storeGate("run_shell", failed));
     try std.testing.expectEqual(nstore.Gate.keep, storeGate("run_python", "exit=0\nstdout:\n42"));
+}
+
+test "chat recovery: failed reads stay out of recall without treating examples as errors" {
+    const header = "Title: Test\r\n\r\nURL Source: https://example.org/doc\r\n\r\n";
+    const failed = header ++ "Warning: Target URL returned error 404: Not Found\r\n\r\nMarkdown Content:\r\nGone";
+    for ([_][]const u8{ "read_url", "web_fetch", "fetch_json" }) |name| {
+        try std.testing.expect(!toolOutcomeOk(name, failed));
+        try std.testing.expectEqual(nstore.Gate.no_docs, storeGate(name, failed));
+        try std.testing.expect(!toolOutcomeOk(name, header ++ "warning: target url returned error 403: Forbidden"));
+        try std.testing.expect(!toolOutcomeOk(name, "HTTP 502 Bad Gateway"));
+        try std.testing.expect(!toolOutcomeOk(name, "blocked: host not on the egress allowlist"));
+        try std.testing.expect(!toolOutcomeOk(name, "{\"message\":\"Not Found\",\"status\":\"404\"}\n(engine: retry)"));
+        try std.testing.expect(!toolOutcomeOk(name, "{\"status\":503,\"message\":\"Unavailable\"}"));
+        try std.testing.expect(!toolOutcomeOk(name, "{\"status\":200,\"ok\": false}"));
+        try std.testing.expect(!toolOutcomeOk(name, header ++ "Markdown Content:\n"));
+        try std.testing.expect(!toolOutcomeOk(name, "Title: Long\nURL Source: https://example.org/" ++ "x" ** 600 ++ "\nWarning: Target URL returned error 502"));
+        try std.testing.expect(toolOutcomeOk(name, "{\"status\":200,\"message\":\"Not Found\"}"));
+        try std.testing.expect(toolOutcomeOk(name, "{\"example\":{\"status\":404,\"message\":\"Not Found\"}}"));
+        try std.testing.expect(toolOutcomeOk(name, header ++ "Markdown Content:\nWarning: Target URL returned error 403: example"));
+        try std.testing.expect(toolOutcomeOk(name, header ++ "Warning: Target URL returned error 5012"));
+    }
+    try std.testing.expectEqual(nstore.Gate.keep, storeGate("read_file", failed));
+    try std.testing.expect(!looksLikeNotFound(header ++ "Markdown Content:\nA page explaining Error 404 responses."));
+    try std.testing.expectEqual(nstore.Gate.withhold, storeGate("read_url", failed ++ "\nAuthorization: private"));
 }
 
 /// May another member's tool result ride in this conversation's net (NL_FAMILY_NET)? Exactly what the store keeps of a
@@ -12482,13 +12553,17 @@ fn canonToolMatch(turn_tools: []const u8, name: []const u8) ?[]const u8 {
 /// may sit anywhere in the head, and a big body is content no matter what it contains.
 fn looksLikeNotFound(body: []const u8) bool {
     if (body.len == 0 or body.len > 16384) return false;
-    const head = body[0..@min(body.len, 1024)];
+    var head = body[0..@min(body.len, 1024)];
+    // Reader headers can precede articles about error pages. Keep quoted examples out of this heuristic.
+    if (std.ascii.startsWithIgnoreCase(head, "Title:") and std.ascii.indexOfIgnoreCase(head, "\nURL Source: http") != null) {
+        if (std.ascii.indexOfIgnoreCase(head, "\nMarkdown Content:")) |end| head = head[0..end];
+    }
     // 32 bytes, not more: error pages OPEN with the verdict ("Not found …", "<title>404 Not Found"), while
     // prose reaches "not found" mid-sentence — at 96 bytes an article's "a solution was not found by…"
     // false-positived in the regression test, which is exactly the page this must never eat.
     var lead: [32]u8 = undefined;
-    const n = @min(body.len, lead.len);
-    for (body[0..n], 0..) |ch, i| lead[i] = std.ascii.toLower(ch);
+    const n = @min(head.len, lead.len);
+    for (head[0..n], 0..) |ch, i| lead[i] = std.ascii.toLower(ch);
     if (std.mem.indexOf(u8, lead[0..n], "not found") != null) return true;
     const markers = [_][]const u8{ "Page not found", "404 Not Found", "No document for", "Error 404", "page you requested does not exist", "couldn't find that page" };
     for (markers) |mk| if (std.mem.indexOf(u8, head, mk) != null) return true;
@@ -14830,7 +14905,7 @@ fn runInnerAgentic(
             }
             // args on the START frame, withheld entirely when they look credentialed (same test the memory
             // observe path uses) so a token in a header never reaches the event log
-            emitToolState(app, conv_dir, c.name, "start", "", if (looksCredentialed(c.args)) "" else c.args, null, null);
+            emitToolState(app, conv_dir, c.name, "start", "", if (looksCredentialed(c.args)) "" else c.args, null);
             // REPEAT-CALL GUARD (see call_ledger above): an exact repeat of an idempotent network call is
             // answered from the ledger — the model is told to use the result it already has and move on.
             const call_h = std.hash.Fnv1a_64.hash(c.name) ^ std.hash.Fnv1a_64.hash(c.args);
@@ -14936,7 +15011,6 @@ fn runInnerAgentic(
                 }
                 break :blk_ob gpa.dupe(u8, "(this scheduled run's RESEARCH budget is exhausted — no further web/search calls will execute. write_file/edit_file/read_file still work: write or finalize the deliverable NOW from what you already gathered, state any remaining gaps inside it, then reply DONE.)") catch @constCast("");
             } else blk: {
-                executed = true; // this branch actually runs the tool — its latency/outcome is real learning
                 if (dedupableTool(c.name)) tools_spent.* += 1; // only network research spends the budget
                 // CLIENT MODE: if this conversation's cast just finished, push its files down FIRST — the frames
                 // land before this tool's tool_request, and the client processes frames in order, so a delegated
@@ -14949,7 +15023,6 @@ fn runInnerAgentic(
                 // alike, so a plugin can gate a cast the same as a shell command.
                 if (plugins.current(&app.plugs)) |preg| {
                     if (preg.policyGate(gpa, uid, ctx.caps == .full, conv, c.name, run_args)) |denial| {
-                        executed = false; // a vetoed call never ran — don't smear its tool-perf stats
                         emitKV(app, conv_dir, "status", "text", "a plugin policy denied a tool call");
                         break :blk denial;
                     }
@@ -14957,7 +15030,10 @@ fn runInnerAgentic(
                 // PLUGIN-OWNED TOOL: a name like plug_<plugin>_<tool> is dispatched to the plugin executor
                 // (a sandboxed Lua handler, or a bridged MCP server call) instead of the built-in table.
                 if (plugins.current(&app.plugs)) |preg| {
-                    if (preg.ownsTool(c.name)) break :blk preg.execTool(gpa, c.name, run_args);
+                    if (preg.ownsTool(c.name)) {
+                        executed = true;
+                        break :blk preg.execTool(gpa, c.name, run_args);
+                    }
                 }
                 // ORCHESTRATION verbs (cast/steer_swarm/stop_swarm/swarm_status) are the VEIL's — handled
                 // in-process via deploy_service + app.sup, NOT the mind-tool executor. get_credential is also
@@ -14979,7 +15055,6 @@ fn runInnerAgentic(
                 var run_name: []const u8 = c.name;
                 // THE MAP ITSELF (open_tools): a view, an opened group, or a find — the engine answers, no tool ran.
                 if (walk) |w| if (std.mem.eql(u8, c.name, toolmap.NAV_TOOL)) {
-                    executed = false;
                     break :blk (w.navigate(gpa, run_args) catch gpa.dupe(u8, "(the tool map could not answer this round — out of memory; call the tool you need by name)") catch empty);
                 };
                 // A name the map knows is callable whether or not it is open (the map shrinks what is ADVERTISED,
@@ -15009,6 +15084,7 @@ fn runInnerAgentic(
                 // little worse. Refuse with the exact recovery move instead of executing the damage.
                 if (step.truncated and ci == step.calls.len - 1 and isMutatingTool(run_name))
                     break :blk gpa.dupe(u8, "(NOT executed: this call was CUT OFF by the output-token limit — done_reason=length — so its arguments are almost certainly incomplete, and running it would have written a truncated file that looks finished. Re-issue the SAME call with less content: write the file in smaller pieces (edit_file appends/patches), or shorten what you are writing. Do not assume anything was written.)") catch emptyRes();
+                executed = true;
                 break :blk orchTool(app, uid, ctx, conv, conv_dir, steer_cursor.*, trio, run_name, run_args, tool_client) orelse
                     runRouted(app, ctx, conv_dir, steer_cursor.*, tool_client, c.id, run_name, run_args, no_ack_streak);
             };
@@ -15072,8 +15148,8 @@ fn runInnerAgentic(
                 } else |_| {}
             }
             const dt = nowMillis(app.io) - t_call;
-            const ok = result.len > 0 and result[0] != '(' and std.mem.indexOf(u8, result, "\"ok\":false") == null;
-            const outcome_bad = !toolOutcomeOk(result);
+            const ok = toolReturned(result);
+            const outcome_bad = !toolOutcomeOk(name_fixed orelse c.name, result);
             // TOOL-PERFORMANCE LEARNING: record only genuinely-executed calls (dedup/budget guards never ran the
             // tool, so counting them would smear its stats). `ok` mirrors the observe gate — a real result, not
             // an engine error string or an `"ok":false` payload.
@@ -15176,7 +15252,11 @@ fn runInnerAgentic(
             // A fetched credential value must never land in the event stream (events.jsonl outlives the turn).
             // Use the original outcome before any failure guidance was appended.
             const trace_ok = !outcome_bad;
-            emitToolState(app, conv_dir, c.name, "done", if (std.mem.eql(u8, c.name, "get_credential")) "(credential value withheld from the event log)" else clipBytes(result, TOOL_PREVIEW_BYTES), "", @intCast(nowMillis(app.io) - t_call), trace_ok);
+            emitToolState(app, conv_dir, c.name, "done", if (std.mem.eql(u8, c.name, "get_credential")) "(credential value withheld from the event log)" else clipBytes(result, TOOL_PREVIEW_BYTES), "", .{
+                .ms = @intCast(@max(0, nowMillis(app.io) - t_call)),
+                .ok = trace_ok,
+                .executed = executed,
+            });
 
             // HIPPOCAMPUS (observe): a SUCCESSFUL tool finding is durable knowledge. Gate out engine error strings
             // — "(...)" notes and `"ok":false` payloads — and never observe assistant reply content (confab fix).
@@ -16550,7 +16630,7 @@ const TOOL_ARGS_TRACE_BYTES: usize = 600;
 ///
 /// Credentials never travel: the caller passes "" for args on any call whose arguments look credentialed, the
 /// same test the observe path already applies, and get_credential's result is withheld as before.
-fn emitToolState(app: *App, conv_dir: []const u8, name: []const u8, state: []const u8, preview: []const u8, args: []const u8, ms: ?u64, ok: ?bool) void {
+fn emitToolState(app: *App, conv_dir: []const u8, name: []const u8, state: []const u8, preview: []const u8, args: []const u8, outcome: ?struct { ms: u64, ok: bool, executed: bool }) void {
     const gpa = app.gpa;
     var ev: std.ArrayListUnmanaged(u8) = .empty;
     defer ev.deinit(gpa);
@@ -16562,12 +16642,11 @@ fn emitToolState(app: *App, conv_dir: []const u8, name: []const u8, state: []con
         ev.appendSlice(gpa, ",\"args\":") catch return;
         http.jstr(gpa, &ev, clipBytes(args, TOOL_ARGS_TRACE_BYTES)) catch return;
     }
-    if (ms) |m| {
-        const t = std.fmt.allocPrint(gpa, ",\"ms\":{d}", .{m}) catch return;
-        defer gpa.free(t);
+    if (outcome) |o| {
+        var buf: [80]u8 = undefined;
+        const t = std.fmt.bufPrint(&buf, ",\"ms\":{d},\"ok\":{},\"executed\":{}", .{ o.ms, o.ok, o.executed }) catch return;
         ev.appendSlice(gpa, t) catch return;
     }
-    if (ok) |o| ev.appendSlice(gpa, if (o) ",\"ok\":true" else ",\"ok\":false") catch return;
     if (preview.len > 0) {
         ev.appendSlice(gpa, ",\"preview\":") catch return;
         http.jstr(gpa, &ev, preview) catch return;

@@ -260,8 +260,10 @@ pub const Store = struct {
                 const id = dag.jsonStr(obj, "tool_call_id");
                 const name = s.callName(id);
                 const raw = dag.jsonStr(obj, "content");
-                var hb: [512]u8 = undefined;
-                const head = unescapeInto(&hb, raw);
+                // The reader places its HTTP status after the URL, which can span more than 512 bytes.
+                var hb: [2600]u8 = undefined;
+                const reader = std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "read_url") or std.mem.eql(u8, name, "fetch_json");
+                const head = unescapeInto(if (reader) &hb else hb[0..512], raw);
                 switch (s.gate(name, head)) {
                     .withhold => {
                         var w: std.ArrayListUnmanaged(u8) = .empty;

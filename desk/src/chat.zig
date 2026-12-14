@@ -2531,7 +2531,8 @@ pub const Chat = struct {
             self.scCommitText(dd);
             const tool = scRawField(line, "tool") orelse "";
             const state = scRawField(line, "state") orelse "";
-            if (std.mem.eql(u8, state, "start")) self.sc_tools += 1; // metrics: one count per tool call (start, not done)
+            const activity = toolActivity(line, state);
+            if (activity.count) self.sc_tools +|= 1;
             // A SERVER veil just cast a swarm — arm a DISPLAY-ONLY watch (once per cast, on its "start" frame) so the
             // right-pane Activity shows the run. The desk never runs the local cast lifecycle here (the server veil
             // composes the answer via swarm_status). cast_active stays FALSE (see startServerCastWatch).
@@ -2551,7 +2552,7 @@ pub const Chat = struct {
                 "";
             // A Cloudflare deploy that came back with a live URL is worth a toast, not just a chip — the
             // moment a Worker goes on the internet is the moment the user wants the address in hand.
-            if (std.mem.eql(u8, state, "done") and std.mem.startsWith(u8, tool, "cf_deploy")) {
+            if (activity.count and std.mem.eql(u8, activity.label, "done") and std.mem.startsWith(u8, tool, "cf_deploy")) {
                 if (std.mem.indexOf(u8, preview, "https://")) |at| {
                     var end = at;
                     while (end < preview.len and !std.ascii.isWhitespace(preview[end]) and preview[end] != ')' and preview[end] != ',') end += 1;
@@ -2560,9 +2561,9 @@ pub const Chat = struct {
             }
             var nb: [440]u8 = undefined;
             const note = if (preview.len > 0)
-                std.fmt.bufPrint(&nb, "[tool:{s}] {s} — {s}", .{ tool[0..@min(tool.len, 96)], state[0..@min(state.len, 16)], preview[0..@min(preview.len, 220)] }) catch "[tool]"
+                std.fmt.bufPrint(&nb, "[tool:{s}] {s} — {s}", .{ tool[0..@min(tool.len, 96)], activity.label, preview[0..@min(preview.len, 220)] }) catch "[tool]"
             else
-                std.fmt.bufPrint(&nb, "[tool:{s}] {s}", .{ tool[0..@min(tool.len, 96)], state[0..@min(state.len, 16)] }) catch "[tool]";
+                std.fmt.bufPrint(&nb, "[tool:{s}] {s}", .{ tool[0..@min(tool.len, 96)], activity.label }) catch "[tool]";
             self.appendMsgFull(dd, .cast_note, note, false, ""); // no observe — a "[tool:x] start" row is not knowledge
             return;
         }
@@ -12865,6 +12866,29 @@ fn looksLikeCancel(text: []const u8) bool {
     for ([_][]const u8{ "don't ", "dont ", "do not ", "never ", "keep " }) |neg| if (std.mem.startsWith(u8, l, neg)) return false;
     for ([_][]const u8{ "stop", "cancel", "kill", "abort", "halt", "enough", "quit" }) |w| if (std.mem.indexOf(u8, l, w) != null) return true;
     return false;
+}
+
+// A start is a proposal. Only completion knows whether the engine dispatched it.
+// Older servers omit executed and ok, so keep counting their completed calls.
+fn toolActivity(line: []const u8, state: []const u8) struct { label: []const u8, count: bool } {
+    if (!std.mem.eql(u8, state, "done")) return .{ .label = state[0..@min(state.len, 16)], .count = false };
+    const executed = jBool(line, "executed") orelse true;
+    const ok = jBool(line, "ok") orelse true;
+    return .{ .label = if (ok) "done" else if (executed) "failed" else "skipped", .count = executed };
+}
+
+test "tool activity counts completed executions and distinguishes a refusal from a failed command" {
+    try std.testing.expect(!toolActivity("{}", "start").count);
+    const refused = toolActivity("{\"executed\":false,\"ok\":false}", "done");
+    try std.testing.expect(!refused.count);
+    try std.testing.expectEqualStrings("skipped", refused.label);
+    const failed = toolActivity("{\"ok\":false,\"executed\":true}", "done");
+    try std.testing.expect(failed.count);
+    try std.testing.expectEqualStrings("failed", failed.label);
+    const old = toolActivity("{\"preview\":\"{\\\"ok\\\":false}\"}", "done");
+    try std.testing.expect(old.count);
+    try std.testing.expectEqualStrings("done", old.label);
+    try std.testing.expect(!toolActivity("{\"ok\":true,\"executed\":false}", "done").count);
 }
 
 fn scRawField(s: []const u8, key: []const u8) ?[]const u8 {
