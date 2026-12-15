@@ -9,9 +9,9 @@ profile="$HOME/.var/app/$id/data/garrett/data"
 flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak --user install -y --noninteractive --no-related flathub org.freedesktop.Platform//25.08
 if [ "${PUBLISHED:-false}" = true ]; then
-    url=https://gary23w.github.io/agent-garrett-linux
+    url=https://linux.garrettstimpson.ca
     curl -fsSL --retry 3 "$url/agent-garrett.flatpakrepo" -o agent-garrett.flatpakrepo
-    echo '148dce5c482253f10f442dcd04c1618144a3ab615260b6c0dbb74931763f6199  agent-garrett.flatpakrepo' | sha256sum -c -
+    echo '4132baaf0636769d3ba6cec01a85ea08c63db31691687002d1e469bf88bac1b0  agent-garrett.flatpakrepo' | sha256sum -c -
     # Separate the software center and one-click installation tests.
     (
         export FLATPAK_USER_DIR="$RUNNER_TEMP/catalog-client"
@@ -22,7 +22,7 @@ if [ "${PUBLISHED:-false}" = true ]; then
         echo "PASS published software center catalog"
     )
     curl -fsSL --retry 3 "$url/agent-garrett.flatpakref" -o agent-garrett.flatpakref
-    echo 'c61211e3e139ac8d236113d8b0e4a0ff4b2eb0dec192ca1b32164b095a40073e  agent-garrett.flatpakref' | sha256sum -c -
+    echo '910227605a411cd91701efccb1c7967204b1057fc20e04a8ea4072cec49ac431  agent-garrett.flatpakref' | sha256sum -c -
     # Users who installed the original standalone bundle retain their sandbox data.
     archive="$(basename "$bundle")"
     curl -fsSL --retry 3 "https://github.com/gary23w/agent-garrett/releases/download/v$version/$archive" -o "$archive"
