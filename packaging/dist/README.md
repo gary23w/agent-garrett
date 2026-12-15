@@ -1,10 +1,10 @@
 # Desktop distribution
 
-These sources package Agent Garrett 1.1.56. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. The workflows here run on demand, have read-only repository permissions and do not submit Store releases.
+These sources package Agent Garrett 1.1.57. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. The workflows here run on demand, have read-only repository permissions and do not submit Store releases.
 
 ## What to update
 
-1. Verify the desktop tag, Neuron revision and licenses. Update the native build workflow and the version, archive and payload digests in `inputs.json` and `linux.json`. The original portable Linux ZIP targets a newer glibc than the distro builds.
+1. Verify the desktop tag, Neuron revision and licenses. Update the native build workflow and the version, archive and payload digests in `inputs.json` and `linux.json`. For local packaging, the Linux manifest records the source commit and leaves the remote run ID null. The desktop and Neuron files are verified separately.
 2. Use the native build workflow for Linux x86-64 and ARM64 and Windows ARM64. Build each architecture with the matching helper. For managed distributions, omit the portable updater marker and all local data. Keep the Windows Setup AppId unchanged.
 3. Stage only verified public ZIP components with `stage.py`. The Windows and Mac installer workflow exercises Inno Setup, both Mac architectures and the universal launcher. Sign and notarize externally before describing any build as verified by Apple. The standalone Windows builds use a different layout from the Store product.
 4. Build Linux formats with `python3 packaging/dist/linux.py ARCH ARCHIVE RUNTIME OUTPUT`. Pass the native bundle, matching AppImage Type 2 runtime and a new output directory. The builder uses dpkg-deb, rpmbuild, bsdtar, readelf, zstd and mksquashfs. It checks architecture, ABI and input hashes. Use the Flatpak workflow once the tarballs have been published.
@@ -45,7 +45,7 @@ Run **Build Snap Store candidates** to create native amd64 and arm64 snaps. Supp
 From the repository root, check the release links and hashes with a read-only GitHub CLI request.
 
 ```sh
-gh api repos/gary23w/agent-garrett/releases/tags/v1.1.56 | python3 packaging/dist/check-links.py
+gh api repos/gary23w/agent-garrett/releases/tags/v1.1.57 | python3 packaging/dist/check-links.py
 ```
 
 Use only disposable runners for jobs that install or remove system packages. Keep real profiles and signing credentials out of build archives, reports and test fixtures.

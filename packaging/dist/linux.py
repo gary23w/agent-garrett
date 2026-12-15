@@ -1,4 +1,4 @@
-"""Build per-architecture packages from verified CI bundles. No root access needed."""
+"""Build per-architecture packages from verified desktop bundles. No root access needed."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -15,7 +15,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "linux.json").read_text())
 VERSION = CONFIG["version"]
-STAMP = 1797276626
+STAMP = 1797351458
 RPM_RELEASE = 1
 NAME = "agent-garrett"
 DESC = "AI desktop assistant with local tools, scheduled tasks and chat"
