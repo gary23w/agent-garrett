@@ -142,6 +142,7 @@ pub fn chatTool(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // a malformed body must come back as a readable 400 the calling model can react to — propagating the
     // parse error would turn one bad byte into an opaque 500
     const body = (req.json(ToolReq) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
+    if (@import("dashboard_chat").readOnly(safeSeg(body.dir))) return @import("../../config/garrett_chats.zig").readOnly(res);
     const tool = std.mem.trim(u8, body.tool, " \r\n\t");
     if (tool.len == 0) return badReq(res, "missing tool");
 

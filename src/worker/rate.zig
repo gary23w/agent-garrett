@@ -1,8 +1,7 @@
-//! Per-provider (host) outbound pacing for HOSTED LLM backends. Local (loopback) backends never rate-limit, so
-//! callers skip this for them. Two mechanisms share one small fixed host table:
+//! Outbound pacing per hosted provider, scoped further by account on the desktop relay.
+//! Local models skip pacing. Two mechanisms share a bounded table:
 //!
-//!   - a 429 COOLDOWN every concurrent turn observes: when a provider returns 429/503, ALL in-flight turns to
-//!     that host wait out the window instead of retrying in lockstep (a thundering herd just earns more 429s);
+//!   - a 429 COOLDOWN that concurrent turns using the same provider budget observe;
 //!   - an optional token-bucket REQUESTS-PER-MINUTE cap (`NL_RATE_RPM`, default 0 = unlimited) that paces bursts
 //!     BEFORE they reach the provider.
 //!
@@ -12,7 +11,7 @@
 const std = @import("std");
 const bu = @import("browser/util.zig"); // sleepMs: a raw-thread sleep, no Io park (see acquire)
 
-const MAX_HOSTS = 24;
+const MAX_HOSTS = 128;
 const COOLDOWN_CAP_MS: i64 = 120_000; // never honor a back-off longer than 2 minutes
 const DEFAULT_429_MS: i64 = 5_000; // 429/503 with no Retry-After → back off 5s
 const ACQUIRE_WAIT_CAP_MS: i64 = 30_000; // a single acquire never sleeps longer than this per wait
@@ -20,6 +19,7 @@ const ACQUIRE_WAIT_CAP_MS: i64 = 30_000; // a single acquire never sleeps longer
 const Host = struct {
     name: [110]u8 = undefined,
     len: usize = 0,
+    account: ?u64 = null,
     cooldown_until_ms: i64 = 0,
     tokens: f64 = 0,
     last_refill_ms: i64 = 0,
@@ -54,17 +54,23 @@ fn rpm() i32 {
     return configured_rpm;
 }
 
-/// Find or insert the host slot (caller holds mtx). null when the table is full for a NEW host — pacing simply
-/// no-ops for the overflow host, since correctness never depends on it (worst case: an unpaced 25th provider).
-fn slotFor(host: []const u8, now_ms: i64, limit: i32) ?*Host {
+/// Reuse an idle slot only after its cooldown and a whole bucket refill. An
+/// overflowing account can never inherit another account's delay.
+fn slotFor(host: []const u8, account: ?u64, now_ms: i64, limit: i32) ?*Host {
+    var idle: ?*Host = null;
     for (table[0..count]) |*h| {
-        if (h.len == host.len and std.mem.eql(u8, h.name[0..h.len], host)) return h;
+        if (h.account == account and h.len == host.len and std.mem.eql(u8, h.name[0..h.len], host)) return h;
+        if (h.cooldown_until_ms <= now_ms and (limit == 0 or now_ms - h.last_refill_ms >= 60_000)) idle = h;
     }
-    if (count >= MAX_HOSTS or host.len > 110) return null;
-    const h = &table[count];
-    count += 1;
+    if (host.len > 110) return null;
+    const h = idle orelse blk: {
+        if (count >= MAX_HOSTS) return null;
+        count += 1;
+        break :blk &table[count - 1];
+    };
     @memcpy(h.name[0..host.len], host);
     h.len = host.len;
+    h.account = account;
     h.cooldown_until_ms = 0;
     h.tokens = @floatFromInt(@max(limit, 1)); // start the bucket full
     h.last_refill_ms = now_ms;
@@ -102,7 +108,7 @@ fn decide(h: *Host, now: i64, limit: i32) Decision {
 /// in the next park (desk/src/nap.zig has the 2026-09-02 desk freeze it caused). kernel32 Sleep is non-alertable.
 /// It cannot be canceled either, and nothing asks it to: the swarm's minds reach acquire from Io tasks that
 /// nothing cancels.
-pub fn acquire(io: std.Io, base_url: []const u8) void {
+pub fn acquire(io: std.Io, base_url: []const u8, account: ?u64) void {
     const host = hostOf(base_url);
     if (host.len == 0) return;
     const limit = rpm();
@@ -112,7 +118,7 @@ pub fn acquire(io: std.Io, base_url: []const u8) void {
         {
             mtx.lockUncancelable(io);
             defer mtx.unlock(io);
-            const h = slotFor(host, nowMs(io), limit) orelse return; // table full for a new host → no-op
+            const h = slotFor(host, account, nowMs(io), limit) orelse return;
             const d = decide(h, nowMs(io), limit);
             if (d.clear) return;
             wait_ms = d.wait_ms;
@@ -124,8 +130,8 @@ pub fn acquire(io: std.Io, base_url: []const u8) void {
 }
 
 /// Record a provider back-off signal (HTTP 429 or 503) for a host. `retry_after_s` <= 0 → a default window.
-/// Every subsequent acquire for the host waits out the (capped) window, so concurrent turns back off together.
-pub fn note429(io: std.Io, base_url: []const u8, retry_after_s: i64) void {
+/// Subsequent calls sharing this provider budget wait out the capped window.
+pub fn note429(io: std.Io, base_url: []const u8, account: ?u64, retry_after_s: i64) void {
     const host = hostOf(base_url);
     if (host.len == 0) return;
     var ms: i64 = if (retry_after_s > 0) retry_after_s * 1000 else DEFAULT_429_MS;
@@ -133,9 +139,32 @@ pub fn note429(io: std.Io, base_url: []const u8, retry_after_s: i64) void {
     mtx.lockUncancelable(io);
     defer mtx.unlock(io);
     const now = nowMs(io);
-    const h = slotFor(host, now, rpm()) orelse return;
+    const h = slotFor(host, account, now, rpm()) orelse return;
     const until = now + ms;
     if (until > h.cooldown_until_ms) h.cooldown_until_ms = until;
+}
+
+test "a relay account shares its own cooldown and RPM bucket across paths only" {
+    const saved = table;
+    const saved_count = count;
+    defer {
+        table = saved;
+        count = saved_count;
+    }
+    count = 0;
+    const host = "127.0.0.1:8787";
+    const one = slotFor(host, 1, 1000, 1).?;
+    one.cooldown_until_ms = 6000;
+    const two = slotFor(host, 2, 1000, 1).?;
+    try std.testing.expect(decide(two, 1000, 1).clear);
+    try std.testing.expect(!decide(slotFor(host, 1, 1000, 1).?, 1000, 1).clear);
+    try std.testing.expect(!decide(slotFor(host, 2, 1000, 1).?, 1000, 1).clear);
+    try std.testing.expect(decide(one, 6000, 1).clear);
+    for (0..MAX_HOSTS * 2) |i| {
+        const later = slotFor(host, 3 + i, 70000, 0).?;
+        try std.testing.expect(decide(later, 70000, 0).clear);
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
 }
 
 test "hostOf strips scheme and path" {

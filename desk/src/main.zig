@@ -13,6 +13,7 @@ const rl = @import("raylib");
 extern fn rlDrawRenderBatchActive() callconv(.c) void;
 const t = @import("theme.zig");
 const store_mod = @import("store.zig");
+const dashboard = @import("dashboard_chat");
 const webapp = @import("webapp.zig");
 const scan = @import("scan.zig");
 const garrett_setup = @import("garrett.zig");
@@ -1034,7 +1035,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         if (ui.tab == .chat and rl.isFileDropped()) {
             const fl = rl.loadDroppedFiles();
             defer rl.unloadDroppedFiles(fl);
-            if (fl.count > 0) {
+            if (fl.count > 0 and !dashboardOpen(&store)) {
                 const dropped = std.mem.span(fl.paths[0]);
                 _ = setAttachFromPath(dropped);
             }
@@ -1879,6 +1880,12 @@ fn gotoDeploy() void {
     ui.swarm_inner = .deploy;
 }
 
+fn dashboardOpen(store: *Store) bool {
+    store.lock();
+    defer store.unlock();
+    return store.dashboard_open;
+}
+
 fn handleKeys(store: *Store) void {
     // any handled shortcut counts as activity so the redraw stays at 60fps for a beat (see the FPS gate)
     if (rl.isKeyPressed(.f12) or rl.isKeyPressed(.one) or rl.isKeyPressed(.two) or rl.isKeyPressed(.three) or
@@ -1893,6 +1900,9 @@ fn handleKeys(store: *Store) void {
         if (rl.isKeyPressed(.five) or rl.isKeyPressed(.six)) setTab(.settings);
         if (rl.isKeyPressed(.seven)) gotoDeploy(); // deploy lives inside Swarm now
     }
+    // Returning to Chat normally focuses the draft. In a dashboard preview
+    // the composer is hidden, so typing and pasting must leave it alone.
+    if (ui.tab == .chat and (ui.focus == .c_input or ui.focus == .c_rename) and dashboardOpen(store)) ui.focus = .none;
     // Keyboard copy — ONE priority chain, NOT gated on focus (the Chat tab force-focuses the prompt input and
     // clicks never clear focus, so a focus gate would make "select text, Ctrl+C" copy the empty input instead):
     //   1. the focused field's OWN selection (Ctrl+A in a field must beat a stale transcript drag)
@@ -1933,11 +1943,12 @@ fn handleKeys(store: *Store) void {
             } else {
                 var last: ?store_mod.ChatMsg = null;
                 store.lock();
-                var i: usize = store.msg_count;
+                const messages = store.visibleMessages();
+                var i: usize = messages.len;
                 while (i > 0) {
                     i -= 1;
-                    if (store.msgs[i].role == .veil) {
-                        last = store.msgs[i];
+                    if (messages[i].role == .veil) {
+                        last = messages[i];
                         break;
                     }
                 }
@@ -2904,6 +2915,11 @@ fn drawChat(store: *Store, body: t.Rect) void {
     var convs: [store_mod.MAX_CONVS]store_mod.ConvRow = undefined;
     const conv_n = store.conv_count;
     @memcpy(convs[0..conv_n], store.convs[0..conv_n]);
+    var copies: [store_mod.MAX_CONVS]store_mod.ConvRow = undefined;
+    const copy_n = if (store.dashboard_count > 0 and store.dashboardVisible()) store.dashboard_count else 0;
+    const dashboard_open = copy_n > 0 and store.dashboard_open;
+    if (dashboard_open) @memcpy(copies[0..copy_n], store.dashboard_rows[0..copy_n]);
+    const preview = store.dashboard_preview;
     // sized FROM the store field (a stale [32] literal here missed the conv-id widening and made selecting
     // any scheduled_* conversation an out-of-bounds render-thread panic — the click-to-view crash)
     const now_s = store.last_refresh_s; // the poller's epoch clock — the UI thread's only wall clock (rail dates)
@@ -2911,8 +2927,9 @@ fn drawChat(store: *Store, body: t.Rect) void {
     const active_n: usize = @min(store.conv_active_len, active.len);
     @memcpy(active[0..active_n], store.conv_active[0..active_n]);
     var msgs: [store_mod.MAX_CHAT_MSGS]store_mod.ChatMsg = undefined;
-    const msg_n = store.msg_count;
-    @memcpy(msgs[0..msg_n], store.msgs[0..msg_n]);
+    const visible_msgs = store.visibleMessages();
+    const msg_n = visible_msgs.len;
+    @memcpy(msgs[0..msg_n], visible_msgs);
     // sized by the store's own constant (STREAM_CAP) + clamped — never hardcode a smaller size than
     // stream_text, or a streaming reply past that size is an instant OOB.
     var stream_buf: [store_mod.STREAM_CAP]u8 = undefined;
@@ -3112,7 +3129,7 @@ fn drawChat(store: *Store, body: t.Rect) void {
     // dropdowns. flushChatRoleDropdown clears the block before drawing the list so its own rows stay clickable.
     t.setBlockClicks(ui.open_dd == .chat_role or ui.open_dd == .chat_model); // .chat_model: the composer's model list
     defer t.setBlockClicks(false); // never let it leak into the next tab's frame
-    if (left_open) drawChatLeft(store, left, convs[0..conv_n], active[0..active_n], now_s);
+    if (left_open) drawChatLeft(store, left, if (dashboard_open) copies[0..copy_n] else convs[0..conv_n], if (dashboard_open) preview.idStr() else active[0..active_n], now_s, copy_n, dashboard_open);
     // A task starting is worth a look: the first one to appear surfaces the Tasks tab, unless a live cast is
     // being watched in Activity. Never switched back by itself — the tab the user picks is theirs.
     if (task_n > 0 and ui.tasks_seen == 0 and ui.right_tab == .activity and !cast_live) ui.right_tab = .tasks;
@@ -3136,7 +3153,17 @@ fn drawChat(store: *Store, body: t.Rect) void {
         tabs.width -= CHAT_ARROW_W;
     }
     if (!right_open) tabs.width -= CHAT_ARROW_W;
-    drawChatCenter(store, center, tabs, msgs[0..msg_n], inflight, busy, status[0..status_n], cast_live, conv_title, convs[0..conv_n], active[0..active_n]);
+    if (dashboard_open and preview.id_len == 0) {
+        ui.sel_msg = null;
+        sel_text_len = 0;
+        const start = drawDashboardHeader(store, center, tabs);
+        _ = helpPara("Choose a dashboard chat from the sidebar to read its saved messages.", center.x + 14, start + 14, @max(1, center.width - 28));
+    } else if (dashboard_open) {
+        const title = if (preview.title_len == 0) "Dashboard chat" else preview.titleStr();
+        drawChatCenter(store, center, tabs, msgs[0..msg_n], "", false, "", false, title, &.{}, preview.idStr());
+    } else {
+        drawChatCenter(store, center, tabs, msgs[0..msg_n], inflight, busy, status[0..status_n], cast_live, conv_title, convs[0..conv_n], active[0..active_n]);
+    }
     if (right_open) {
         drawChatRight(store, right, casts[0..cast_n], tail[0..tail_n], plan[0..plan_n], tasks[0..task_n]);
     } else {
@@ -4715,7 +4742,7 @@ fn drawGarrettSignedIn(store: *Store, g: *const GarrettSnap, x: f32, y0: f32, co
         store.pushCmd(store_mod.mkCmd(.garrett_web_sync, "", if (import_on) "false" else "true"));
     }
     y += 30;
-    y = helpPara("Saves local copies until you stop importing, sign out or restart the app. Existing copies remain. Replies in web chats always go to your hosted account.", x, y, colw) + t.GAP;
+    y = helpPara("Saves read-only copies under Dashboard chats. Import stops when you turn it off, sign out or restart the app. Existing copies remain. Reply on the dashboard.", x, y, colw) + t.GAP;
     if (t.button(.{ .x = x, .y = y, .width = @min(colw, 180), .height = t.BTN_MD }, t.z("Open live agent logs", .{}), t.blue, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.logs));
     y += t.BTN_MD + t.GAP;
     if (t.button(.{ .x = x, .y = y, .width = @min(colw, 180), .height = t.BTN_MD }, t.z("Sign out", .{}), t.red, !g.busy)) store.pushCmd(store_mod.mkCmd(.garrett_remove, "", ""));
@@ -4942,7 +4969,16 @@ fn drawCfProfileCard(store: *Store, r: t.Rect, now_s: i64) f32 {
     return foot_h;
 }
 
-fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, active: []const u8, now_s: i64) void {
+fn toggleDashboard(store: *Store) void {
+    store.pushChatCmd(store_mod.mkChatCmd(.toggle_dashboard, "", ""));
+    ui.chat_inner = .chat;
+    ui.conv_scroll = 0;
+    ui.c_renaming = false;
+    ui.focus = .none;
+    ui.chat_follow = true;
+}
+
+fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, active: []const u8, now_s: i64, copy_n: usize, dashboard_open: bool) void {
     t.panelBordered(r, t.bg_dark, t.border);
     // INNER TABS: Chats | Tasks — the tasks live beside the conversations they mint, so a task's runs
     // are one click away from the chats they produced (the Tasks TOP tab remains the full manager).
@@ -4965,12 +5001,21 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
         return;
     }
     const new_chat = t.Rect{ .x = r.x + 10, .y = r.y + 40, .width = r.width - 20, .height = 32 };
-    if (t.buttonSolid(new_chat, "+ New chat", t.blue, true)) {
-        // A chat on this computer: the hosted model through the sign-in, the tools here, the reply streamed.
-        // (A web chat runs on the service and cannot reach this machine; those are started in the web app.)
+    if (dashboard_open) {
+        if (t.buttonSolid(new_chat, "Back to chats", t.blue, true)) toggleDashboard(store);
+    } else if (t.buttonSolid(new_chat, "+ New chat", t.blue, true)) {
         store.pushChatCmd(store_mod.mkChatCmd(.new_conv, "", ""));
         ui.c_renaming = false;
         ui.chat_follow = true;
+    }
+    var top: f32 = 79;
+    if (copy_n > 0) {
+        const toggle = t.Rect{ .x = new_chat.x, .y = r.y + top, .width = new_chat.width, .height = 26 };
+        const label = t.z("Dashboard chats ({d})", .{copy_n});
+        if (dashboard_open) {
+            t.textClip(label, @intFromFloat(toggle.x + 4), @intFromFloat(toggle.y + 6), 13, t.fg, @intFromFloat(toggle.width - 4));
+        } else if (t.buttonGhost(toggle, label, t.blue, true)) toggleDashboard(store);
+        top += 30;
     }
 
     // SUB-CHATS never appear as top-level rail rows — they live as TABS inside their primary chat
@@ -4979,13 +5024,13 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
     var shown: [store_mod.MAX_CONVS]store_mod.ConvRow = undefined;
     var shown_n: usize = 0;
     for (convs) |*cv| {
-        if (store_mod.branchConvParts(cv.idStr()) != null) continue;
+        if (!dashboard_open and store_mod.branchConvParts(cv.idStr()) != null) continue;
         shown[shown_n] = cv.*;
         shown_n += 1;
     }
     const rows = shown[0..shown_n];
 
-    const list = t.Rect{ .x = r.x + 1, .y = r.y + 79, .width = r.width - 2, .height = @max(0, r.height - 83 - foot_h) };
+    const list = t.Rect{ .x = r.x + 1, .y = r.y + top, .width = r.width - 2, .height = @max(0, r.height - top - 4 - foot_h) };
     const row_h: f32 = 42;
     const head_h: f32 = 22; // a tier heading, inserted ABOVE the first row of each group
     // Dating needs a wall clock, and the UI thread's only one is the poller's. Before its first pass (now_s
@@ -5054,7 +5099,7 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
             t.fillRect(@intFromFloat(rr.x + 1), @intFromFloat(rr.y + 7), 2, @intFromFloat(rr.height - 14), t.blue);
         } else if (hot) t.panel(rr, t.bg_hl);
 
-        if (is_active and ui.c_renaming) {
+        if (is_active and ui.c_renaming and !dashboard_open) {
             textField(.{ .x = rr.x + 4, .y = rr.y + 4, .width = rr.width - 8, .height = rr.height - 8 }, &ui.c_rename, ui.focus == .c_rename, "new title - Enter", .c_rename);
             if (ui.focus == .c_rename and rl.isKeyPressed(.enter) and ui.c_rename.len > 0) {
                 store.pushChatCmd(store_mod.mkChatCmd(.rename_conv, cv.idStr(), ui.c_rename.str()));
@@ -5064,7 +5109,7 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
         } else {
             // Never show the raw conv id — it's a storage key, not a name. refreshConvs resolves a real title
             // (or the first message); a still-nameless conv reads as "New chat", not "c6a5a…".
-            const title = if (cv.title_len > 0) cv.titleStr() else "New chat";
+            const title = if (cv.title_len > 0) cv.titleStr() else if (dashboard_open) "Dashboard chat" else "New chat";
             // Two lines, title over stamp. The rail is NARROW and the delete chip owns the right edge on hover,
             // so a right-aligned stamp would either collide with it or vanish under it; stacking keeps the date
             // visible at all times without stealing width from the title.
@@ -5075,11 +5120,15 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
             if (when.len > 0) t.textClip(when, @intFromFloat(rr.x + 10), @intFromFloat(rr.y + 21), 10, t.comment, @intFromFloat(rr.width - 44));
             const xb = t.Rect{ .x = rr.x + rr.width - 28, .y = rr.y + (rr.height - 22) / 2, .width = 22, .height = 22 };
             if (hot and !t.hovering(xb)) t.wantCursor(.pointing_hand);
-            if (hot and t.hovering(xb)) t.tip(xb, t.z("Delete local chat and branches. Work files, memories and cloud copies can remain.", .{}));
+            if (hot and t.hovering(xb)) t.tip(xb, if (dashboard_open) "Remove the local copy and stop importing it. The dashboard chat stays." else "Delete local chat and branches. Work files, memories and cloud copies can remain.");
             if (hot and t.buttonGhost(xb, t.z("x", .{}), t.red, true)) {
                 store.pushChatCmd(store_mod.mkChatCmd(.delete_conv, cv.idStr(), ""));
             } else if (hot and rl.isMouseButtonPressed(.left)) {
-                if (is_active) {
+                if (dashboard_open) {
+                    store.pushChatCmd(store_mod.mkChatCmd(.preview_dashboard, cv.idStr(), ""));
+                    ui.chat_follow = true;
+                    ui.focus = .none;
+                } else if (is_active) {
                     // clicking the active row again edits its title in place
                     ui.c_renaming = true;
                     setField(&ui.c_rename, title);
@@ -5142,11 +5191,10 @@ var conv_buf: [65536]u8 = undefined;
 fn copyConversation(store: *Store) void {
     var n: usize = 0;
     store.lock();
-    var i: usize = 0;
-    while (i < store.msg_count) : (i += 1) {
-        bufAppend(&conv_buf, &n, roleLabel(store.msgs[i].role, store.msgs[i].textStr()));
+    for (store.visibleMessages()) |*m| {
+        bufAppend(&conv_buf, &n, roleLabel(m.role, m.textStr()));
         bufAppend(&conv_buf, &n, ": ");
-        bufAppend(&conv_buf, &n, store.msgs[i].textStr());
+        bufAppend(&conv_buf, &n, m.textStr());
         bufAppend(&conv_buf, &n, "\n\n");
     }
     store.unlock();
@@ -6731,19 +6779,19 @@ const ChatWelcome = struct {
     }
 };
 
-fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mod.ChatMsg, stream: []const u8, busy: bool, status: []const u8, cast_live: bool, conv_title: []const u8, convs: []const store_mod.ConvRow, active: []const u8) void {
-    // Only the text area grows under the resize grip; the toolbar keeps its height.
-    const input_min: f32 = 96;
-    const input_extra_max = @max(0, r.height * 0.5 - input_min);
-    ui.input_extra = std.math.clamp(ui.input_extra, 0, input_extra_max);
-    // When an image is attached, the composer grows by a chip row so the thumbnail sits ABOVE the text (which is
-    // inset by the same amount) instead of covering it. Folded into input_h, so `view` shrinks + the box grows.
-    const chip_row_h: f32 = if (ui.c_attach.tex != null) 56 else 0;
-    const input_h: f32 = input_min + ui.input_extra + chip_row_h;
-    const status_h: f32 = 22;
-    // A slim row reserved BELOW the input for the role picker. Always reserved (not gated on the picker being
-    // visible) so the transcript height doesn't jump as busy/idle toggles; the anchor itself is idle-only.
-    const role_h: f32 = @max(26, t.textH(12) + 10);
+fn drawDashboardHeader(store: *Store, r: t.Rect, tabs: t.Rect) f32 {
+    var x = tabs.x + 14;
+    // Keep the way back available if the sidebar is collapsed or showing Tasks.
+    if (tabs.x > r.x or ui.chats_inner != .chats) {
+        const back = t.Rect{ .x = tabs.x, .y = r.y, .width = t.btnW("Back to chats", 18), .height = tabs.height };
+        if (t.buttonGhost(back, "Back to chats", t.blue, true)) toggleDashboard(store);
+        x = back.x + back.width + 10;
+    }
+    t.textClip("Read only. Reply on the dashboard.", @intFromFloat(x), @intFromFloat(r.y + 8), 12, t.fg_dim, @intFromFloat(@max(1, tabs.x + tabs.width - x)));
+    return r.y + tabs.height + 6;
+}
+
+fn drawChatHeader(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mod.ChatMsg, conv_title: []const u8, convs: []const store_mod.ConvRow, active: []const u8) ?f32 {
     const tab_h = tabs.height;
     const tab_right = tabs.x + tabs.width;
     // Chat | Metrics | Files inner tabs (Metrics = per-turn perf graphs; Files = this chat's own build dir)
@@ -6893,12 +6941,26 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     }
     if (ui.chat_inner == .metrics) {
         drawChatMetrics(store, .{ .x = r.x, .y = tab_end, .width = r.width, .height = r.y + r.height - tab_end });
-        return;
+        return null;
     }
     if (ui.chat_inner == .files) {
         drawChatFiles(store, .{ .x = r.x, .y = tab_end, .width = r.width, .height = r.y + r.height - tab_end });
-        return;
+        return null;
     }
+    return tab_end;
+}
+
+fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mod.ChatMsg, stream: []const u8, busy: bool, status: []const u8, cast_live: bool, conv_title: []const u8, convs: []const store_mod.ConvRow, active: []const u8) void {
+    const read_only = dashboard.readOnly(active);
+    const tab_end = if (read_only) drawDashboardHeader(store, r, tabs) else drawChatHeader(store, r, tabs, msgs, conv_title, convs, active) orelse return;
+    // Only the text area grows under the resize grip; the toolbar keeps its height.
+    const input_min: f32 = 96;
+    const input_extra_max = @max(0, r.height * 0.5 - input_min);
+    ui.input_extra = std.math.clamp(ui.input_extra, 0, input_extra_max);
+    const chip_row_h: f32 = if (ui.c_attach.tex != null) 56 else 0;
+    const input_h: f32 = input_min + ui.input_extra + chip_row_h;
+    const status_h: f32 = 22;
+    const role_h: f32 = @max(26, t.textH(12) + 10);
     const title_h = t.textH(14) + 15;
     const title_row = t.Rect{ .x = r.x, .y = tab_end, .width = r.width, .height = title_h };
     t.panel(title_row, t.bg_dark);
@@ -6906,8 +6968,13 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const progress_y = tab_end + title_h + 5;
     const progress_h = if (busy or cast_live) drawChatProgress(.{ .x = r.x, .y = progress_y, .width = r.width, .height = 0 }, status) else 0;
     const view_y = progress_y + progress_h;
-    const view = t.Rect{ .x = r.x, .y = view_y, .width = r.width, .height = @max(2, r.y + r.height - input_h - status_h - role_h - 14 - view_y) };
+    const footer_h = if (read_only) 0 else input_h + status_h + role_h + 14;
+    const view = t.Rect{ .x = r.x, .y = view_y, .width = r.width, .height = @max(2, r.y + r.height - footer_h - view_y) };
     t.panelBordered(view, t.bg, t.border);
+    if (read_only and msgs.len == 0) {
+        _ = helpPara("This dashboard copy has no saved messages.", view.x + 14, view.y + 12, @max(1, view.width - 28));
+        return;
+    }
     const welcome: ?ChatWelcome = if (msgs.len == 0 and !busy and !cast_live and stream.len == 0) blk: {
         const cloud_label: ?[:0]const u8 = null;
         t.grid(view, CHAT_GRID_CELL, t.withAlpha(t.border, CHAT_GRID_ALPHA));
@@ -6922,6 +6989,9 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     for (active) |c| conv_key = (conv_key ^ c) *% 0x100000001b3;
     if (ui.open_conv_key != conv_key) {
         ui.open_conv_key = conv_key;
+        ui.sel_msg = null;
+        ui.sel_dragging = false;
+        sel_text_len = 0;
         ui.mh_width = 0;
         ui.open_n = 0;
         ui.thought_uid_hi = 0;
@@ -7169,6 +7239,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         }
     }
 
+    if (read_only) return;
     // status line — CLIPPED to leave room for the auto-loop label at the right (a long "subtask 5/6 (inline): ..."
     // status would otherwise run under the toggle). The auto-loop label geometry is computed FIRST so the clip
     // width subtracts it; both sit on the same status row.

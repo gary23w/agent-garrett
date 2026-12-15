@@ -197,9 +197,9 @@ pub fn chatToolResult(io: Io, gpa: std.mem.Allocator, port: u16, token: []const 
 
 /// GET /api/v1/chat/convs — the SERVER's conversation list (scheduled_* runs live only there). Short
 /// ceiling: the chat worker folds this into its ~5s sidebar refresh, so a slow server must not stall it.
-pub fn chatConvs(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8) ?Resp {
+pub fn chatConvs(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, dashboard_open: bool) ?Resp {
     log.trace("netcli.chatConvs port={d}", .{port});
-    return httpReq(io, gpa, "GET", port, "/api/v1/chat/convs", token, null, 6);
+    return httpReq(io, gpa, "GET", port, if (dashboard_open) "/api/v1/chat/convs" else "/api/v1/chat/convs?dashboard=ids", token, null, 6);
 }
 
 /// GET /api/v1/chat/convs/<conv> — one server conversation's full message log ({role,content,kind,ts}
@@ -361,12 +361,6 @@ pub fn garrettLoginStart(io: Io, gpa: std.mem.Allocator, port: u16, token: []con
 
 pub fn garrettWebSync(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, on: bool) ?Resp {
     return httpReq(io, gpa, "POST", port, "/api/v1/garrett/chats/sync", token, if (on) "{\"enabled\":true}" else "{\"enabled\":false}", 20);
-}
-
-/// POST /api/v1/garrett/chats: start a new chat on the Agent Garrett account (answers {"conv":"web-..."}).
-pub fn garrettNewChat(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8) ?Resp {
-    log.trace("netcli.garrettNewChat port={d}", .{port});
-    return httpReq(io, gpa, "POST", port, "/api/v1/garrett/chats", token, "{}", 70);
 }
 
 /// POST /api/v1/garrett/billing: the link to buy credits, change plan or manage billing.

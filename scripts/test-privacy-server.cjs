@@ -90,6 +90,40 @@ async function run() {
     assert.equal((await check('garrett/sentinel/local')).judge, false);
     assert.deepEqual((await check('chat/convs')).convs, []);
     const chat = path.join(data, 'u' + user.id, '_chat');
+    const copy = 'web-' + randomUUID();
+    const local = 'web-20261215-122400-abcd';
+    for (const id of [copy, local]) {
+      const dir = path.join(chat, 'convs', id);
+      fs.mkdirSync(dir, {recursive: true});
+      fs.writeFileSync(path.join(dir, 'messages.jsonl'), JSON.stringify({role:'user', content:'saved ' + id, ts:65}) + '\n');
+    }
+    const full = await check('chat/convs');
+    assert.deepEqual(full.convs.map(c => c.id), [local]);
+    assert.deepEqual(full.dashboard, [{id:copy, read_only:true, title:'saved ' + copy, updated:65, msgs:1}]);
+    const compact = await check('chat/convs?dashboard=ids');
+    assert.deepEqual(compact.dashboard, [{id:copy, read_only:true}]);
+    assert.deepEqual(compact.convs, full.convs);
+    const snapshot = await check('chat/convs/' + copy);
+    assert.ok(snapshot.read_only && !snapshot.live);
+    assert.equal(snapshot.messages[0].content, 'saved ' + copy);
+    await check('garrett/chats', 403, {});
+    for (const id of [copy, copy.toUpperCase(), copy + '__s1']) {
+      for (const [action, body] of [['messages',{text:'blocked'}], ['control',{op:'stop'}], ['tool_result',{id:'t', result:'x'}]]) {
+        const refusal = await check('chat/convs/' + id + '/' + action, 403, body);
+        assert.match(refusal.err, /read-only/);
+      }
+      await check('chat/tool', 403, {dir:id, tool:'list_swarms', args:'{}'});
+    }
+    assert.deepEqual(fs.readdirSync(path.join(chat, 'convs', copy)), ['messages.jsonl']);
+    assert.ok(!fs.existsSync(path.join(chat, 'convs', copy + '__s1')));
+    assert.deepEqual(await check('chat/convs/' + copy), snapshot);
+    await check('chat/convs/' + local + '/control', 200, {op:'stop'});
+    const removed = await check('chat/convs/' + copy, 200, null, {}, 'DELETE');
+    assert.equal(removed.remote_removed, false);
+    assert.deepEqual((await check('chat/convs')).dashboard, []);
+    assert.equal(fs.readdirSync(path.join(chat, '.removed')).length, 1);
+    await check('chat/convs/' + local, 200, null, {}, 'DELETE');
+    console.log('Passed dashboard separation, read-only routes, browser chat controls and local-only removal.');
     const history = path.join(chat, 'convs', 'c123');
     const branch = history + '__s1';
     const files = path.join(chat, 'builds', 'c123');

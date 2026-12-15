@@ -220,7 +220,6 @@ pub const Poller = struct {
                 .garrett_web_sync => self.doWebSync(std.mem.eql(u8, c.textStr(), "true")),
                 .garrett_account => self.refreshAccount(true),
                 .garrett_setting => self.doGarrettSetting(c.idStr(), c.textStr()),
-                .garrett_new_chat => self.doGarrettNewChat(),
                 .garrett_billing => self.doGarrettBilling(c.idStr(), c.textStr()),
                 .garrett_sentinel => self.refreshSentinel(),
                 .garrett_sentinel_install => self.doSentinelInstall(c.idStr()),
@@ -1159,8 +1158,6 @@ pub const Poller = struct {
 
     /// Start a Cloudflare login: POST /start, open the returned consent URL in the browser, and arm the pending
     /// flag so the Settings tab shows "waiting…" until the status poll flips to connected.
-    /// "+ New web chat": the server starts a chat on the account; it joins the chat list as `web-...` and is
-    /// opened as soon as it is there.
     /// Buy credits, change plan or manage billing: ask the service for the page and open it in the browser.
     /// The owner confirms the purchase or change there; the account is read again shortly after.
     fn doGarrettBilling(self: *Poller, intent: []const u8, plan: []const u8) void {
@@ -1202,25 +1199,6 @@ pub const Poller = struct {
             return;
         }
         self.refreshGarrett();
-    }
-
-    fn doGarrettNewChat(self: *Poller) void {
-        var tbuf: [128]u8 = undefined;
-        const tok = self.tokenSnap(&tbuf);
-        const resp = netcli.garrettNewChat(self.io, self.gpa, self.port(), tok) orelse {
-            self.store.pushNotif("New chat", "the local server is not answering yet - try again in a moment", 2);
-            return;
-        };
-        defer if (resp.body.len > 0) self.gpa.free(resp.body);
-        var cb: [64]u8 = undefined;
-        const conv = valueForKey(resp.body, "conv", &cb);
-        if (resp.status != 200 or !std.mem.startsWith(u8, conv, "web-")) {
-            var ebuf: [320]u8 = undefined;
-            const why = valueForKey(resp.body, "err", &ebuf);
-            self.store.pushNotif("New chat", if (why.len > 0) why else "the chat could not be started", 2);
-            return;
-        }
-        self.store.pushChatCmd(store_mod.mkChatCmd(.select_conv, conv, ""));
     }
 
     /// The signed-in account (plan, allowances, prices), read after every status poll while signed in.

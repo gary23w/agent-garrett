@@ -23,6 +23,7 @@ let dir, server, browser, origin, env;
 
 // Keep OAuth and hosted inference inside this disposable test environment.
 const modelCalls = [];
+let dashboardService;
 const clockQuestion = 'Calendar date?';
 const clockCalls = [];
 const testAccess = 'gto_' + 'ab'.repeat(32);
@@ -41,6 +42,13 @@ const service = require('node:http').createServer(async (req, res) => {
   if (req.headers.authorization !== 'Bearer ' + testAccess) {
     res.statusCode = 401;
     return json({ error: 'Unexpected test identity' });
+  }
+  if (dashboardService && req.url === '/mcp') {
+    const {id, params} = JSON.parse(body);
+    if (params?.name?.startsWith('garrett_chat_')) {
+      const structuredContent = dashboardService(params.name, params.arguments);
+      return json({jsonrpc:'2.0', id, result:{structuredContent}});
+    }
   }
   if (req.url === '/v1/models') return json({
     data: [{ id: 'cyber-general-1', context_window: 131072, max_output_tokens: 4096 }],
@@ -2152,4 +2160,74 @@ test('a local member chats through the signed-in Desk host with separate history
   assert.ok((await chats(page.request)).some(c => c.id === id));
   assert.ok(!(await chats(desktop.request)).some(c => c.id === id));
   assert.equal((await (await page.request.get(api + 'garrett/account')).json()).signed_in, false);
+});
+
+test('dashboard imports stay separate, finish pending replies and never start a live turn', async t => {
+  const { desktop, api } = await connectTestHost(t);
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  const copy = 'web-' + ids[0];
+  const calls = [];
+  const initialModels = modelCalls.length;
+  let finished = false;
+  dashboardService = (name, args) => {
+    calls.push([name, args.chat_id]);
+    if (name === 'garrett_chat_list') return {chat_limit:2, saved_chats:ids.length,
+      chats:ids.map(id => ({id, state:'ready', label:'Saved'}))};
+    return {messages:[
+      {id:'t1',role:'user',text:'Import ' + args.chat_id,at:100},
+      {id:'t1',role:'assistant',state:finished ? 'complete' : 'running',text:finished ? 'Done <img src="outside">' : 'partial',at:101},
+    ]};
+  };
+  t.after(() => { dashboardService = null; });
+  const sync = async enabled => {
+    const res = await desktop.request.post(api + 'garrett/chats/sync', {data:{enabled}});
+    assert.equal(res.status(), 200);
+  };
+  const listing = async () => (await desktop.request.get(api + 'chat/convs')).json();
+  async function imported(messages) {
+    for (let i=0; i<80; i++) {
+      const {dashboard} = await listing();
+      if (dashboard.filter(row => row.msgs === messages && ids.includes(row.id.slice(4))).length === 2) return;
+      await delay(100);
+    }
+    assert.fail('Missing synced copies after ' + JSON.stringify(calls));
+  }
+  await sync(true);
+  await imported(1);
+  assert.deepEqual(calls, [['garrett_chat_list',undefined], ['garrett_chat_get',ids[0]], ['garrett_chat_get',ids[1]]]);
+  await sync(false);
+  finished = true;
+  await sync(true);
+  await imported(2);
+  await sync(false);
+  const result = await listing();
+  assert.ok(!result.convs.some(c => c.id === copy));
+  assert.ok(result.dashboard.find(c => c.id === copy)?.read_only);
+  const page = await signIn(t);
+  await page.fill('#input','Unsent local draft');
+  const requests = [];
+  page.on('request', req => {
+    if (req.url().includes(copy)) requests.push([req.method(),req.url().split(copy)[1]]);
+  });
+  const row = page.locator('[data-dashboard="' + copy + '"]');
+  await page.locator('.dashboard-copies summary').waitFor();
+  assert.ok(!await row.isVisible());
+  await page.click('.dashboard-copies summary');
+  assert.equal(await page.locator('[data-conv="' + copy + '"]').count(), 0);
+  await row.click();
+  const dialog = page.locator('#dashboardDialog');
+  await dialog.getByText(/Done <img/).waitFor();
+  assert.equal(await dialog.locator('img,input,textarea,form').count(), 0);
+  assert.equal(await dialog.locator('[role=log] div').count(), 2);
+  assert.doesNotMatch(await dialog.textContent(), /partial/);
+  await page.setViewportSize({width:375,height:740});
+  assert.ok(await dialog.evaluate(d => d.scrollWidth === d.clientWidth));
+  await dialog.getByRole('button', {name:'Close'}).click();
+  assert.equal(await page.inputValue('#input'), 'Unsent local draft');
+  assert.deepEqual(requests, [['GET','']]);
+  assert.equal((await desktop.request.post(api + 'chat/convs/' + copy + '/messages', {data:{text:'No live turn'}})).status(), 403);
+  assert.equal((await desktop.request.post(api + 'garrett/chats', {data:{}})).status(), 403);
+  assert.equal(modelCalls.length, initialModels);
+  assert.equal(calls.length, 6);
+  assert.ok(calls.every(([name]) => ['garrett_chat_list','garrett_chat_get'].includes(name)));
 });

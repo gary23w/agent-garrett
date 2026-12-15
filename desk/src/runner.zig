@@ -128,7 +128,10 @@ fn localChatConvs(ctx: *anyopaque, io: Io, gpa: std.mem.Allocator) ?Resp {
     const store: *store_mod.Store = @ptrCast(@alignCast(ctx));
     var tokb: [128]u8 = undefined;
     const pt = portToken(store, &tokb);
-    return netcli.chatConvs(io, gpa, pt.port, pt.tok);
+    store.lock();
+    const dashboard_open = store.dashboard_open;
+    store.unlock();
+    return netcli.chatConvs(io, gpa, pt.port, pt.tok, dashboard_open);
 }
 
 fn localChatConv(ctx: *anyopaque, io: Io, gpa: std.mem.Allocator, conv: []const u8) ?Resp {

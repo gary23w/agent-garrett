@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const nap = @import("nap.zig");
 const Io = std.Io;
 const store_mod = @import("store.zig");
+const dashboard = @import("dashboard_chat");
 const scan = @import("scan.zig");
 const runner_mod = @import("runner.zig");
 const httpc = @import("httpc.zig");
@@ -1200,6 +1201,7 @@ pub const Chat = struct {
     sc_prev_frame: enum { none, content, reason, other } = .none,
 
     pub fn run(self: *Chat) void {
+        defer self.closeDashboard();
         var dbuf: [512]u8 = undefined;
         const dd0 = self.dataDir(&dbuf);
         self.ensureDirs(dd0);
@@ -1800,6 +1802,15 @@ pub const Chat = struct {
                 .select_conv => if (self.busyForSwitch()) self.store.pushNotif("Busy", "let the current reply or cast finish before switching chats", 2) else self.cmdSelectConv(dd, c.idStr()),
                 .rename_conv => self.cmdRenameConv(dd, c.idStr(), c.textStr()),
                 .delete_conv => self.cmdDeleteConv(dd, c.idStr()),
+                .toggle_dashboard => {
+                    self.store.lock();
+                    const opening = !self.store.dashboard_open and self.store.dashboardVisible();
+                    self.store.dashboard_open = opening;
+                    self.clearPreviewLocked();
+                    self.store.unlock();
+                    if (opening) self.refreshConvs(dd, true);
+                },
+                .preview_dashboard => self.previewDashboard(dd, c.idStr()),
                 .stop_cast => self.cmdStopCast(dd, c.idStr()),
                 .save_settings => self.saveSettings(dd),
                 .save_key => self.cmdSaveKey(dd, c.idStr(), c.textStr()),
@@ -2067,8 +2078,7 @@ pub const Chat = struct {
             // had fired — from0 was baselined before the POST, so only the live turn's new frames stream in.
             if (!handled and resp.status == 409) {
                 handled = self.steerIntoLiveTurn(conv, text);
-                // A turn that will not take the words: a web chat's reply, written on the service (which takes no
-                // steer), or one just after the user's Stop, still winding down. Say so and leave the message for
+                // A turn just after Stop may still be winding down. Say so and leave the message for
                 // a resend. It used to go to the local engine, which on this desk is Ollama on a port nothing
                 // listens on: "is Ollama running?", twice, then the auto-loop's drive step failed the same way.
                 if (!handled) {
@@ -4766,8 +4776,10 @@ pub const Chat = struct {
         {
             self.store.lock();
             have_conv = self.store.conv_active_len > 0;
+            const read_only = dashboard.readOnly(self.store.conv_active[0..self.store.conv_active_len]);
             fresh = self.store.msg_count == 0;
             self.store.unlock();
+            if (read_only) return;
         }
         if (!have_conv) {
             self.cmdNewConv(dd);
@@ -4843,10 +4855,7 @@ pub const Chat = struct {
         // below runs exactly as today). When ON, the brain lives in the backend: hand this send to the conv's
         // server turn and let pumpServerChat render the frames. The whole local path (cast fast-path, knowledge
         // directive, startTurn, auto-loop) is SKIPPED. On a resolvable conv this returns; else it falls through.
-        // A web chat (mirrored from the Agent Garrett account) always goes to the server, which runs the turn in
-        // the cloud: answering it with a local model would fork it from the web app's copy.
-        var web_cb: [96]u8 = undefined;
-        if (self.serverChatOn() or std.mem.startsWith(u8, self.convScope(&web_cb), "web-")) {
+        if (self.serverChatOn()) {
             if (self.routeToServerChat(dd, text, attach_path)) return;
             // The server did not take it, and nothing here can answer instead: this desk has no model of its own.
             self.notSent(dd, "the Agent Garrett server did not take the message. Try again in a moment.");
@@ -4898,6 +4907,7 @@ pub const Chat = struct {
     }
 
     pub fn cmdNewConv(self: *Chat, dd: []const u8) void {
+        self.closeDashboard();
         self.detachToBackground(); // a live server turn keeps running in the background; don't block the new chat
         var idb: [64]u8 = undefined; // = Store.conv_active capacity; [32] literals here were the missed-widening panic class
         const now = self.nowS();
@@ -4938,6 +4948,7 @@ pub const Chat = struct {
     pub fn cmdBranchConv(self: *Chat, dd: []const u8) void {
         var ab: [64]u8 = undefined;
         const active = self.convScope(&ab);
+        if (dashboard.readOnly(active)) return;
         if (active.len == 0) {
             self.store.pushNotif("Sub-chats", "open a chat first — a sub-chat branches from it", 2);
             return;
@@ -5002,6 +5013,8 @@ pub const Chat = struct {
     }
 
     fn cmdSelectConv(self: *Chat, dd: []const u8, id: []const u8) void {
+        if (dashboard.readOnly(id)) return;
+        self.closeDashboard();
         if (id.len == 0) return; // busy-guard is at the .select_conv dispatch (busyForSwitch), which also notifies
         self.detachToBackground(); // if the CURRENT conv has a live server turn, adopt it to a background slot first
         // Re-focusing a conversation that has been running in the BACKGROUND: reclaim its slot and force a fresh
@@ -5117,7 +5130,7 @@ pub const Chat = struct {
     }
 
     fn cmdRenameConv(self: *Chat, dd: []const u8, id: []const u8, title: []const u8) void {
-        if (id.len == 0 or title.len == 0) return;
+        if (id.len == 0 or title.len == 0 or dashboard.readOnly(id)) return;
         self.rewriteTitle(dd, id, title);
         self.refreshConvs(dd, true);
     }
@@ -5157,7 +5170,7 @@ pub const Chat = struct {
         const leaving = deletionIncludes(id, active);
         self.store.unlock();
         if (leaving) self.stopTurn(dd);
-        if (!on_target) self.stopDeletedBackground(id);
+        if (!on_target and !dashboard.readOnly(id)) self.stopDeletedBackground(id);
         for (&self.bg) |*b| {
             if (b.conv_len != 0 and deletionIncludes(id, b.convStr())) self.stopDeletedBackground(b.convStr());
         }
@@ -6098,6 +6111,20 @@ pub const Chat = struct {
             }
             s.oldest = worst;
         }
+
+        fn finish(s: *const ConvStage, chat: *Chat, cdir: []const u8, out: *[store_mod.MAX_CONVS]store_mod.ConvRow) usize {
+            // Order before capping, and read only titles which will appear.
+            comptime std.debug.assert(CONV_STAGE <= std.math.maxInt(u16));
+            var order: [CONV_STAGE]u16 = undefined;
+            for (0..s.n) |i| order[i] = @intCast(i);
+            std.mem.sort(u16, order[0..s.n], @as([]const store_mod.ConvRow, s.rows[0..s.n]), convOrderNewerFirst);
+            const keep = @min(s.n, out.len);
+            for (order[0..keep], 0..) |si, oi| {
+                out[oi] = s.rows[si];
+                if (s.needs_title[si]) chat.fillConvTitle(cdir, &out[oi]);
+            }
+            return keep;
+        }
     };
 
     /// Sidebar order: most recently active first. std.mem.sort is UNSTABLE, so two conversations sharing a second
@@ -6171,8 +6198,96 @@ pub const Chat = struct {
         }
     }
 
+    fn clearPreviewLocked(self: *Chat) void {
+        self.gpa.free(self.store.dashboard_msgs);
+        self.store.dashboard_msgs = &.{};
+        self.store.dashboard_preview = .{};
+    }
+
+    fn closeDashboard(self: *Chat) void {
+        self.store.lock();
+        defer self.store.unlock();
+        self.store.dashboard_open = false;
+        self.clearPreviewLocked();
+    }
+
+    fn previewRowLocked(self: *Chat, id: []const u8) ?store_mod.ConvRow {
+        const s = self.store;
+        if (!dashboard.readOnly(id) or !s.dashboard_open or !s.dashboardVisible()) return null;
+        for (s.dashboard_rows[0..s.dashboard_count]) |*row| {
+            if (std.mem.eql(u8, id, row.idStr())) return row.*;
+        }
+        return null;
+    }
+
+    // Render only a snapshot of the local copy. No active conversation switch,
+    // transcript rewrite, workdir, event cursor, family watch or turn slot.
+    fn previewDashboard(self: *Chat, dd: []const u8, id: []const u8) void {
+        self.store.lock();
+        self.clearPreviewLocked();
+        const allowed = self.previewRowLocked(id) != null;
+        self.store.unlock();
+        if (!allowed) return;
+        const msgs = self.readDashboard(dd, id) catch {
+            self.store.pushNotif("Dashboard chat", "Could not read the local copy.", 2);
+            return;
+        };
+        self.store.lock();
+        defer self.store.unlock();
+        const row = self.previewRowLocked(id) orelse return self.gpa.free(msgs);
+        for (msgs) |*m| m.uid = self.store.nextMsgUid();
+        self.store.dashboard_preview = row;
+        self.store.dashboard_msgs = msgs;
+    }
+
+    fn readDashboard(self: *Chat, dd: []const u8, id: []const u8) ![]store_mod.ChatMsg {
+        if (self.runner().chatConv(self.io, self.gpa, id)) |resp| {
+            defer if (resp.body.len > 0) self.gpa.free(resp.body);
+            if (resp.status == 200) {
+                const field = "\"messages\":[";
+                const arr = std.mem.indexOf(u8, resp.body, field) orelse return error.InvalidHistory;
+                return previewMessages(self.gpa, resp.body[arr + field.len ..], false);
+            }
+        }
+        // Older versions also wrote a desktop transcript on selection.
+        var buf: [700]u8 = undefined;
+        const path = convPath(dd, id, &buf) orelse return error.InvalidHistory;
+        const data = try Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(2 << 20));
+        defer self.gpa.free(data);
+        return previewMessages(self.gpa, data, true);
+    }
+
+    fn previewMessages(gpa: std.mem.Allocator, data: []const u8, legacy: bool) ![]store_mod.ChatMsg {
+        var rows: [store_mod.MAX_CHAT_MSGS][]const u8 = undefined;
+        var total: usize = 0;
+        var cur: usize = 0;
+        while (scan.nextJsonObj(data, &cur)) |obj| {
+            if (legacy and jInt(obj, "r") == null) continue; // title
+            rows[total % rows.len] = obj;
+            total += 1;
+        }
+        const count = @min(total, rows.len);
+        const msgs = try gpa.alloc(store_mod.ChatMsg, count);
+        errdefer gpa.free(msgs);
+        for (msgs, total - count..) |*msg, i| {
+            const obj = rows[i % rows.len];
+            const user = if (legacy) jInt(obj, "r") == 0 else std.mem.eql(u8, scRawField(obj, "role") orelse "", "user");
+            const text = llm.jsonUnescape(gpa, obj, if (legacy) "t" else "content") orelse return error.InvalidHistory;
+            defer gpa.free(text);
+            msg.* = .{ .role = if (user) .user else .veil };
+            const n = @min(text.len, msg.text.len);
+            @memcpy(msg.text[0..n], text[0..n]);
+            msg.text_len = @intCast(n);
+        }
+        return msgs;
+    }
+
     fn hideHistoryLocked(self: *Chat, clear_active: bool) void {
         self.store.conv_count = 0;
+        self.store.dashboard_count = 0;
+        self.store.dashboard_owner = null;
+        self.store.dashboard_open = false;
+        self.clearPreviewLocked();
         if (clear_active) {
             self.store.conv_active_len = 0;
             self.store.msg_count = 0;
@@ -6184,8 +6299,8 @@ pub const Chat = struct {
     }
 
     fn refreshConvs(self: *Chat, dd: []const u8, force: bool) void {
-        _ = force;
         var stage: ConvStage = .{};
+        var copies: ConvStage = .{};
         var pb: [700]u8 = undefined;
         const cdir = std.fmt.bufPrint(&pb, "{s}/.veil-desk/chats", .{dd}) catch return;
         // WHOSE CHATS (garrett.Owners): the list shows the signed-in account only its own. `.owners` beside the
@@ -6200,6 +6315,14 @@ pub const Chat = struct {
             self.hideHistoryLocked(viewer != .unread or self.store.conv_count > 0);
             return;
         }
+        self.store.lock();
+        const same_account = self.store.dashboardVisible();
+        const expanded = self.store.dashboard_open and same_account;
+        self.store.unlock();
+        // This worker also pumps the streaming reply. Postpone periodic disk
+        // scans and the synchronous list request while it is busy. Account
+        // transitions and explicit UI requests still take effect immediately.
+        if (!force and same_account and (self.sc_active or self.turn != .idle)) return;
         var ob: [760]u8 = undefined;
         const owners_path = std.fmt.bufPrint(&ob, "{s}/{s}", .{ cdir, OWNERS_FILE }) catch return;
         const ledger_text: []const u8 = Io.Dir.cwd().readFileAlloc(self.io, owners_path, self.gpa, .limited(8 << 20)) catch |e| switch (e) {
@@ -6233,20 +6356,22 @@ pub const Chat = struct {
                 .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ stem, &viewer.account }) catch {},
                 .show => {},
             }
-            var fpb: [760]u8 = undefined;
-            const fp = std.fmt.bufPrint(&fpb, "{s}/{s}", .{ cdir, e.name }) catch continue;
+            const copy = dashboard.readOnly(stem);
+            const dest = if (copy) &copies else &stage;
             // STAT ONLY — the timestamp alone decides whether this chat can reach the sidebar, and one stat is
             // far cheaper than the 4KB head read a title costs. Select now, read titles later, for survivors.
             var mtime_s: i64 = 0;
-            if (Io.Dir.cwd().statFile(self.io, fp, .{})) |st| {
-                mtime_s = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s));
-            } else |_| {}
-            if (!stage.admits(mtime_s)) continue;
+            if (!copy or expanded) {
+                if (dir.statFile(self.io, e.name, .{})) |st| {
+                    mtime_s = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s));
+                } else |_| {}
+            }
+            if (!dest.admits(mtime_s)) continue;
             var row: store_mod.ConvRow = .{ .mtime_s = mtime_s };
             const idn = @min(stem.len, row.id.len);
             @memcpy(row.id[0..idn], stem[0..idn]);
             row.id_len = @intCast(idn);
-            stage.put(row, true); // title still owed — fillConvTitle pays for it only if this row survives
+            dest.put(row, !copy or expanded);
         }
         // SERVER MERGE: conversations born in the backend (a scheduled task's scheduled_* runs) have no
         // local file yet — fold the server's list in so they reach the sidebar. A local row wins on id
@@ -6258,8 +6383,9 @@ pub const Chat = struct {
         if (self.runner().chatConvs(self.io, self.gpa)) |resp| {
             defer if (resp.body.len > 0) self.gpa.free(resp.body);
             if (resp.status == 200) {
-                if (std.mem.indexOf(u8, resp.body, "\"convs\":[")) |arr| {
-                    var cur = arr + "\"convs\":[".len;
+                for ([_][]const u8{ "\"convs\":[", "\"dashboard\":[" }) |field| {
+                    const arr = std.mem.indexOf(u8, resp.body, field) orelse continue;
+                    var cur = arr + field.len;
                     while (true) {
                         const obj = scan.nextJsonObj(resp.body, &cur) orelse break;
                         var row: store_mod.ConvRow = .{};
@@ -6283,11 +6409,14 @@ pub const Chat = struct {
                         if (row.id_len == 0) continue;
                         // scheduled runs are listed under Scheduled, never merged into the Chats list
                         if (std.mem.startsWith(u8, row.idStr(), "scheduled_")) continue;
+                        // Older local servers put both kinds of row in convs.
+                        const copy = dashboard.readOnly(row.idStr());
+                        const dest = if (copy) &copies else &stage;
                         // Dup check runs over EVERY staged row, not just the local prefix: eviction above can
                         // drop a local row, and a server row landing in its slot would otherwise let the same id
                         // stage twice. Server rows can't self-collide, so widening the scan costs nothing.
                         var dup: ?usize = null;
-                        for (stage.rows[0..stage.n], 0..) |*r, ri| {
+                        for (dest.rows[0..dest.n], 0..) |*r, ri| {
                             if (std.mem.eql(u8, r.idStr(), row.idStr())) {
                                 dup = ri;
                                 break;
@@ -6301,6 +6430,13 @@ pub const Chat = struct {
                             .show => {},
                         };
                         if (dup) |di| {
+                            if (copy and row.title_len > 0) {
+                                // Ignore the mtime of a previously opened desktop copy.
+                                dest.rows[di] = row;
+                                dest.needs_title[di] = false;
+                                if (dest.n == dest.rows.len) dest.refloor();
+                                continue;
+                            }
                             // ONE CLOCK for the sort key, taking the MORE RECENT of the two. The server's
                             // `updated` is its last-message time; the local row's is the conv FILE's mtime, which
                             // a mirrorServerConv rewrite can bump past the last real message — but which also
@@ -6312,11 +6448,11 @@ pub const Chat = struct {
                             // send path IS, so that combination is ordinary, not exotic. max() keeps "last active"
                             // meaning last active on EITHER side. The local TITLE still wins (it may be
                             // user-edited), so the row keeps needing its head read.
-                            stage.touch(di, row.mtime_s);
+                            dest.touch(di, row.mtime_s);
                             continue;
                         }
-                        if (!stage.admits(row.mtime_s)) continue;
-                        stage.put(row, false); // the server sent the title with the row — nothing to read
+                        if (!dest.admits(row.mtime_s)) continue;
+                        dest.put(row, false); // the server sent the title with the row — nothing to read
                     }
                 }
             }
@@ -6326,16 +6462,10 @@ pub const Chat = struct {
         // list (cmdDeleteConv treats convs[0] as "the newest remaining conversation" and selects it, so a wrong
         // order also selects the wrong chat after a delete) — and the title reads belong after the cap, so their
         // count is bounded by what the sidebar can SHOW, not by how many conversations are stored on disk.
-        comptime std.debug.assert(CONV_STAGE <= std.math.maxInt(u16)); // the permutation is u16-indexed
-        var order: [CONV_STAGE]u16 = undefined;
-        for (0..stage.n) |i| order[i] = @intCast(i);
-        std.mem.sort(u16, order[0..stage.n], @as([]const store_mod.ConvRow, stage.rows[0..stage.n]), convOrderNewerFirst);
-        const keep = @min(stage.n, store_mod.MAX_CONVS);
         var out: [store_mod.MAX_CONVS]store_mod.ConvRow = undefined;
-        for (order[0..keep], 0..) |si, oi| {
-            out[oi] = stage.rows[si];
-            if (stage.needs_title[si]) self.fillConvTitle(cdir, &out[oi]);
-        }
+        var imported: [store_mod.MAX_CONVS]store_mod.ConvRow = undefined;
+        const keep = stage.finish(self, cdir, &out);
+        const copy_count = copies.finish(self, cdir, &imported);
         // The owners taken on this pass, written before the list is shown: one append, each line whole.
         if (claims.items.len > 0) {
             const size: u64 = if (Io.Dir.cwd().statFile(self.io, owners_path, .{})) |st| st.size else |_| 0;
@@ -6354,10 +6484,15 @@ pub const Chat = struct {
         }
         @memcpy(self.store.convs[0..keep], out[0..keep]);
         self.store.conv_count = keep;
+        @memcpy(self.store.dashboard_rows[0..copy_count], imported[0..copy_count]);
+        self.store.dashboard_count = copy_count;
+        self.store.dashboard_owner = viewer.account;
+        self.store.dashboard_open = expanded and copy_count > 0;
+        if (self.previewRowLocked(self.store.dashboard_preview.idStr()) == null) self.clearPreviewLocked();
         // The open chat is another account's (a different account signed in, or this one signed out): leave it,
         // the way a deleted chat is left. Its file stays where it is.
         const active = self.store.conv_active[0..self.store.conv_active_len];
-        if (active.len > 0 and garrett.Owners.verdict(viewer, ledger.ownerOf(active)) == .hide) {
+        if (active.len > 0 and (dashboard.readOnly(active) or garrett.Owners.verdict(viewer, ledger.ownerOf(active)) == .hide)) {
             self.store.conv_active_len = 0;
             self.store.msg_count = 0;
             self.conv_epoch += 1; // a continuation of that chat must not post into the next one
@@ -16890,13 +17025,22 @@ const SendStandin = struct {
     closing: std.atomic.Value(bool),
     sends: std.atomic.Value(u32),
     controls: std.atomic.Value(u32),
+    dashboard_fixture: bool,
+    reads: std.atomic.Value(u32),
+    lists: std.atomic.Value(u32),
     thread: std.Thread,
+
+    const copy = "web-01234567-89ab-cdef-0123-456789abcdef";
 
     fn http(comptime status: []const u8, comptime body: []const u8) []const u8 {
         return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
     }
 
     fn start(sv: *SendStandin, io: Io, send: []const u8) !void {
+        try sv.startWithHistory(io, send, false);
+    }
+
+    fn startWithHistory(sv: *SendStandin, io: Io, send: []const u8, dashboard_fixture: bool) !void {
         const addr = Io.net.IpAddress{ .ip4 = .loopback(0) };
         sv.server = Io.net.IpAddress.listen(&addr, io, .{ .mode = .stream, .protocol = .tcp }) catch return error.SkipZigTest;
         sv.io = io;
@@ -16905,6 +17049,9 @@ const SendStandin = struct {
         sv.closing = .init(false);
         sv.sends = .init(0);
         sv.controls = .init(0);
+        sv.dashboard_fixture = dashboard_fixture;
+        sv.reads = .init(0);
+        sv.lists = .init(0);
         sv.thread = std.Thread.spawn(.{}, serve, .{sv}) catch |e| {
             sv.server.deinit(io);
             return e;
@@ -16943,6 +17090,15 @@ const SendStandin = struct {
             } else if (post and std.mem.indexOf(u8, req, "/control") != null) blk: {
                 _ = sv.controls.fetchAdd(1, .release);
                 break :blk http("200 OK", "{\"ok\":true,\"live\":false}");
+            } else if (sv.dashboard_fixture and std.mem.startsWith(u8, req, "GET /api/v1/chat/convs?dashboard=ids ")) blk: {
+                _ = sv.lists.fetchAdd(1, .release);
+                break :blk http("200 OK", "{\"ok\":true,\"convs\":[],\"dashboard\":[{\"id\":\"" ++ copy ++ "\",\"read_only\":true}]}");
+            } else if (sv.dashboard_fixture and std.mem.startsWith(u8, req, "GET /api/v1/chat/convs ")) blk: {
+                _ = sv.lists.fetchAdd(1, .release);
+                break :blk http("200 OK", "{\"ok\":true,\"convs\":[],\"dashboard\":[{\"id\":\"" ++ copy ++ "\",\"title\":\"Example\",\"updated\":900,\"read_only\":true}]}");
+            } else if (sv.dashboard_fixture and std.mem.startsWith(u8, req, "GET /api/v1/chat/convs/" ++ copy)) blk: {
+                _ = sv.reads.fetchAdd(1, .release);
+                break :blk http("200 OK", "{\"live\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Preview\"},{\"role\":\"assistant\",\"content\":\"Saved\\nanswer\"}]}");
             } else if (std.mem.startsWith(u8, req, "GET ") and std.mem.indexOf(u8, req, "/events") != null)
                 http("200 OK", "{\"ok\":true,\"len\":0}")
             else
@@ -16962,6 +17118,93 @@ const SendStandin = struct {
         sv.server.deinit(sv.io);
     }
 };
+
+test "dashboard copies do not compete for chat slots, take over the live chat or follow its events" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = ".veil-desk/chats/";
+    try tmp.dir.createDirPath(io, dir);
+    for (0..store_mod.MAX_CONVS) |i| {
+        var path: [80]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, dir ++ "c{d}.jsonl", .{i}), .data = "{\"title\":\"Local\"}\n" });
+    }
+    const id = SendStandin.copy;
+    const legacy = dir ++ id ++ ".jsonl";
+    const original = "{\"title\":\"Old copy\"}\n{\"r\":0,\"t\":\"Saved\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = legacy, .data = original });
+    var sv: SendStandin = undefined;
+    try sv.startWithHistory(io, "", true);
+    defer sv.stop();
+    const store = try gpa.create(Store);
+    defer gpa.destroy(store);
+    store.* = .{};
+    store.settings.data_dir_len = @intCast(try tmp.dir.realPath(io, &store.settings.data_dir));
+    store.settings.port = sv.port;
+    testConfirmedOwner(store);
+    const chat = try gpa.create(Chat);
+    defer gpa.destroy(chat);
+    chat.* = .{ .io = io, .gpa = gpa, .store = store };
+    defer chat.closeDashboard();
+    const dd = store.settings.dataDir();
+    testScreenConv(chat, "c1");
+    store.msgs[0] = .{ .text_len = 5 };
+    @memcpy(store.msgs[0].text[0..5], "Local");
+    store.msg_count = 1;
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(store_mod.MAX_CONVS, store.conv_count);
+    for (store.convs[0..store.conv_count]) |*row| try std.testing.expect(!dashboard.readOnly(row.idStr()));
+    try std.testing.expectEqual(1, store.dashboard_count);
+    try std.testing.expectEqualStrings("", store.dashboard_rows[0].titleStr());
+    try std.testing.expectEqual(1, sv.lists.load(.acquire));
+    chat.cmdSelectConv(dd, id);
+    chat.cmdRenameConv(dd, id, "forbidden");
+    try std.testing.expectEqual(0, sv.reads.load(.acquire));
+
+    chat.setServerActive(true);
+    chat.refreshConvs(dd, false);
+    try std.testing.expectEqual(1, sv.lists.load(.acquire));
+    store.pushChatCmd(store_mod.mkChatCmd(.toggle_dashboard, "", ""));
+    chat.drainCommands(dd);
+    try std.testing.expectEqualStrings("Example", store.dashboard_rows[0].titleStr());
+    try std.testing.expectEqual(2, sv.lists.load(.acquire));
+    try std.testing.expectEqual(0, store.visibleMessages().len);
+    chat.previewDashboard(dd, id);
+    chat.refreshConvs(dd, false);
+    try std.testing.expectEqual(2, sv.lists.load(.acquire));
+    try std.testing.expectEqual(1, sv.reads.load(.acquire));
+    try std.testing.expectEqualStrings("c1", store.conv_active[0..store.conv_active_len]);
+    try std.testing.expect(chat.sc_active and store.chat_server_turn);
+    try std.testing.expectEqual(1, store.msg_count);
+    try std.testing.expectEqual(2, store.visibleMessages().len);
+    try std.testing.expectEqualStrings("Saved\nanswer", store.visibleMessages()[1].textStr());
+    store.pushChatCmd(store_mod.mkChatCmd(.toggle_dashboard, "", ""));
+    chat.drainCommands(dd);
+    try std.testing.expectEqual(0, store.dashboard_msgs.len);
+    try std.testing.expectEqualStrings("Local", store.visibleMessages()[0].textStr());
+    try std.testing.expect(chat.sc_active and store.chat_server_turn);
+    store.pushChatCmd(store_mod.mkChatCmd(.toggle_dashboard, "", ""));
+    store.pushChatCmd(store_mod.mkChatCmd(.preview_dashboard, id, ""));
+    chat.drainCommands(dd);
+    try std.testing.expectEqual(2, store.visibleMessages().len);
+    store.garrett_acct.email.set("another@example.invalid");
+    try std.testing.expect(!store.dashboardVisible());
+    chat.refreshConvs(dd, false);
+    try std.testing.expectEqual(0, store.dashboard_count);
+    try std.testing.expectEqual(0, store.dashboard_msgs.len);
+    try std.testing.expectEqual(0, store.visibleMessages().len);
+    chat.setServerActive(false);
+    testScreenConv(chat, id);
+    chat.cmdSend(dd, "blocked");
+    chat.cmdBranchConv(dd);
+    try std.testing.expectEqualStrings(id, store.conv_active[0..store.conv_active_len]);
+    try std.testing.expectEqual(0, sv.sends.load(.acquire));
+    try std.testing.expectEqual(0, sv.controls.load(.acquire));
+    const data = try tmp.dir.readFileAlloc(io, legacy, gpa, .limited(1024));
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings(original, data);
+}
 
 test "deleting a main chat exits its active sub-chat and stops only that family's turns" {
     const gpa = std.testing.allocator;
@@ -17025,7 +17268,7 @@ test "a send the server does not take is answered in the chat, never by a local 
     _ = Io.Dir.cwd().createDirPathStatus(io, dd ++ "/.veil-desk/chats", .default_dir) catch {};
     defer Io.Dir.cwd().deleteTree(io, dd) catch {};
     const cases = [_]struct { send: []const u8, says: []const u8, steers: u32 }{
-        // a reply still running here (a web chat's, on the service) that takes no steer
+        // a reply still running here that takes no steer
         .{ .send = SendStandin.http("409 Conflict", "{\"ok\":false,\"err\":\"a turn is already running for this conversation\"}"), .says = "(not sent: a reply is still running in this chat.", .steers = 1 },
         // the server refused it outright
         .{ .send = SendStandin.http("503 Service Unavailable", "{\"ok\":false,\"err\":\"down\"}"), .says = "(not sent: the Agent Garrett server did not take the message.", .steers = 0 },

@@ -1797,6 +1797,22 @@ pub fn onGarrettRelay(base_url: []const u8) bool {
     return std.mem.indexOf(u8, base_url, "/api/v1/garrett/model") != null;
 }
 
+/// Desktop sessions can share a loopback port while using independent model
+/// accounts. Only a process-local fingerprint of the per-boot bearer is kept
+/// for pacing. Authorization still happens in the relay. BYOK stays per host.
+fn pacingAccount(url: []const u8, key: []const u8) ?u64 {
+    return if (onGarrettRelay(url)) std.hash.Wyhash.hash(0, key) else null;
+}
+
+test "stream, completion and fallback pace the same relay account, never its neighbour" {
+    const relay = "http://127.0.0.1:8787/api/v1/garrett/model/v1";
+    const one = pacingAccount(relay, "gm1-boot");
+    try std.testing.expect(one != null);
+    try std.testing.expectEqual(one, pacingAccount(relay ++ "/chat/completions", "gm1-boot"));
+    try std.testing.expect(one != pacingAccount(relay, "gm2-boot"));
+    try std.testing.expect(pacingAccount("https://provider.example/v1", "other") == null);
+}
+
 /// The capacity of `model` served at `base_url`: the catalog's and the id's word (modelcfg.senseModel), with the
 /// endpoint deciding whether it runs on this computer. Every model behind the Agent Garrett relay is a hosted
 /// frontier model, whatever its label says: it gets the full tool belt, the full prompt and a frontier window,
@@ -2284,7 +2300,7 @@ fn post(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const u8
     if (!isLocal(base_url) and net.offline(io, gpa, null)) return err(gpa, net.MSG);
     // HOSTED-provider pacing: honor any active per-host 429 cooldown + the optional RPM cap before sending.
     // Local backends never rate-limit, so they skip it (and keep their long, retry-free timeout).
-    if (!isLocal(base_url)) rate.acquire(io, base_url);
+    if (!isLocal(base_url)) rate.acquire(io, base_url, pacingAccount(base_url, key));
     // ...and again once the pacing has let it go: a host's 429 cooldown can hold this call for many seconds, and a
     // Stop pressed in them is one more request nobody wants.
     if (stopRequested()) return err(gpa, STOPPED);
@@ -2371,10 +2387,10 @@ fn postUrl(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const
     // THE STATUS IS PART OF THE ANSWER. Without it a 429 reached the engine as its error body - on Workers AI
     // an envelope with no `choices`, reported as "no choices in LLM response" - and nothing backed off: the
     // next call two seconds later failed the same way and the turn died. Now a 4xx/5xx is named, and a
-    // 429/503 puts the host into the cooldown every turn observes (rate.acquire) before anyone retries.
+    // 429/503 puts the provider budget into cooldown before anyone using it retries.
     const stat = splitStat(run.stdout);
     if (stat.code >= 400) {
-        if (stat.code == 429 or stat.code == 503 or stat.code == 529) rate.note429(io, url, 0);
+        if (stat.code == 429 or stat.code == 503 or stat.code == 529) rate.note429(io, url, pacingAccount(url, key), 0);
         return .{ .content = std.fmt.allocPrint(gpa, "HTTP {d}: {s}", .{ stat.code, run.stdout[0..@min(stat.body_len, 300)] }) catch @constCast("HTTP error"), .ok = false, .status = stat.code };
     }
     const reply = run.stdout;
@@ -4772,6 +4788,9 @@ fn argsPathHead(args: []const u8) ?[]const u8 {
 
 const StreamState = struct {
     native: bool,
+    garrett_relay: bool = false,
+    admitted: bool = false,
+    capacity_wait: bool = false,
     ctx: *anyopaque,
     on_delta: *const fn (ctx: *anyopaque, kind: DeltaKind, text: []const u8) void,
     content: std.ArrayListUnmanaged(u8) = .empty,
@@ -4804,6 +4823,18 @@ const StreamState = struct {
     finish_seen: bool = false,
     // The provider declined the request (finish_reason "content_filter"): Step.refused.
     refused: bool = false,
+
+    // The service already retried capacity faults inside one reservation. A
+    // blocking fallback after admission could start a second paid generation.
+    // Refusals before admission still need the relay's HTTP error path.
+    fn relayFailure(st: *const StreamState) ?[]const u8 {
+        if (!st.garrett_relay or !st.admitted or st.refused) return null;
+        if (st.failed and st.capacity_wait) return "The model is still busy. Please try again in a moment.";
+        if (st.failed) return "The hosted model could not finish this reply. Please try again.";
+        if (!st.saw_tool_calls and st.content.items.len == 0 and st.reasoning.items.len == 0)
+            return "The model connection ended before a reply arrived. Please try again.";
+        return null;
+    }
 
     fn deinit(st: *StreamState, gpa: std.mem.Allocator) void {
         st.content.deinit(gpa);
@@ -5023,6 +5054,7 @@ fn handleSseStreamLine(st: *StreamState, gpa: std.mem.Allocator, line: []const u
     }
     if (payload[0] != '{') return;
     const P = struct {
+        garrett_stage: ?[]const u8 = null,
         choices: []const struct {
             delta: ?struct {
                 content: ?[]const u8 = null,
@@ -5049,6 +5081,17 @@ fn handleSseStreamLine(st: *StreamState, gpa: std.mem.Allocator, line: []const u
     };
     const parsed = std.json.parseFromSlice(P, gpa, payload, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
+    if (st.garrett_relay) {
+        if (parsed.value.garrett_stage) |stage| {
+            if (!st.admitted and std.mem.eql(u8, stage, "admitted")) {
+                st.admitted = true;
+                notify("Connected to your instance. Waiting for the model…");
+            } else if (st.admitted and std.mem.eql(u8, stage, "capacity")) {
+                st.capacity_wait = true;
+                notify("The model is busy. Retrying this request…");
+            }
+        }
+    }
     if (parsed.value.@"error") |_| {
         st.failed = true;
         st.done = true;
@@ -5435,7 +5478,7 @@ fn streamAttempt(
 
     // HOSTED-provider pacing: honor any active per-host 429 cooldown + the optional RPM cap before this request
     // reaches the wire. Local backends never rate-limit. (A fallback to complete() re-paces at its own post().)
-    if (!local) rate.acquire(io, base_url);
+    if (!local) rate.acquire(io, base_url, pacingAccount(base_url, key));
     // ...and again after the pacing, as post() does: a cooldown can hold the call long enough for a Stop to land
     if (stopRequested()) return stoppedStream(gpa);
 
@@ -5490,7 +5533,7 @@ fn streamAttempt(
     // falls back to complete() like any other failed stream.
     if (!keyToCurl(io, &child, cfg)) return null;
 
-    var st = StreamState{ .native = native, .ctx = ctx, .on_delta = on_delta };
+    var st = StreamState{ .native = native, .garrett_relay = onGarrettRelay(base_url), .ctx = ctx, .on_delta = on_delta };
     defer st.deinit(gpa);
 
     // ---- tail the sink until curl's end marker (STAT sentinel), curl's exit, or the stream self-completes ----
@@ -5619,11 +5662,11 @@ fn streamAttempt(
     }
 
     // PROVIDER BACK-OFF: curl appended "\n__VEILSTAT__<code>" with the final HTTP status. On 429/503, record a
-    // per-host cooldown so EVERY concurrent turn to this provider backs off together instead of retrying in
+    // cooldown so concurrent turns sharing this provider budget back off together instead of retrying in
     // lockstep (and so the complete() fallback below waits it out). Hosted only; a clean 2xx sets nothing.
     if (!local) {
         if (trailingStatusCode(io, outpath)) |code| {
-            if (code == 429 or code == 503) rate.note429(io, base_url, 0);
+            if (code == 429 or code == 503 or code == 529) rate.note429(io, base_url, pacingAccount(base_url, key), 0);
         }
     }
 
@@ -5654,6 +5697,7 @@ fn streamAttempt(
     }
 
     // ---- decide: return a clean streamed Step, or null → complete() reparses authoritatively ----
+    if (st.relayFailure()) |message| return stepErr(gpa, message);
     if (st.failed) return null; // an error line — let complete() surface the exact error
 
     // DECLINED (Step.refused): the provider answered, and its answer is that it will not take this request. Returned
@@ -5705,7 +5749,8 @@ fn streamAttempt(
             recordDataset(gpa, tag, model, base_url, body, &step, @intCast(@max(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds - call_t0, std.time.ns_per_ms), 0)), st.p_in, st.p_out, false);
             return step;
         }
-        freeCalls(gpa, calls); // couldn't reconstruct (native miss, or hosted fragments with no usable name) → complete()
+        freeCalls(gpa, calls);
+        if (st.admitted) return stepErr(gpa, "The model returned an incomplete tool call. Please try again.");
         return null;
     }
 
@@ -6659,6 +6704,32 @@ test "completeStream SSE parser: per-chunk usage meters a cut stream for what it
     try std.testing.expectEqual(@as(u64, 40), running.p_in);
     try std.testing.expectEqual(@as(u64, 3), running.p_out);
     try std.testing.expect(running.finish_seen and !running.truncated);
+}
+
+test "a relay status is not a token and an admitted failure cannot reissue the model request" {
+    const gpa = std.testing.allocator;
+    var cap: StreamCapture = .{};
+    defer cap.deinit(gpa);
+    const saved = retry_notify;
+    defer retry_notify = saved;
+    retry_notify = null;
+    inline for (.{ true, false }) |relay| {
+        var st = StreamState{ .native = false, .garrett_relay = relay, .ctx = &cap, .on_delta = StreamCapture.onDelta };
+        defer st.deinit(gpa);
+        try std.testing.expect(st.relayFailure() == null);
+        feedStream(&st, gpa, "data: {\"garrett_stage\":\"admitted\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n");
+        try std.testing.expectEqual(relay, st.admitted);
+        try std.testing.expectEqual(relay, st.relayFailure() != null);
+        feedStream(&st, gpa, "data: {\"garrett_stage\":\"capacity\",\"choices\":[]}\n\n");
+        try std.testing.expectEqual(relay, st.capacity_wait);
+        try std.testing.expect(cap.content.items.len == 0 and cap.reasoning.items.len == 0);
+        feedStream(&st, gpa, "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n");
+        try std.testing.expect(st.relayFailure() == null);
+        cap.content.clearRetainingCapacity();
+        feedStream(&st, gpa, "data: {\"error\":{\"message\":\"model busy\"}}\n\n");
+        try std.testing.expect(st.failed);
+        try std.testing.expectEqual(relay, st.relayFailure() != null);
+    }
 }
 
 test "completeStream SSE parser: an error chunk fails the stream; finish_reason tool_calls flags fallback" {

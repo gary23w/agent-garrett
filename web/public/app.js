@@ -10,6 +10,7 @@ const S = {
   openReg: false,
   openTool: -1,         // index of the expanded tool chip, -1 = none
   convs: [],
+  dashboard: [],
   historyState: 'loading',
   conv: null,           // active conversation id
   loadingConv: false,
@@ -73,8 +74,13 @@ function convByRecent(a, b) {
   return (b.updated || 0) - (a.updated || 0) || String(a.id || '').localeCompare(String(b.id || ''));
 }
 
+// Older local servers mixed copies into convs. Browser-created web-date-time
+// conversations remain writable, including their sub-chats.
+function dashboardId(id) {
+  return /^web-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:__s[1-5])*$/i.test(id);
+}
 function chatConvs(list) {
-  return (list || []).filter((c) => String(c.id || '').indexOf('scheduled_') !== 0);
+  return (list || []).filter(c => !String(c.id || '').startsWith('scheduled_') && !dashboardId(c.id) && !c.read_only);
 }
 
 function toast(title, body, cls) {
@@ -343,6 +349,7 @@ async function signOut() {
 }
 
 function onSignedOut(reason) {
+  el('dashboardDialog')?.close();
   sessionCheck++;
   retryLogoutId = reason === 'unconfirmed' ? (S.me?.id ?? expiredSession?.account.id ?? retryLogoutId) : null;
   expiredSession = reason === 'expired' && S.me?.id != null && S.me.email
@@ -366,6 +373,7 @@ function onSignedOut(reason) {
   S.msgs = [];
   resetStream();
   S.convs = [];
+  S.dashboard = [];
   S.historyState = 'loading';
   if (reason === 'expired') {
     renderAuth('Your session expired. Sign in again with the same account in this tab to recover unsent chat drafts.', 'err');
@@ -874,6 +882,8 @@ async function refreshConvs() {
     if (S.me !== account || request !== historyRequest) return;
     if (!Array.isArray(j.convs)) throw new Error('Missing chat list');
     S.convs = chatConvs(j.convs).sort(convByRecent);
+    const copies = Array.isArray(j.dashboard) ? j.dashboard : j.convs;
+    S.dashboard = copies.filter(c => dashboardId(c.id)).sort(convByRecent);
     S.historyState = 'ready';
   } catch (e) {
     if (S.me !== account || request !== historyRequest) return;
@@ -941,6 +951,49 @@ function messageCount(count) {
   return count === 1 ? '1 message' : (Number(count) || 0) + ' messages';
 }
 
+// A local snapshot has no composer, family, live event poll or cloud actions.
+// Keep S.conv, its unsent draft and any streaming reply intact underneath.
+async function previewDashboard(id) {
+  const row = S.dashboard.find(c => c.id === id);
+  if (!row || el('dashboardDialog')) return;
+  const account = S.me;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'dashboardDialog';
+  dialog.setAttribute('aria-labelledby', 'dashboardTitle');
+  dialog.innerHTML = `
+    <header><strong id="dashboardTitle" class="ellip">${esc(row.title && row.title !== id ? row.title : 'Dashboard chat')}</strong>
+      <button type="button" class="btn btn-sm btn-ghost" autofocus>Close</button>
+    </header>
+    <p>Read-only local copy. Open the dashboard to reply.</p>
+    <div role="log" aria-label="Dashboard messages" tabindex="0">Loading copy…</div>`;
+  const log = $('[role=log]', dialog);
+  $('button', dialog).onclick = () => dialog.close();
+  const clear = () => {
+    dialog.remove();
+    window.removeEventListener('pagehide', clear);
+  };
+  dialog.addEventListener('close', clear, {once:true});
+  window.addEventListener('pagehide', clear, {once:true});
+  el('app').append(dialog);
+  dialog.showModal();
+  try {
+    const result = await api.conv(id);
+    if (!dialog.open || !dialog.isConnected || account !== S.me) return;
+    log.replaceChildren();
+    for (const m of result.messages) {
+      const line = document.createElement('div');
+      const label = document.createElement('strong');
+      label.textContent = m.role === 'user' ? 'You' : 'Agent';
+      line.append(label, document.createTextNode(m.content));
+      log.append(line);
+    }
+    if (!log.childElementCount) log.textContent = 'No saved messages in this copy.';
+    log.scrollTop = log.scrollHeight;
+  } catch {
+    log.textContent = 'Could not read the local copy. Close and try again.';
+  }
+}
+
 function drawConvRail() {
   const host = el('convScroll');
   if (!host) return;
@@ -967,7 +1020,7 @@ function drawConvRail() {
       <span class="conv-meta"><span class="ellip">${esc(preview)}</span></span>
     </button>`;
   }).join('');
-  if (!drafts && !notice && !S.convs.length) notice = '<div class="empty">Your conversations will appear here.</div>';
+  if (!drafts && !notice && !S.convs.length && !S.dashboard.length) notice = '<div class="empty">Your conversations will appear here.</div>';
   const subs = Object.create(null);
   const tops = [];
   for (const c of S.convs) {
@@ -981,7 +1034,13 @@ function drawConvRail() {
   // wherever the tier CHANGES — no grouping pass, no second sort, and the order
   // inside a tier stays exactly the order above.
   let tier = '';
-  const html = notice + drafts + tops.map((c) => {
+  const copies = S.dashboard.length ? `<details class="dashboard-copies">
+    <summary>Dashboard chats (${S.dashboard.length})</summary>
+    ${S.dashboard.map(c => `<button class="conv-row" type="button" data-dashboard="${esc(c.id)}" aria-haspopup="dialog">
+      <div class="conv-title ellip">${esc(c.title && c.title !== c.id ? c.title : 'Dashboard chat')}</div>
+      <div class="conv-meta"><span>Read only</span><span>${esc(fmtWhen(c.updated))}</span></div>
+    </button>`).join('')}</details>` : '';
+  const html = notice + copies + drafts + tops.map((c) => {
     const g = convGroup(c.updated);
     const head = g === tier ? '' : `<div class="conv-group">${esc(g)}</div>`;
     tier = g;
@@ -1011,8 +1070,11 @@ function drawConvRail() {
   const retryFocused = document.activeElement?.id === 'retryChats';
   const focused = document.activeElement?.dataset;
   const focusConv = focused?.conv, focusSubs = focused?.subs;
+  const copiesOpen = $('.dashboard-copies', host)?.open;
   host._railHtml = html;
   host.innerHTML = html;
+  if (copies && copiesOpen) $('.dashboard-copies', host).open = true;
+  $$('[data-dashboard]', host).forEach(b => b.addEventListener('click', () => previewDashboard(b.dataset.dashboard)));
   el('retryChats')?.addEventListener('click', () => {
     if (S.historyState === 'failed') refreshConvs();
   });
@@ -1056,6 +1118,7 @@ function syncConvHeading() {
 }
 
 async function openConv(id, focus, fresh = false) {
+  if (dashboardId(id)) return previewDashboard(id);
   if (focus) {
     showThread(true);
     if (matchMedia('(max-width: 720px)').matches) el('backBtn').focus({ preventScroll: true });
@@ -2012,7 +2075,7 @@ function setTurnUi(live) {
  */
 async function sendTurn(opts) {
   const input = el('input');
-  if (!input || S.loadingConv || S.convLoadError || S.posting) return;
+  if (!input || S.loadingConv || S.convLoadError || S.posting || dashboardId(S.conv)) return;
   const given = opts && opts.text ? String(opts.text).trim() : '';
   const text = given || input.value.trim();
   if (!text) return;

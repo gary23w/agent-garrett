@@ -28,6 +28,13 @@ const NOT_ON = "Agent Garrett is not signed in. Sign in to Agent Garrett from th
 const TEXT_MAX = 12000;
 const META_MAX = 600;
 
+// Dashboard access belongs to the opt-in importer. The review starter
+// also creates a saved dashboard conversation under the user's allowance.
+fn dashboardTool(name: []const u8) bool {
+    const n = bareName(name);
+    return std.ascii.startsWithIgnoreCase(n, "garrett_chat_") or std.ascii.eqlIgnoreCase(n, "garrett_tater_review_start");
+}
+
 pub fn isTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "garrett") or std.mem.eql(u8, name, "garrett_tools") or std.mem.startsWith(u8, name, "security_");
 }
@@ -146,6 +153,7 @@ fn renderDefs(gpa: std.mem.Allocator, raw: []const u8) []u8 {
         const tool = objOf(entry) orelse continue;
         var buf: [40]u8 = undefined;
         const name = toolName(str(tool.get("name")), &buf) orelse continue;
+        if (dashboardTool(name)) continue;
         const schema = tool.get("inputSchema") orelse continue;
         var def: std.ArrayListUnmanaged(u8) = .empty;
         defer def.deinit(gpa);
@@ -312,6 +320,7 @@ fn call(c: Ctx, args_json: []const u8) []u8 {
     };
     var nb: [40]u8 = undefined;
     const name = toolName(bareName(name_raw), &nb) orelse return dupe(gpa, USAGE);
+    if (dashboardTool(name)) return dupe(gpa, "ERROR: Use the dashboard for dashboard chats. Imported copies are read-only.");
     const args_v: ?std.json.Value = obj.get("args") orelse obj.get("arguments");
     const args_str: []u8 = if (args_v) |av| switch (av) {
         .object => std.json.Stringify.valueAlloc(gpa, av, .{}) catch return dupe(gpa, "ERROR: out of memory"),
@@ -398,7 +407,7 @@ fn renderList(gpa: std.mem.Allocator, raw: []const u8, one: []const u8) []u8 {
         for (tools) |t| {
             const to = objOf(t) orelse continue;
             const name = str(to.get("name"));
-            if (!std.ascii.eqlIgnoreCase(name, one)) continue;
+            if (dashboardTool(name) or !std.ascii.eqlIgnoreCase(name, one)) continue;
             out.print(gpa, "- {s}: {s}", .{ name, clipped(oneLine(str(to.get("description"))), 160) }) catch return dupe(gpa, "ERROR: out of memory");
             if (to.get("inputSchema")) |schema| {
                 const json = std.json.Stringify.valueAlloc(gpa, schema, .{}) catch return dupe(gpa, "ERROR: out of memory");
@@ -412,13 +421,14 @@ fn renderList(gpa: std.mem.Allocator, raw: []const u8, one: []const u8) []u8 {
     var n: usize = 0;
     for (tools) |t| {
         const to = objOf(t) orelse continue;
-        if (str(to.get("name")).len > 0) n += 1;
+        const name = str(to.get("name"));
+        if (name.len > 0 and !dashboardTool(name)) n += 1;
     }
     out.print(gpa, "Agent Garrett: {d} built-in security tools. Run one by calling security_<name> directly when it is on your belt, or with garrett {{\"name\": \"<name>\", \"args\": {{...}}}}. garrett_tools {{\"name\": \"<name>\"}} gives one tool's full input schema.", .{n}) catch return dupe(gpa, "ERROR: out of memory");
     for (tools) |t| {
         const to = objOf(t) orelse continue;
         const name = str(to.get("name"));
-        if (name.len == 0) continue;
+        if (name.len == 0 or dashboardTool(name)) continue;
         out.print(gpa, "\n- {s}: {s}", .{ name, clipped(oneLine(str(to.get("description"))), 160) }) catch return dupe(gpa, "ERROR: out of memory");
     }
     return out.toOwnedSlice(gpa) catch dupe(gpa, "ERROR: out of memory");
@@ -667,6 +677,30 @@ test "one tool asked for by name comes back with its whole input schema, in eith
     const all = renderList(gpa, raw, "");
     defer gpa.free(all);
     try tt.expect(std.mem.startsWith(u8, all, "Agent Garrett: 2 built-in security tools."));
+}
+
+test "dashboard operations stay out of both harness tool lists and both invocation paths" {
+    const raw =
+        \\{"result":{"tools":[
+        \\{"name":"garrett_chat_send","inputSchema":{}},
+        \\{"name":"garrett_tater_review_start","inputSchema":{}},
+        \\{"name":"example_tool","inputSchema":{}}]}}
+    ;
+    const defs = renderDefs(tt.allocator, raw);
+    defer tt.allocator.free(defs);
+    const names = renderList(tt.allocator, raw, "");
+    defer tt.allocator.free(names);
+    for ([_][]const u8{ defs, names }) |data| {
+        try tt.expect(std.mem.indexOf(u8, data, "example_tool") != null);
+        try tt.expect(std.mem.indexOf(u8, data, "garrett_chat_send") == null);
+        try tt.expect(std.mem.indexOf(u8, data, "garrett_tater_review_start") == null);
+    }
+    const ctx: Ctx = .{ .io = tt.io, .gpa = tt.allocator, .url = "http://127.0.0.1:1", .token = "test", .scratch = "." };
+    for ([_][]const u8{ "security_garrett_chat_stop", "security_garrett_chat_get", "security_garrett_chat_create", "security_garrett_tater_review_start", "garrett" }) |name| {
+        const answer = run(ctx, name, "{\"name\":\"security_GARRETT_CHAT_SEND\"}");
+        defer tt.allocator.free(answer);
+        try tt.expect(std.mem.indexOf(u8, answer, "read-only") != null);
+    }
 }
 
 test "MCP discovery preserves separate typed schemas and routes direct security names" {

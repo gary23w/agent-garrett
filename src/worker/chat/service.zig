@@ -11,7 +11,7 @@
 //! from the authenticated user's own uid (`u{uid}`), so a caller can only ever reach its own conversations —
 //! the per-uid prefix IS the `owner.uid != u.id` check the swarm routes make against the registry.
 //!
-//!   GET    /api/v1/chat/convs            -> {ok:true, convs:[{id,title,updated,msgs}]}
+//!   GET    /api/v1/chat/convs            -> {ok:true, convs:[{id,title,updated,msgs}], dashboard:[...]}
 //!   GET    /api/v1/chat/convs/:id        -> {ok:true, id, messages:[{role,content,kind,ts}]}   (404 if absent)
 //!   DELETE /api/v1/chat/convs/:id        -> {ok:true}                                          (404 if absent)
 //!   GET    /api/v1/chat/convs/:id/events?from=N -> events.jsonl cursor poll (X-Next-Offset out) — swarmEvents twin
@@ -22,7 +22,8 @@ const httpz = @import("httpz");
 const http = @import("../../gateway/http.zig");
 const cf_oauth = @import("../../config/cf_oauth.zig");
 const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett app runs every turn on its model
-const garrett_chats = @import("../../config/garrett_chats.zig"); // a web chat's turn runs in the cloud
+const garrett_chats = @import("../../config/garrett_chats.zig");
+const dashboard = @import("dashboard_chat");
 const chat_engine = @import("engine.zig");
 const llm = @import("../llm.zig");
 const modelcfg = @import("modelcfg");
@@ -159,8 +160,10 @@ fn convNewerFirst(_: void, a: ConvRow, b: ConvRow) bool {
 pub fn listConvs(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = requireUser(app, req, res) orelse return;
     const root = try std.fmt.allocPrint(res.arena, "{s}/u{d}/_chat/convs", .{ app.data, u.id });
-
+    const query = try req.query();
+    const ids_only = std.mem.eql(u8, query.get("dashboard") orelse "", "ids");
     var rows: std.ArrayListUnmanaged(ConvRow) = .empty; // res.arena-backed; freed with the request
+    var copies: std.ArrayListUnmanaged(ConvRow) = .empty;
 
     // No convs dir yet → return an empty list, never crash.
     if (std.Io.Dir.cwd().openDir(app.io, root, .{ .iterate = true })) |dir_const| {
@@ -173,6 +176,13 @@ pub fn listConvs(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             if (seg_borrowed.len == 0) continue; // stray/unsafe dir name — skip it, don't surface it
             // The iterator reuses its name buffer, so the id must be copied before the next next().
             const seg = res.arena.dupe(u8, seg_borrowed) catch continue;
+            const copy = dashboard.readOnly(seg);
+            // The desktop still assigns ownership to every ID while collapsed.
+            // No transcript needs to be opened, statted or parsed to do this.
+            if (copy and ids_only) {
+                try copies.append(res.arena, .{ .id = seg, .title = "", .updated = 0, .msgs = 0 });
+                continue;
+            }
 
             // messages.jsonl is the conv's metadata source; absent (dir created but not yet written) → defaults.
             const mpath = std.fmt.allocPrint(res.arena, "{s}/{s}/messages.jsonl", .{ root, seg }) catch continue;
@@ -196,27 +206,38 @@ pub fn listConvs(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             }
             if (title.len == 0) title = seg; // no messages yet → the id is the fallback title
 
-            rows.append(res.arena, .{ .id = seg, .title = title, .updated = updated, .msgs = msgs }) catch continue;
+            const target = if (copy) &copies else &rows;
+            try target.append(res.arena, .{ .id = seg, .title = title, .updated = updated, .msgs = msgs });
         }
     } else |_| {}
 
     std.mem.sort(ConvRow, rows.items, {}, convNewerFirst);
+    if (!ids_only) std.mem.sort(ConvRow, copies.items, {}, convNewerFirst);
 
     var arr: std.ArrayListUnmanaged(u8) = .empty;
     defer arr.deinit(app.gpa);
     try arr.appendSlice(app.gpa, "{\"ok\":true,\"convs\":[");
-    for (rows.items, 0..) |r, i| {
-        if (i > 0) try arr.append(app.gpa, ',');
-        try arr.appendSlice(app.gpa, "{\"id\":");
-        try http.jstr(app.gpa, &arr, r.id);
-        try arr.appendSlice(app.gpa, ",\"title\":");
-        try http.jstr(app.gpa, &arr, r.title);
-        const tail = try std.fmt.allocPrint(res.arena, ",\"updated\":{d},\"msgs\":{d}}}", .{ r.updated, r.msgs });
-        try arr.appendSlice(app.gpa, tail);
-    }
+    try writeRows(app.gpa, &arr, rows.items, false, false);
+    try arr.appendSlice(app.gpa, "],\"dashboard\":[");
+    try writeRows(app.gpa, &arr, copies.items, true, ids_only);
     try arr.appendSlice(app.gpa, "]}");
     res.content_type = .JSON;
     res.body = try res.arena.dupe(u8, arr.items);
+}
+
+fn writeRows(gpa: std.mem.Allocator, arr: *std.ArrayListUnmanaged(u8), rows: []const ConvRow, read_only: bool, ids_only: bool) !void {
+    for (rows, 0..) |r, i| {
+        if (i > 0) try arr.append(gpa, ',');
+        try arr.appendSlice(gpa, "{\"id\":");
+        try http.jstr(gpa, arr, r.id);
+        if (read_only) try arr.appendSlice(gpa, ",\"read_only\":true");
+        if (!ids_only) {
+            try arr.appendSlice(gpa, ",\"title\":");
+            try http.jstr(gpa, arr, r.title);
+            try arr.print(gpa, ",\"updated\":{d},\"msgs\":{d}", .{ r.updated, r.msgs });
+        }
+        try arr.append(gpa, '}');
+    }
 }
 
 /// GET /api/v1/chat/convs/:id — the full message log for one conversation. Reads messages.jsonl and passes
@@ -240,7 +261,9 @@ pub fn getConv(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // `live` = a turn is executing for this conv RIGHT NOW (the engine's per-conv turn table). The desk uses
     // it to ATTACH its live event poller when opening a server-born run (a scheduled task's conversation) —
     // without it the view was a frozen snapshot while the run streamed server-side.
-    try arr.appendSlice(app.gpa, if (chat_engine.isTurnLive(app.io, seg)) ",\"live\":true" else ",\"live\":false");
+    if (dashboard.readOnly(seg)) {
+        try arr.appendSlice(app.gpa, ",\"read_only\":true,\"live\":false");
+    } else try arr.appendSlice(app.gpa, if (chat_engine.isTurnLive(app.io, seg)) ",\"live\":true" else ",\"live\":false");
     try arr.appendSlice(app.gpa, ",\"messages\":[");
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, data, '\n');
@@ -281,7 +304,11 @@ pub fn deleteConv(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             if (chat_engine.isTurnLiveFor(app.io, child, u.id)) return removalBlocked(res);
         }
     }
-    if (garrett_chats.webChat(seg)) |remote| garrett_chats.suppressMirror(app, u.id, remote) catch return removalBlocked(res);
+    // Local removal is a privacy control. It never sends a dashboard command.
+    if (seg.len == 40 and dashboard.readOnly(seg)) {
+        var canonical: [36]u8 = undefined;
+        garrett_chats.suppressMirror(app, u.id, std.ascii.lowerString(&canonical, seg[4..])) catch return removalBlocked(res);
+    }
     if (primary) {
         var n: u8 = 1;
         while (n <= cpaths.MAX_BRANCHES) : (n += 1) {
@@ -436,6 +463,7 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // SUB-CHAT GATE: a branch conv ("<parent>__sN") is only valid when its parent exists and is not
     // itself a branch (ONE level of nesting). Convs are client-minted, so this turn entry is where the
     // convention is enforced — an invalid branch id must never mint a stray conversation.
+    if (dashboard.readOnly(seg)) return garrett_chats.readOnly(res);
     if (cpaths.branchParts(seg)) |bp| {
         if (cpaths.branchParts(bp.parent) != null)
             return badReq(res, "a sub-chat cannot branch again — branch from the primary chat");
@@ -506,9 +534,7 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }; // only the known tiers; garbage → OFF (never the most-expensive afk tier)
 
     var model_uid = u.id;
-    if (garrett_chats.webChat(seg)) |remote| {
-        if (garrett_chats.removed(app, u.id, remote)) return notFound(res);
-    } else if (browser and app.membership_gate) {
+    if (browser and app.membership_gate) {
         // Resolve billing before claiming a turn or creating a conversation.
         // The viewer still owns the turn, its tools and all persisted files.
         model_uid = garrett_model.chatHost(app) orelse {
@@ -562,15 +588,6 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // coding resolved to. A user who chose only a coding model therefore picks up the host's thinking and
     // prompting models. That is the same bargain as the shared server key, which already spends the
     // admin's credit for a user who brought none: what you did not choose, the host chooses for you.
-    // A mirrored web chat is the service's conversation: its next prompt runs there, with the account's hosted
-    // model, tools and allowance, and the reply comes back through the mirror. No local model is involved.
-    if (garrett_chats.webChat(seg) != null) {
-        garrett_chats.spawnSend(app, u.id, seg, text);
-        res.status = 202;
-        const web_events = try std.fmt.allocPrint(res.arena, "/api/v1/chat/convs/{s}/events?from=0", .{seg});
-        return res.json(.{ .ok = true, .conv = seg, .turn = "running", .events_url = web_events }, .{});
-    }
-
     const sd = app.cfg.defaults(res.arena);
     const cr = roleDefault(b.model, b.base_url, sd.model, sd.base_url);
     const tr = roleDefault(b.think_model, b.think_base_url, sd.think_model, sd.think_base_url);
@@ -646,6 +663,7 @@ pub fn toolResult(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const id = req.param("id") orelse return badReq(res, "no id");
     const seg = safeSeg(id);
     if (seg.len == 0) return notFound(res);
+    if (dashboard.readOnly(seg)) return garrett_chats.readOnly(res);
     const Body = struct { id: []const u8 = "", result: []const u8 = "", ack: bool = false };
     const b = (req.json(Body) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
     if (b.id.len == 0) return badReq(res, "tool call id required");
@@ -718,6 +736,7 @@ pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const id = req.param("id") orelse return badReq(res, "no id");
     const seg = safeSeg(id);
     if (seg.len == 0) return notFound(res);
+    if (dashboard.readOnly(seg)) return garrett_chats.readOnly(res);
 
     const Body = struct { op: []const u8 = "", text: []const u8 = "" };
     const b = (req.json(Body) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");

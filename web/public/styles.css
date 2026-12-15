@@ -418,6 +418,12 @@ label, .label {
 .conv-row { min-width: 0; }
 .chat-list-head { display: flex; gap: 6px; padding: 10px 10px 6px; }
 #convScroll { padding: 0 7px 8px; }
+.dashboard-copies { border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+.dashboard-copies summary {
+  padding: 9px 10px; cursor: pointer; color: var(--text-secondary);
+  font-size: calc(var(--fs-small) * var(--text-scale)); overflow-wrap: anywhere;
+}
+.dashboard-copies summary:hover { color: var(--text); background: var(--surface-hover); }
 
 .conv-row {
   display: block; width: 100%; text-align: left;
@@ -481,6 +487,18 @@ label, .label {
 .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 
 .chat-back { display: none; }
+#dashboardDialog {
+  margin: auto; width: min(620px, 96vw); height: min(680px, 92dvh);
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  padding: clamp(12px, 3vw, 24px); font: inherit; border-radius: 10px;
+}
+#dashboardDialog::backdrop { background: rgb(0 0 0 / .38); }
+#dashboardDialog[open] { display: flex; flex-direction: column; gap: 12px; }
+#dashboardDialog :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#dashboardDialog :is(p,label,footer) { margin: 0; color: var(--text-secondary); font-size: calc(var(--fs-small) * var(--text-scale)); line-height: 1.5; }
+#dashboardDialog [role=log] { flex: 1; min-height: 46px; overflow: auto; overscroll-behavior: contain; }
+#dashboardDialog [role=log] div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; padding: 10px 0; }
+#dashboardDialog [role=log] strong { display: block; font-size: .9em; margin-bottom: 4px; }
 .workspace-heading .icon-btn:disabled { opacity: .38; cursor: default; background: transparent; }
 .workspace-message.error .host-activity { color: var(--danger); }
 

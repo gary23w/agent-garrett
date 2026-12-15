@@ -25,7 +25,7 @@ const SpinLock = struct {
 const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_new_chat, garrett_billing, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -924,7 +924,7 @@ pub const LlmModelRow = struct {
 /// One local day of activity (the 14-day bars). `day` = local epoch-day from the server.
 pub const LlmDay = struct { day: i64 = 0, tin: u64 = 0, tout: u64 = 0, calls: u64 = 0 };
 
-pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, stop_cast, save_settings, save_key, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
+pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, toggle_dashboard, preview_dashboard, stop_cast, save_settings, save_key, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
 
 // ---- SUB-CHAT id convention (LOCAL TWIN of the server's chat/paths.zig branchParts/branchRoot — kept
 // verbatim so the two mappings can never drift). A sub-chat's conv id is "<parent>__s<N>" (N = 1..5):
@@ -1185,6 +1185,14 @@ pub const Store = struct {
     // --- chat (chat thread writes, UI reads; UI writes the command ring) ---
     convs: [MAX_CONVS]ConvRow = undefined,
     conv_count: usize = 0,
+    // Dashboard copies have their own list and a display-only snapshot.
+    // The chat worker owns the snapshot memory. Readers copy it under lock.
+    dashboard_rows: [MAX_CONVS]ConvRow = undefined,
+    dashboard_count: usize = 0,
+    dashboard_open: bool = false,
+    dashboard_owner: ?garrett_account.Owners.Key = null,
+    dashboard_preview: ConvRow = .{},
+    dashboard_msgs: []const ChatMsg = &.{},
     conv_active: [64]u8 = [_]u8{0} ** 64, // 64 = the conv-id ceiling (a scheduled_* run id is 34-39 chars)
     conv_active_len: u8 = 0,
     msgs: [MAX_CHAT_MSGS]ChatMsg = undefined,
@@ -1420,6 +1428,19 @@ pub const Store = struct {
     }
     pub fn unlock(s: *Store) void {
         s.mu.unlock();
+    }
+
+    /// The snapshot may outlive a poll that switched accounts. Caller holds the lock.
+    pub fn dashboardVisible(s: *const Store) bool {
+        const owner = s.dashboard_owner orelse return false;
+        const viewer = garrett_account.Owners.viewer(s.garrett_seen, s.garrett_deployed and s.garrett_managed, &s.garrett_acct, null);
+        return viewer == .account and std.mem.eql(u8, &owner, &viewer.account);
+    }
+
+    /// UI only. The engine always uses msgs for the active conversation.
+    pub fn visibleMessages(s: *const Store) []const ChatMsg {
+        if (s.dashboard_open and s.dashboardVisible()) return s.dashboard_msgs;
+        return s.msgs[0..s.msg_count];
     }
 
     /// Hand out the next ChatMsg.uid. CALLER MUST HOLD THE LOCK (every call site already writes msgs under it).

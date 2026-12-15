@@ -21,7 +21,7 @@ Website and accounts: <https://agent.garrettstimpson.ca>
 - **Chat.** A chat that can act: it runs shell commands and Python, reads and writes files in its
   working folder, and fetches web pages, all on your computer. The tools from your Agent Garrett
   account are available in the same chat.
-- **Web chats.** Enable **Import recent web chats on this computer** in account settings to save local copies for this session. Existing copies remain when importing stops.
+- **Dashboard chats.** Enable **Import recent web chats on this computer** in account settings to save read-only copies. Open **Dashboard chats** in the sidebar to read them without switching your active chat. Start and reply to dashboard chats on the [dashboard](https://agent.garrettstimpson.ca/chat). Importing stops at sign-out or restart. Existing copies remain.
 - **Tasks.** Give a prompt a schedule and the app runs it for you.
 - **Swarms.** Several agents working one goal together. Swarms need the Max plan.
 - **Your account in Settings.** Plan, usage, purchased credits and account settings are read from your

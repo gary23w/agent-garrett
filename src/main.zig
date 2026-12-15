@@ -34,7 +34,7 @@ const keys_api = @import("config/keys_api.zig");
 const local_models = @import("config/local_models.zig");
 const cf_oauth = @import("config/cf_oauth.zig");
 const garrett_oauth = @import("config/garrett_oauth.zig"); // the Agent Garrett browser sign-in
-const garrett_chats = @import("config/garrett_chats.zig"); // web chats: the mirror, cloud turns, new chats
+const garrett_chats = @import("config/garrett_chats.zig"); // opt-in dashboard history
 const garrett_model = @import("config/garrett_model.zig"); // the relay every turn reaches the Agent Garrett model through
 const garrett_account = @import("config/garrett_account.zig"); // the signed-in account: plan, credits, usage
 const garrett_connection = @import("config/garrett_connection.zig"); // the connection the Settings card reads and changes
@@ -83,7 +83,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.59";
+const VERSION = "1.1.60";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");

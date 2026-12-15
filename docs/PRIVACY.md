@@ -7,7 +7,7 @@ These choices are available starting in Agent Garrett 1.1.57. **The desktop app 
 | `garrett private` | The model server you select on this computer | Conversation context in process memory until reset or exit. No Garrett profile or chat transcript created by this command. | Text only, without sign-in |
 | `garrett temporary` | The running app and the Garrett hosted service under your account | No new harness chat, memory entry or transcript. Hosted usage, network metadata and service records can remain. | One text question |
 | Desktop chat, tasks and swarms | The hosted model and, depending on the work, websites, connected accounts and other services | The profile can hold history, tool results, memory, files, images and logs. | Local tools, files and automation |
-| Web chat opened in the app | Your hosted web chat and its services | The service keeps the chat. A local copy can also exist. | A reply continues the hosted conversation |
+| Dashboard chat import | The desktop requests recent histories from the signed-in account | The service keeps the chat. The desktop saves a local copy. | Read-only preview in the desktop and local web console |
 
 ## Family accounts
 
@@ -46,7 +46,8 @@ The hosted service still receives the request and can associate it with an accou
 
 ## Desktop controls and upgrades
 
-- To save **web history**, open your signed-in account settings and enable **Import recent web chats on this computer**. The choice starts off and expires on sign-out, account change or server restart. Turning it off stops background imports. Prior copies remain. Creating or replying to a web chat still contacts Garrett and can save a local copy.
+- To save **dashboard history**, open your signed-in account settings and enable **Import recent web chats on this computer**. The choice starts off and expires on sign-out, account change or server restart. Turning it off stops background imports. Prior copies remain.
+- Open **Dashboard chats** in the sidebar to read a local snapshot. Open the copy again after the next import to see a completed reply. Imports check periodically and can lag behind the dashboard. Reading a copy starts no hosted turn and uses no saved-chat slot. Use the dashboard to create, reply to or stop a dashboard chat. Chats started with **+ New chat** in the harness still use the normal harness workflow.
 - **Cloud backups** require separate permission even after connecting Cloudflare. Confirm the destination account for a manual upload or automatic backup. Automatic consent expires on disconnect, account change or server restart. Older automatic preferences cannot enable it. An upload already sent may finish.
 - **Backup contents** come from conversations assigned to the confirmed Garrett account. The R2 bucket can receive readable messages, context, summaries, plans and file records. Separate memory files, event streams, work directories, scheduled runs, task definitions and chats with missing or different owners are excluded from new uploads. Chat content itself can contain personal information and secrets. Older objects remain in the bucket.
 - **Images** attached in ordinary chats can remain in the workspace and search index. Local OCR text can enter hosted prompts. Automatic fallback to sending the full image for transcription requires `GARRETT_ALLOW_REMOTE_VISION=1`. This setting covers the OCR fallback only. Tools and explicit uploads can move files independently.
@@ -57,7 +58,9 @@ The hosted service still receives the request and can associate it with an accou
 
 ## What deletion and sign-out do
 
-**Delete** in the desktop removes the selected local transcript and archive, their sealed copies and the corresponding server conversation history when both removals succeed. Deleting a main chat includes its branches. A server deletion can refuse active work. Check any incomplete-removal notice. Deleting through the web console targets the server copy and may leave separate desktop files. A deleted imported conversation leaves a digest of its remote ID to prevent re-import. It does not delete the hosted chat.
+**Delete** in the desktop removes the selected local transcript and archive, their sealed copies and the corresponding server conversation history when both removals succeed. Deleting a main chat includes its branches. A server deletion can refuse active work. Check any incomplete-removal notice. Deleting through the web console targets the server copy and may leave separate desktop files.
+
+In **Dashboard chats** on the desktop, the **x** removes the local copy and saves a digest of its remote ID to prevent re-import. The hosted chat stays on the dashboard and still counts toward the account’s saved-chat limit.
 
 **Sign out** clears cached account and data-key state and asks the server to encrypt eligible inactive chat files in the background. The desktop waits for a confirmed account before listing previous conversations. The service must previously have supplied an account key, and the local ownership ledger must identify the chat. Live turns, recent workspace writes, missing keys, conflicting copies, file errors or a closed app can leave plaintext. Filenames remain readable. The service supplies the key material.
 

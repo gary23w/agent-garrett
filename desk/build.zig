@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
     });
     modelcfg.addAnonymousImport("models.yaml", .{ .root_source_file = b.path("../scripts/models.yaml") });
 
+    const dashboard_chat = b.createModule(.{ .root_source_file = b.path("../src/dashboard_chat.zig") });
     const host_clock = b.createModule(.{
         .root_source_file = b.path("../src/host_clock.zig"),
         .target = target,
@@ -43,6 +44,7 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addImport("raylib", raylib_dep.module("raylib"));
     exe.root_module.addImport("host_clock", host_clock);
+    exe.root_module.addImport("dashboard_chat", dashboard_chat);
     exe.root_module.addImport("modelcfg", modelcfg);
     addDeskAssets(b, exe.root_module);
     const raylib_lib = raylib_dep.artifact("raylib");
@@ -83,6 +85,7 @@ pub fn build(b: *std.Build) void {
     });
     tests.root_module.addImport("raylib", raylib_dep.module("raylib"));
     tests.root_module.addImport("host_clock", host_clock);
+    tests.root_module.addImport("dashboard_chat", dashboard_chat);
     tests.root_module.addImport("modelcfg", modelcfg);
     // The SERVER's conversation -> build-tree mapping (src/worker/chat/paths.zig), wired into the tests ONLY:
     // chat.zig's buildRelFor is its local twin, and a test holds the two to the same answers, so the tree the
