@@ -2342,7 +2342,7 @@ fn drawWebRegistration(store: *Store, state: *const webapp.State, x: f32, top: f
     return access.y + t.BTN_MD;
 }
 
-fn drawWebConnection(state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
+fn drawWebConnection(store: *Store, state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
     var y = appHeading("Chat host", x, top, w);
     y += textWrapped("Keep Desk running while people use the browser. The host provides the model. Each person can choose their own theme.", x, y, 13, t.fg_dim, w) + 16;
     const hosted = state.model_len != 0;
@@ -2361,6 +2361,33 @@ fn drawWebConnection(state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
         if (stacked) y += t.textH(13) + 5;
         const dx = if (stacked) 0 else inset;
         y += textWrapped(value, x + dx, y, 13, t.fg, w - dx) + 10;
+    }
+    const acct = accountSnap(store);
+    const family = acct.active and (acct.family_organizer or std.mem.eql(u8, acct.plan.str(), "admin"));
+    const chosen = state.private_model.str();
+    if (!family and chosen.len == 0) return y;
+    y = appHeading("Private chat", x, y + 14, w);
+    y += textWrapped("The Family organizer can share a local model. Members sign in to the local app and enter their code from Plan & settings. Private messages use no hosted credits.", x, y, 13, t.fg_dim, w) + t.GAP;
+    if (chosen.len != 0) y += textWrapped(t.z("Local model: {s}", .{chosen}), x, y, 13, t.fg, w) + t.GAP;
+    if (state.private_managed) return y + textWrapped("Managed by the host environment.", x, y, 13, t.fg_dim, w);
+    var controls = AccountButtons{ .x = x, .y = y, .width = w };
+    if (appAction(&controls, "Find local models", t.blue, family and !state.busy and state.host_connected, .tonal))
+        _ = requestWeb(store, .list_models, state.page, "", "");
+    if (chosen.len != 0 and appAction(&controls, "Turn off", t.red, !state.busy, .tonal))
+        _ = requestWeb(store, .family_model, state.page, "", "");
+    y = controls.y + t.BTN_MD + t.GAP;
+    if (state.choice_count > 0) {
+        y += textWrapped("Choose a model you trust. Its local server can read or log messages.", x, y, 13, t.fg_dim, w) + t.GAP;
+        const use = t.btnW("Use", t.BTN_SM);
+        for (state.choices[0..state.choice_count]) |*choice| {
+            const name = choice.str();
+            t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+            y += 7;
+            const h = textWrapped(name, x, y, 13, t.fg, @max(1, w - use - t.GAP));
+            if (t.buttonSolid(.{ .x = x + w - use, .y = y, .width = use, .height = t.BTN_SM }, "Use", t.blue, family and !state.busy and !std.mem.eql(u8, chosen, name)))
+                _ = requestWeb(store, .family_model, state.page, name, "");
+            y += @max(h, t.BTN_SM) + 7;
+        }
     }
     return y;
 }
@@ -2388,7 +2415,7 @@ fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
     if (appAction(&actions, "Refresh", t.fg_dim, !state.busy and !refresh, .tonal)) _ = requestWeb(store, .read, if (changed) 0 else state.page, "", "");
     y = @max(y, actions.y + t.BTN_MD + t.GAP);
     if (ready and state.model_len != 0) {
-        y += textWrapped(if (state.host_connected) "Agent Garrett is connected. Chat uses the host's AI allowance and credits." else "Sign in to Agent Garrett on the host to enable chat for everyone.", x, y, 13, if (state.host_connected) t.fg else t.orange, w) + t.GAP;
+        y += textWrapped(if (state.host_connected) "Agent Garrett is connected. Regular chat uses the host's AI allowance and credits." else "Sign in to Agent Garrett on the host to enable chat for everyone.", x, y, 13, if (state.host_connected) t.fg else t.orange, w) + t.GAP;
     }
     const labels = [_][:0]const u8{ "Logins", "Registration", "Host" };
     var nx = x;
@@ -2414,7 +2441,7 @@ fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
     return switch (ui.web_page) {
         .logins => drawWebLogins(store, &state, x, y, w),
         .registration => drawWebRegistration(store, &state, x, y, w),
-        .connection => drawWebConnection(&state, x, y, w),
+        .connection => drawWebConnection(store, &state, x, y, w),
     };
 }
 

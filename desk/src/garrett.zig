@@ -97,6 +97,7 @@ pub fn Text(comptime n: usize) type {
 /// reported", never zero.
 pub const Account = struct {
     known: bool = false,
+    family_organizer: bool = false,
     member: bool = false,
     active: bool = false,
     agent_active: bool = false,
@@ -129,6 +130,7 @@ pub const Account = struct {
 
     const Wire = struct {
         known: bool = false,
+        family_organizer: bool = false,
         member: bool = false,
         active: bool = false,
         agent_active: bool = false,
@@ -164,6 +166,7 @@ pub const Account = struct {
         defer p.deinit();
         const w = p.value;
         var a: Account = .{ .known = w.known, .member = w.member, .active = w.active, .agent_active = w.agent_active, .cancel = w.cancel, .access_until = w.access_until, .day_on = w.day_on, .day_used = w.day_used, .day_limit = w.day_limit, .day_remaining = w.day_remaining, .month_on = w.month_on, .month_limit = w.month_limit, .month_used = w.month_used, .month_remaining = w.month_remaining, .wallet = w.wallet, .pack_credits = w.pack_credits, .pack_cents = w.pack_cents, .agent_cents = w.agent_cents, .max_cents = w.max_cents };
+        a.family_organizer = w.family_organizer;
         a.plan.set(w.plan);
         a.plan_name.set(w.plan_name);
         a.agent_name.set(w.agent_name);

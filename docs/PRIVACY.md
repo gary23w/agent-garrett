@@ -9,6 +9,16 @@ These choices are available starting in Agent Garrett 1.1.57. **The desktop app 
 | Desktop chat, tasks and swarms | The hosted model and, depending on the work, websites, connected accounts and other services | The profile can hold history, tool results, memory, files, images and logs. | Local tools, files and automation |
 | Web chat opened in the app | Your hosted web chat and its services | The service keeps the chat. A local copy can also exist. | A reply continues the hosted conversation |
 
+## Share a local model with your family
+
+Starting in 1.1.58, the Family organizer can choose an installed Ollama model in **Settings → App → Host → Find local models**. Keep Desk and the model server running. The organizer can stop sharing with **Turn off**. A host configured with `GARRETT_FAMILY_MODEL` uses that setting until the host administrator changes it.
+
+Sign in to the local web app on a trusted network. Choose **Private chat** and enter your own connection code from **Plan & settings**. Keep the code private. You can revoke it from your Garrett account. Use a protected connection when accessing the host from another device.
+
+Garrett checks membership online. The check omits the text and the raw connection code. The host receives the conversation and sends it to the selected local model. The host operator and model server can read or log messages. Use a host and model you trust.
+
+This chat keeps its history in the open dialog. **Close & clear** discards that history. Garrett creates no saved conversation and uses no hosted AI credits for these messages. If the model is unavailable, the request fails without switching to hosted AI. Regular chat and the private chat command below are separate features.
+
 ## Use local text chat
 
 Run a model server you trust on this computer first. It must accept non-streaming requests at `http://127.0.0.1:PORT/v1/chat/completions` without a key. Garrett does not install, select or download a model for you. Replace the example port and model identifier with yours.

@@ -13,6 +13,37 @@ const badReq = http.badReq;
 const notFound = http.notFound;
 const serverErr = http.serverErr;
 
+const family = @import("../family_chat.zig");
+const local_models = @import("../config/local_models.zig");
+
+fn familyOptions(app: *App, a: std.mem.Allocator) ![]const []const u8 {
+    const list = try local_models.installedAt(app, a, family.portNumber);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (list.installed) |name| {
+        if (!@import("../private_chat.zig").validModel(name)) continue;
+        try out.append(a, name);
+        if (out.items.len == 12) break;
+    }
+    return out.items;
+}
+
+pub fn webFamily(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const admin = requireAdmin(app, req, res) orelse return;
+    if (!http.directLocal(req) or http.sessionToken(req) != null or app.auth.hostId() != admin.id) return http.unauth(res);
+    if (family.managed()) return badReq(res, "The host manages the private model.");
+    const body = (req.json(struct { model: []const u8 }) catch null) orelse return badReq(res, "Select a local model.");
+    if (body.model.len != 0) {
+        if (!@import("../private_chat.zig").validModel(body.model)) return badReq(res, "Invalid local model.");
+        if (!@import("../config/garrett_account.zig").allowFamilyChat(app, admin.id, admin.id, "")) return badReq(res, "Sign in with the Family organizer account.");
+        const choices = try familyOptions(app, res.arena);
+        for (choices) |name| {
+            if (std.mem.eql(u8, name, body.model)) break;
+        } else return badReq(res, "Choose an installed model.");
+    }
+    try app.cfg.setFamilyModel(body.model);
+    try res.json(.{ .ok = true }, .{});
+}
+
 /// Desk reads one page and the host's sign-in status. No personal credentials
 /// or account details are needed for the login list.
 pub fn webApp(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -34,6 +65,9 @@ pub fn webApp(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         .page = page.page,
         .hosted_model = model,
         .host_connected = hosted.chatHost(app) != null,
+        .private_model = family.modelName(app, res.arena),
+        .private_managed = family.managed(),
+        .installed = if (std.mem.eql(u8, q.get("models") orelse "", "1") and !family.managed()) try familyOptions(app, res.arena) else &[_][]const u8{},
         .open_registration = http.registrationOpen(app, req),
         .managed = app.open_registration,
     }, .{});

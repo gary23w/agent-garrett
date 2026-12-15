@@ -4,7 +4,7 @@ const std = @import("std");
 const net = @import("netcli.zig");
 
 pub const capacity = 12;
-pub const Action = enum { read, create, suspend_login, restore_login, allow, close };
+pub const Action = enum { read, create, suspend_login, restore_login, allow, close, list_models, family_model };
 
 pub const Request = struct {
     port: u16,
@@ -17,7 +17,8 @@ pub const Request = struct {
     pub fn prepare(r: *Request, email: []const u8, password: []const u8) !void {
         var w = std.Io.Writer.fixed(&r.buf);
         switch (r.action) {
-            .read => {},
+            .read, .list_models => {},
+            .family_model => try std.json.Stringify.value(.{ .model = email }, .{}, &w),
             .create => {
                 if (password.len < 8 or password.len > 200 or email.len > 254) return error.InvalidLogin;
                 try std.json.Stringify.value(.{ .email = email, .password = password }, .{}, &w);
@@ -49,7 +50,26 @@ pub const Login = struct {
     }
 };
 
+const Model = struct {
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *Model, name: []const u8) !void {
+        if (name.len > self.buf.len) return error.InvalidModel;
+        self.len = name.len;
+        @memcpy(self.buf[0..self.len], name);
+    }
+
+    pub fn str(self: *const Model) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const State = struct {
+    private_model: Model = .{},
+    private_managed: bool = false,
+    choices: [12]Model = @splat(.{}),
+    choice_count: usize = 0,
     port: u16 = 0,
     ready: bool = false,
     busy: bool = false,
@@ -79,6 +99,9 @@ pub const State = struct {
             managed: bool,
             host_connected: bool = false,
             hosted_model: []const u8,
+            private_model: []const u8 = "",
+            private_managed: bool = false,
+            installed: []const []const u8 = &.{},
             users: []const struct { id: u64, email: []const u8, banned: bool, admin: bool },
         };
         const parsed = try std.json.parseFromSlice(Wire, gpa, json, .{ .ignore_unknown_fields = true });
@@ -92,6 +115,10 @@ pub const State = struct {
         s.registration = v.open_registration;
         s.managed = v.managed;
         s.host_connected = v.host_connected;
+        try s.private_model.set(v.private_model);
+        s.private_managed = v.private_managed;
+        s.choice_count = @min(s.choices.len, v.installed.len);
+        for (v.installed[0..s.choice_count], 0..) |name, i| try s.choices[i].set(name);
         s.model_len = v.hosted_model.len;
         @memcpy(s.model[0..s.model_len], v.hosted_model);
         for (v.users, 0..) |u, i| {
@@ -109,12 +136,13 @@ const denied = "Sign in with the local administrator account to manage app login
 pub fn run(io: std.Io, gpa: std.mem.Allocator, token: []const u8, r: *Request) State {
     if (token.len == 0) return State.failure(r.port, denied);
     var result: State = .{ .port = r.port, .size = r.size };
-    if (r.action != .read) {
+    if (r.action != .read and r.action != .list_models) {
         const target: net.WebChange = switch (r.action) {
             .create => .create,
             .suspend_login, .restore_login => .moderate,
             .allow, .close => .registration,
-            .read => unreachable,
+            .family_model => .family_model,
+            .read, .list_models => unreachable,
         };
         const response = net.webChange(io, gpa, r.port, token, target, r.buf[0..r.len]) orelse
             return State.failure(r.port, "Could not confirm the change. Refresh before trying again.");
@@ -126,24 +154,40 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, token: []const u8, r: *Request) S
             .create => if (std.mem.indexOf(u8, response.body, "already has an account") != null)
                 "That email already has a login."
             else if (response.status == 400) "Check the email and password, then try again." else "Could not save this login.",
+            .family_model => "Check your organizer sign-in and that this model is still installed.",
             else => "The server declined the change. Review the current settings.",
         } else switch (r.action) {
+            .family_model => "Private chat settings updated. Reload the local app to see the change.",
             .create => "Login created. Share the email and password with this person privately.",
             .suspend_login => "Login suspended. Sessions ended and active swarms paused.",
             .restore_login => "Login restored. The user can sign in again.",
             .allow => "Registration is open on this computer until you close it or the server stops.",
             .close => "Registration closed. Existing logins still work.",
-            .read => unreachable,
+            .read, .list_models => unreachable,
         };
     }
-    const response = net.webLogins(io, gpa, r.port, token, r.page, r.size) orelse
+    const response = net.webLogins(io, gpa, r.port, token, r.page, r.size, r.action == .list_models) orelse
         return State.failure(r.port, if (r.action == .read) "Local server unavailable. Check the connection and refresh." else "Could not reload logins. Refresh before trying again.");
     defer gpa.free(response.body);
     if (response.status == 401 or response.status == 403) return State.failure(r.port, denied);
     if (response.status == 404) return State.failure(r.port, "This local server needs an update. Restart with the latest Agent Garrett build.");
     if (response.status != 200) return State.failure(r.port, "Could not load logins. Try Refresh.");
     result.decode(gpa, response.body) catch return State.failure(r.port, "Could not read login details. Try Refresh.");
+    if (r.action == .list_models and result.choice_count == 0) result.message = "No local models found. Start Ollama with a downloaded model on this computer, then try again.";
     return result;
+}
+
+test "Family model picker retains only local choices and serializes turning it off" {
+    var s: State = .{ .size = 1 };
+    try s.decode(std.testing.allocator,
+        \\{"page":0,"total":0,"open_registration":false,"managed":false,"hosted_model":"hosted","users":[],"private_model":"local:8b","installed":["local:8b","other"]}
+    );
+    try std.testing.expectEqualStrings("local:8b", s.private_model.str());
+    try std.testing.expectEqual(@as(usize, 2), s.choice_count);
+    try std.testing.expectEqualStrings("other", s.choices[1].str());
+    var req: Request = .{ .action = .family_model, .port = 8788, .page = 0, .size = 1 };
+    try req.prepare("", "");
+    try std.testing.expectEqualStrings("{\"model\":\"\"}", req.buf[0..req.len]);
 }
 
 test "Web App credentials round trip without truncation and are wiped" {

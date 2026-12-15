@@ -26,6 +26,7 @@ const FRESH_S: i64 = 60;
 pub const Account = struct {
     ok: bool = false,
     plan: []const u8 = "",
+    family_organizer: bool = false,
     plan_name: []const u8 = "",
     member: bool = false,
     active: bool = false,
@@ -94,6 +95,7 @@ pub fn flatten(v: std.json.Value) Account {
     var a: Account = .{ .ok = true };
     a.plan = str(billing, "plan");
     a.active = flag(billing, "active");
+    a.family_organizer = a.active and std.mem.eql(u8, a.plan, "family") and std.mem.eql(u8, str(billing, "family_role"), "organizer");
     a.agent_active = flag(billing, "agent_active");
     a.chat_active = flag(billing, "chat_active");
     a.access_until = int(billing, "access_until", 0);
@@ -151,6 +153,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), signed_i
     try http.jstr(gpa, out, a.plan);
     try out.appendSlice(gpa, ",\"plan_name\":");
     try http.jstr(gpa, out, a.plan_name);
+    try out.print(gpa, ",\"family_organizer\":{}", .{a.family_organizer});
     try out.print(gpa, ",\"member\":{},\"active\":{},\"agent_active\":{},\"chat_active\":{},\"email\":", .{ a.member, a.active, a.agent_active, a.chat_active });
     try http.jstr(gpa, out, a.email);
     try out.appendSlice(gpa, ",\"workspace\":");
@@ -241,6 +244,65 @@ fn lastStanding(io: std.Io, uid: u64, fresh_only: bool) ?bool {
     if (last_uid != uid) return null;
     if (fresh_only and (kept_len == 0 or kept_uid != uid or nowS(io) - kept_at >= FRESH_S)) return null;
     return last_member;
+}
+
+// A Family local chat can run only while the signed-in host has a current
+// subscription. Membership checks never include the prompt or the raw code.
+fn familyAllowed(billing: std.json.Value, owner: bool, code: []const u8, stamp: i64) bool {
+    if (!flag(billing, "active")) return false;
+    if (owner and std.mem.eql(u8, str(billing, "plan"), "admin")) return true;
+    if (!std.mem.eql(u8, str(billing, "plan"), "family") or !std.mem.eql(u8, str(billing, "family_role"), "organizer") or int(billing, "access_until", 0) <= stamp) return false;
+    if (owner) return true;
+    if (code.len != 32) return false;
+    const digests = obj(billing, "local_digests");
+    if (digests != .array or digests.array.items.len > 9) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(code, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    for (digests.array.items) |saved| {
+        if (saved == .string and saved.string.len == hex.len and std.crypto.timing_safe.eql([64]u8, hex, saved.string[0..64].*)) return true;
+    }
+    return false;
+}
+
+test "Family host authorization never treats a sponsored member as an organizer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const code = "7" ** 32;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(code, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    for ([_][]const u8{ "member", "organizer" }, 0..) |role, i| {
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .billing = .{
+            .plan = "family",
+            .active = true,
+            .family_role = role,
+            .access_until = 100,
+            .local_digests = .{hex[0..]},
+        } }, .{});
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const billing = obj(body, "billing");
+        try t.expectEqual(i == 1, flatten(body).family_organizer);
+        try t.expectEqual(i == 1, familyAllowed(billing, true, "", 99));
+        try t.expectEqual(i == 1, familyAllowed(billing, false, code, 99));
+        try t.expect(!familyAllowed(billing, false, "8" ** 32, 99));
+        try t.expect(!familyAllowed(billing, false, code, 100));
+    }
+}
+
+pub fn allowFamilyChat(app: *App, host: u64, uid: u64, code: []const u8) bool {
+    const gen = garrett_seal.generation();
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const creds = garrett_oauth.credsFor(app, host, a) orelse return false;
+    const ctx: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = creds.mcp_url, .token = creds.token };
+    const raw = garrett.rpc(ctx, "tools/call", "{\"name\":\"garrett_account\",\"arguments\":{}}") orelse return false;
+    defer app.gpa.free(raw);
+    const value = structured(a, raw) orelse return false;
+    return gen == garrett_seal.generation() and familyAllowed(obj(value, "billing"), host == uid, code, nowS(app.io));
 }
 
 pub fn standing(app: *App, uid: u64) Standing {
@@ -437,7 +499,7 @@ pub fn billingLink(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const is_plan = std.mem.eql(u8, b.intent, "plan");
     if (!is_plan and !std.mem.eql(u8, b.intent, "credits") and !std.mem.eql(u8, b.intent, "manage")) return http.badReq(res, "intent is credits, plan or manage");
     var plan_ok = false;
-    for ([_][]const u8{ "chat", "agent", "security", "max" }) |p| {
+    for ([_][]const u8{ "chat", "agent", "security", "max", "family" }) |p| {
         if (std.mem.eql(u8, b.plan, p)) plan_ok = true;
     }
     if (is_plan and !plan_ok) return http.badReq(res, "choose a plan");

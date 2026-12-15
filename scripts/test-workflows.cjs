@@ -23,6 +23,9 @@ let dir, server, browser, origin, env;
 
 // Keep OAuth and hosted inference inside this disposable test environment.
 const modelCalls = [];
+const privateCalls = [], accountCalls = [];
+const familyCode = randomUUID().replaceAll('-', '');
+let familyEnabled = false, familyConnected = false;
 const clockQuestion = 'Calendar date?';
 const clockCalls = [];
 const testAccess = 'gto_' + 'ab'.repeat(32);
@@ -38,9 +41,27 @@ const service = require('node:http').createServer(async (req, res) => {
     access_token: testAccess, refresh_token: 'gtr_' + 'cd'.repeat(32), expires_in: 3600,
   });
   if (req.url === '/revoke') return json({ ok: true });
+  if (req.url === '/api/tags') return json({models:[{name:'test:8b'},{name:'example:cloud'}]});
+  if (!req.headers.authorization && req.url === '/v1/chat/completions') {
+    const input = JSON.parse(body);
+    privateCalls.push(input);
+    if (input.messages.at(-1).content === 'unavailable') {
+      res.statusCode = 503;
+      return json({error:'unavailable'});
+    }
+    return json({choices:[{message:{role:'assistant',content:'Local reply <img src="outside">'}}]});
+  }
   if (req.headers.authorization !== 'Bearer ' + testAccess) {
     res.statusCode = 401;
     return json({ error: 'Unexpected test identity' });
+  }
+  if (familyEnabled && req.url === '/mcp') {
+    accountCalls.push(body);
+    const { id, params } = JSON.parse(body);
+    if (params?.name === 'garrett_account') return json({jsonrpc:'2.0',id,result:{structuredContent:{billing:{
+      active:true, plan:'family', family_role:'organizer', access_until:Math.floor(Date.now()/1000)+600,
+      local_digests:familyConnected ? [require('node:crypto').createHash('sha256').update(familyCode).digest('hex')] : [],
+    }}}});
   }
   if (req.url === '/v1/models') return json({
     data: [{ id: 'cyber-general-1', context_window: 131072, max_output_tokens: 4096 }],
@@ -104,6 +125,7 @@ before(async () => {
   const provider = 'http://127.0.0.1:' + service.address().port;
   env.NL_GARRETT_OAUTH_ISSUER = provider;
   env.NL_GARRETT_MCP_URL = provider + '/mcp';
+  env.GARRETT_FAMILY_PORT = String(service.address().port);
   server = spawn(exe, ['--server-only'], { cwd: dir, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   let log = '';
   server.stderr.on('data', chunk => { log = (log + chunk).slice(-1800); });
@@ -307,7 +329,8 @@ test('sign-in opens only chat and ignores old browser configuration', async t =>
   });
   await Promise.all([page.waitForResponse('**/chat/convs'), login(page)]);
   await page.waitForSelector('#input');
-  assert.deepEqual([...new Set(requests)].sort(), ['/api/v1/auth/login', '/api/v1/auth/me', '/api/v1/chat/convs']);
+  assert.deepEqual([...new Set(requests)].sort(), ['/api/v1/auth/login', '/api/v1/auth/me', '/api/v1/chat/convs', '/api/v1/chat/private']);
+  assert.equal(await page.isVisible('#privateChat'), false);
   assert.equal(await page.locator('[data-tab], #serverStatus, #chatModel, #cfChip, #rolePanels, #hostedDetails').count(), 0);
   assert.equal(await page.locator('#transcript :is(svg, img, button, a)').count(), 0);
   assert.equal(await page.textContent('#transcript h1'), 'What would you like to make?');
@@ -2131,6 +2154,64 @@ test('host clock is shared by tool calls and review without saving a false date 
   const saved = await (await page.request.get(origin + '/api/v1/chat/convs/' + id)).text();
   assert.match(saved, /The entry is dated/);
   assert.doesNotMatch(saved, /which is a future date|Host date and time at turn start/);
+});
+
+test('Family private chat checks each turn, never falls back and leaves no regular history', async t => {
+  familyEnabled = familyConnected = true;
+  t.after(() => { familyEnabled = familyConnected = false; });
+  const page = await openConsole(t, 375, 740, true);
+  const { desktop, api } = await connectTestHost(t);
+  const models = (await (await desktop.request.get(api+'admin/web?models=1')).json()).installed;
+  assert.deepEqual(models, ['test:8b']);
+  const set = model => desktop.request.post(api+'admin/web/family',{data:{model}});
+  assert.equal((await set('example:cloud')).status(),400);
+  assert.equal((await set('not-installed')).status(),400);
+  assert.equal((await set('test:8b')).status(),200);
+  assert.equal((await (await desktop.request.get(api+'admin/web')).json()).private_model,'test:8b');
+  const user = {email:'private-chat@example.invalid', password:randomUUID()};
+  assert.equal((await desktop.request.post(api + 'admin/users',{data:user})).status(), 201);
+  await login(page, user.email, user.password);
+  const count = modelCalls.length;
+  await page.fill('#input','Keep this ordinary draft');
+  await page.click('#privateChat');
+  const dialog = page.locator('#privateDialog');
+  const code = dialog.locator('input'), prompt = dialog.locator('textarea');
+  assert.ok(await dialog.evaluate(d => d.scrollWidth === d.clientWidth));
+  const send = async (text, status) => {
+    await prompt.fill(text);
+    const [res] = await Promise.all([page.waitForResponse('**/chat/private'),dialog.getByText('Send',{exact:true}).click()]);
+    assert.equal(res.status(), status);
+    await dialog.locator('button[type=submit]:enabled').waitFor();
+  };
+  await code.fill('0'.repeat(32));
+  await send('Secret question',403);
+  assert.equal(privateCalls.length,0);
+  await code.fill(familyCode);
+  await send('Secret question',200);
+  await send('Another question',200);
+  assert.equal(privateCalls[1].model,'test:8b');
+  assert.deepEqual(privateCalls[1].messages.map(m=>m.role),['user','assistant','user']);
+  assert.equal(await dialog.locator('img').count(),0);
+  assert.match(await dialog.textContent(),/Local reply/);
+  await send('unavailable',503);
+  familyConnected = false;
+  await send('revoked',403);
+  assert.equal(privateCalls.length,3);
+  assert.equal(modelCalls.length,count);
+  assert.ok(accountCalls.length>=5);
+  assert.ok(!accountCalls.some(call=>call.includes('Secret question')||call.includes(familyCode)));
+  assert.ok(!JSON.stringify(privateCalls).includes(familyCode));
+  await dialog.getByText('Close & clear').click();
+  await dialog.waitFor({state:'detached'});
+  assert.equal(await page.inputValue('#input'),'Keep this ordinary draft');
+  assert.equal((await (await page.request.get(api+'chat/convs')).json()).convs.length,0);
+  await page.click('#privateChat');
+  assert.equal(await code.inputValue(),'');
+  assert.equal(await dialog.locator('[role=log]').textContent(),'');
+  assert.equal((await page.request.post(api+'admin/web/family',{data:{model:''}})).status(),401);
+  assert.equal((await set('')).status(),200);
+  assert.equal((await (await desktop.request.get(api+'admin/web')).json()).private_model,'');
+  assert.ok(!/Secret question/.test(await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage]))));
 });
 
 test('a local member chats through the signed-in Desk host with separate history', async t => {
