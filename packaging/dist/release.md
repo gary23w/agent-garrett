@@ -39,7 +39,7 @@ For an icon in Applications, run `brew install --cask gary23w/tap/agent-garrett-
 
 ### Linux
 
-**[Set up a signed Linux repository](https://github.com/gary23w/agent-garrett-linux#install)** for updates through APT, DNF, Zypper, pacman or Flatpak. The repositories support x86-64 and ARM64. Repository updates may arrive later than the direct downloads below. The Arch package is called `agent-garrett-bin`. For standalone downloads, use the table below.
+**[Set up a signed Linux repository](https://github.com/gary23w/agent-garrett-linux#install)** for updates through APT, DNF, Zypper, pacman or Flatpak. The repositories support x86-64 and ARM64. If you installed from the old GitHub Pages feed, [change the repository address once](https://github.com/gary23w/agent-garrett-linux#update-an-existing-installation) to receive 1.1.57 and future updates. The Arch package is called `agent-garrett-bin`. For standalone downloads, use the table below.
 
 Use a desktop with OpenGL and X11 or XWayland. The packages in the table require glibc 2.35 or newer, except for Flatpak. The separate x86-64 portable ZIPs require glibc 2.39 or newer. Flatpak supplies its own runtime. Pick the package for your distribution and CPU.
 
@@ -62,7 +62,7 @@ For the [AM catalog](https://github.com/ivan-hc/AM), run `am -i agent-garrett` o
 
 For Nix with flakes enabled, run `nix profile install 'github:gary23w/agent-garrett?dir=packaging/dist/templates/nix'`.
 
-For Flatpak updates, open the [publisher’s Flatpak reference](https://gary23w.github.io/agent-garrett-linux/agent-garrett.flatpakref) or follow the [install and migration instructions](https://github.com/gary23w/agent-garrett-linux#flatpak). To install a standalone Flatpak, run `flatpak install --user ./file.flatpak` with its actual filename. Launch with `flatpak run io.github.gary23w.AgentGarrett`. This sandbox has a separate profile and limited access to host files and tools.
+For Flatpak updates, open the [publisher’s Flatpak reference](https://linux.garrettstimpson.ca/agent-garrett.flatpakref) or follow the [install and migration instructions](https://github.com/gary23w/agent-garrett-linux#flatpak). To install a standalone Flatpak, run `flatpak install --user ./file.flatpak` with its actual filename. Launch with `flatpak run io.github.gary23w.AgentGarrett`. This sandbox has a separate profile and limited access to host files and tools.
 
 ### iPhone, iPad, Android and ChromeOS
 

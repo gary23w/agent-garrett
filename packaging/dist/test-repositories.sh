@@ -2,7 +2,7 @@
 # Use clean, disposable distribution containers, never a developer's machine.
 set -euo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "$(id -u)" = 0 ] || exit 2
-url=https://gary23w.github.io/agent-garrett-linux
+url=https://linux.garrettstimpson.ca
 get_verified() {
   curl --retry 3 --proto '=https' --proto-redir '=https' -fsSL "$url/$1" -o "$1"
   echo "$2  $1" | sha256sum -c -
@@ -19,7 +19,7 @@ if command -v pacman >/dev/null; then
 
 [agent-garrett]
 SigLevel = Required
-Server = https://gary23w.github.io/agent-garrett-linux/arch/$arch
+Server = https://linux.garrettstimpson.ca/arch/$arch
 REPO
   pacman -Syu --noconfirm
   pacman -Si agent-garrett/agent-garrett-bin
@@ -29,7 +29,7 @@ elif command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -qy --no-install-recommends ca-certificates curl python3
-  get_verified agent-garrett.sources 27d36c04631d556760a220de5bd76ef31e19a2b096bf1085a1750a34ebc57cc9
+  get_verified agent-garrett.sources e4cfc1c5988ce1acdc252cb5fd43c4e789ed18e7509db850ab565607cd65a4ae
   install -m 0644 agent-garrett.sources /etc/apt/sources.list.d/agent-garrett.sources
   apt-get update -o APT::Update::Error-Mode=any
   apt-cache policy agent-garrett
@@ -47,7 +47,7 @@ else
     install_cmd=(dnf -y install agent-garrett)
     remove_cmd=(dnf -y remove agent-garrett)
   fi
-  get_verified agent-garrett.repo 3dc1c4cba3eb52cd245f98939cc73d65cff21790838c4c12763f2efd0fdbb563
+  get_verified agent-garrett.repo fb2bfc957457b40dbdbbdda569d5a8dae5471f152f4c6e425f7610954d379ddb
   get_verified agent-garrett-linux.asc 526d046a6a3aeaa0b941f50b76fa3112274544527edeb7a701f6b1054ad435c3
   rpm --import agent-garrett-linux.asc
   install -m 0644 agent-garrett.repo "$repo"
