@@ -29,11 +29,6 @@ pub const ServerConfig = struct {
     gpa: std.mem.Allocator,
     data: []const u8,
 
-    // Optional, explicitly chosen local Family model. This never changes
-    // the model used for normal chat, agent tasks or background jobs.
-    family_buf: [128]u8 = undefined,
-    family_len: usize = 0,
-
     // Three roles, mirroring the per-user trio: coding is the fallback for the other two, exactly as
     // ModelTrio.pick already resolves them. An admin who wants one model for everything simply leaves
     // thinking and prompting empty — the same shape a user's own settings take.
@@ -78,21 +73,6 @@ pub const ServerConfig = struct {
         browser: []const u8 = "", // "" | "chrome" | "edge" | "chromium"; blank = Edge-first default order
         clef: bool = true, // clef mode for a turn whose client did not choose
     };
-
-    pub fn familyModel(self: *ServerConfig, a: std.mem.Allocator) ![]const u8 {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        return a.dupe(u8, self.family_buf[0..self.family_len]);
-    }
-
-    pub fn setFamilyModel(self: *ServerConfig, name: []const u8) !void {
-        if (name.len != 0 and !@import("../private_chat.zig").validModel(name)) return error.InvalidModel;
-        self.mu.lockUncancelable(self.io);
-        self.family_len = name.len;
-        @memcpy(self.family_buf[0..name.len], name);
-        self.mu.unlock(self.io);
-        try self.save();
-    }
 
     /// The server's clef mode default. Read on every chat turn that did not choose for itself.
     pub fn clef(self: *ServerConfig) bool {
@@ -239,16 +219,15 @@ pub const ServerConfig = struct {
         var pb: [700]u8 = undefined;
         const p = self.path(&pb) orelse return;
         self.mu.lockUncancelable(self.io);
-        var body_buf: [(MODEL_MAX + BASE_MAX) * 3 + BROWSER_MAX + 448]u8 = undefined;
+        var body_buf: [(MODEL_MAX + BASE_MAX) * 3 + BROWSER_MAX + 256]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "{{\"default_model\":\"{s}\",\"default_base_url\":\"{s}\"," ++
             "\"think_model\":\"{s}\",\"think_base_url\":\"{s}\"," ++
             "\"prompt_model\":\"{s}\",\"prompt_base_url\":\"{s}\"," ++
-            "\"browser\":\"{s}\",\"clef\":{},\"family_model\":\"{s}\"}}\n", .{
+            "\"browser\":\"{s}\",\"clef\":{}}}\n", .{
             self.model_buf[0..self.model_len],               self.base_buf[0..self.base_len],
             self.think_model_buf[0..self.think_model_len],   self.think_base_buf[0..self.think_base_len],
             self.prompt_model_buf[0..self.prompt_model_len], self.prompt_base_buf[0..self.prompt_base_len],
             self.browser_buf[0..self.browser_len],           self.clef_on,
-            self.family_buf[0..self.family_len],
         }) catch {
             self.mu.unlock(self.io);
             return;
@@ -274,7 +253,6 @@ pub const ServerConfig = struct {
                     prompt_base_url: []const u8 = "",
                     browser: []const u8 = "",
                     clef: ?bool = null,
-                    family_model: []const u8 = "",
                 };
                 if (std.json.parseFromSlice(P, self.gpa, data, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
@@ -283,10 +261,6 @@ pub const ServerConfig = struct {
                     const clef_v = v.clef orelse envSeed(environ.get("NL_CLEF"));
                     self.mu.lockUncancelable(self.io);
                     self.clef_on = clef_v;
-                    if (@import("../private_chat.zig").validModel(v.family_model)) {
-                        self.family_len = v.family_model.len;
-                        @memcpy(self.family_buf[0..self.family_len], v.family_model);
-                    }
                     self.mu.unlock(self.io);
                     self.applyBrowser(v.browser); // populate + publish before setAll's save() captures the full config
                     self.setAll(v.default_model, v.default_base_url, v.think_model, v.think_base_url, v.prompt_model, v.prompt_base_url) catch {};

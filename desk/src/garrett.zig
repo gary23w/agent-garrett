@@ -97,7 +97,6 @@ pub fn Text(comptime n: usize) type {
 /// reported", never zero.
 pub const Account = struct {
     known: bool = false,
-    family_organizer: bool = false,
     member: bool = false,
     active: bool = false,
     agent_active: bool = false,
@@ -130,7 +129,6 @@ pub const Account = struct {
 
     const Wire = struct {
         known: bool = false,
-        family_organizer: bool = false,
         member: bool = false,
         active: bool = false,
         agent_active: bool = false,
@@ -166,7 +164,6 @@ pub const Account = struct {
         defer p.deinit();
         const w = p.value;
         var a: Account = .{ .known = w.known, .member = w.member, .active = w.active, .agent_active = w.agent_active, .cancel = w.cancel, .access_until = w.access_until, .day_on = w.day_on, .day_used = w.day_used, .day_limit = w.day_limit, .day_remaining = w.day_remaining, .month_on = w.month_on, .month_limit = w.month_limit, .month_used = w.month_used, .month_remaining = w.month_remaining, .wallet = w.wallet, .pack_credits = w.pack_credits, .pack_cents = w.pack_cents, .agent_cents = w.agent_cents, .max_cents = w.max_cents };
-        a.family_organizer = w.family_organizer;
         a.plan.set(w.plan);
         a.plan_name.set(w.plan_name);
         a.agent_name.set(w.agent_name);
@@ -188,6 +185,10 @@ pub const Account = struct {
         if (a.day_on and a.day_remaining == 0) return false;
         if (a.month_on and a.month_remaining == 0) return false;
         return true;
+    }
+
+    pub fn isFamily(a: *const Account) bool {
+        return a.active and std.mem.eql(u8, a.plan.str(), "family");
     }
 
     pub fn planLabel(a: *const Account) []const u8 {
@@ -871,4 +872,17 @@ test "money prints cents as dollars" {
     try std.testing.expectEqualStrings("$35.00", money(&b, 3500));
     try std.testing.expectEqualStrings("$5.05", money(&b, 505));
     try std.testing.expectEqualStrings("", money(&b, 0));
+}
+
+test "Family shows the balance for this sign-in, including a spent allowance" {
+    var a = Account.parse(std.testing.allocator,
+        \\{"known":true,"active":true,"agent_active":true,"plan":"family","plan_name":"Family","month_on":true,"month_limit":2000,"month_remaining":23,"wallet":0}
+    );
+    try std.testing.expect(a.isFamily() and a.canSpend());
+    try std.testing.expectEqualStrings("Family", a.planLabel());
+    try std.testing.expectEqual(@as(i64, 23), a.usage().?.left);
+    a.month_remaining = 0;
+    try std.testing.expect(!a.canSpend());
+    a.active = false;
+    try std.testing.expect(!a.isFamily());
 }

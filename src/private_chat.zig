@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const max_line = 8192;
 const max_text = 64 * 1024;
 const max_messages = 32;
-pub const Message = struct { role: []const u8, content: []const u8 };
+const Message = struct { role: []const u8, content: []const u8 };
 
 const Options = struct {
     port: u16,
@@ -96,28 +96,6 @@ const Session = struct {
         return copy;
     }
 };
-
-/// Text-only local web sessions have no shared history, tools, remote fallback,
-/// or persistence. The caller owns both the HTTP body and response arena.
-pub fn validModel(name: []const u8) bool {
-    return Options.parse(&.{ "--port", "11434", "--model", name }) != null;
-}
-
-pub fn askLocal(a: Allocator, io: Io, model: []const u8, port: u16, history: []const Message, prompt: []const u8) ![]const u8 {
-    if (port == 0 or !validModel(model)) return error.Unavailable;
-    if (prompt.len == 0 or prompt.len > max_line or history.len % 2 != 0 or history.len > max_messages - 2) return error.ContextFull;
-    var session: Session = .{};
-    // History is borrowed from the current request. Session.ask adds only this
-    // request's prompt and reply, both owned by the caller's short-lived arena.
-    for (history, 0..) |m, i| {
-        if (!std.mem.eql(u8, m.role, if (i % 2 == 0) "user" else "assistant") or m.content.len == 0) return error.InvalidHistory;
-        if (m.content.len > max_text - session.bytes) return error.ContextFull;
-        session.items[i] = m;
-        session.bytes += m.content.len;
-        session.count += 1;
-    }
-    return session.ask(a, io, .{ .model = model, .port = port }, prompt);
-}
 
 fn write(io: Io, data: []const u8) void {
     Io.File.stdout().writeStreamingAll(io, data) catch {};

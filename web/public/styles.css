@@ -481,27 +481,6 @@ label, .label {
 .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 
 .chat-back { display: none; }
-#privateChat[hidden], #privateDialog [hidden] { display: none; }
-#privateChat { margin-inline-start: auto; flex-shrink: 0; }
-#privateDialog {
-  margin: auto; width: min(620px, 96vw); height: min(680px, 92dvh);
-  background: var(--surface); color: var(--text); border: 1px solid var(--border);
-  padding: clamp(12px, 3vw, 24px); font: inherit; border-radius: 10px;
-}
-#privateDialog::backdrop { background: rgb(0 0 0 / .38); }
-#privateDialog[open] { display: flex; flex-direction: column; gap: 12px; }
-#privateDialog :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#privateDialog :is(p,label,footer) { margin: 0; color: var(--text-secondary); font-size: calc(var(--fs-small) * var(--text-scale)); line-height: 1.5; }
-#privateDialog [role=log] { flex: 1; min-height: 46px; overflow: auto; overscroll-behavior: contain; }
-#privateDialog [role=log] div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; padding: 10px 0; }
-#privateDialog [role=log] strong { display: block; font-size: .9em; margin-bottom: 4px; }
-#privateDialog form { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 12px; }
-#privateDialog :is(input,textarea) {
-  display: block; width: 100%; padding: 10px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--text); border-radius: 6px; font: inherit; resize: none;
-}
-#privateDialog input { margin-top: 5px; }
-@media (pointer: coarse) { #privateDialog :is(input,textarea) { font-size: 16px; } }
 .workspace-heading .icon-btn:disabled { opacity: .38; cursor: default; background: transparent; }
 .workspace-message.error .host-activity { color: var(--danger); }
 

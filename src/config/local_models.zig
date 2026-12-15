@@ -42,13 +42,7 @@ pub fn list(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         }
     } else |_| {}
 
-    const result = try installedAt(app, res.arena, port);
-    try writeOut(res, result.reachable, port, result.installed);
-}
-
-const Installed = struct { reachable: bool, installed: []const []const u8 };
-
-pub fn installedAt(app: *App, arena: std.mem.Allocator, port: u16) !Installed {
+    const arena = res.arena;
     var names: std.ArrayList([]const u8) = .empty;
     var reachable = false;
 
@@ -67,7 +61,8 @@ pub fn installedAt(app: *App, arena: std.mem.Allocator, port: u16) !Installed {
             const parsed = std.json.parseFromSlice(Tags, arena, resp.body, .{ .ignore_unknown_fields = true }) catch {
                 // Something answered on the port but it is not Ollama. Reachable, nothing installed —
                 // more honest than claiming a parse error the user can do nothing about.
-                return .{ .reachable = true, .installed = names.items };
+                try writeOut(res, true, port, names.items);
+                return;
             };
             for (parsed.value.models) |m| {
                 if (m.name.len != 0) try names.append(arena, m.name);
@@ -77,7 +72,7 @@ pub fn installedAt(app: *App, arena: std.mem.Allocator, port: u16) !Installed {
         else => reachable = false,
     }
 
-    return .{ .reachable = reachable, .installed = names.items };
+    try writeOut(res, reachable, port, names.items);
 }
 
 fn writeOut(res: *httpz.Response, reachable: bool, port: u16, installed: []const []const u8) !void {

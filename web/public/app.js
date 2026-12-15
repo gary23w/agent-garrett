@@ -322,85 +322,6 @@ else window.addEventListener('storage', e => {
   if (e.key === 'garrett.sessionNotice' && e.newValue) otherSession(e.newValue.split(':')[0]);
 });
 
-// This dialog never reads or updates the normal conversation, drafts or files.
-function showPrivateChat(owner) {
-  if (!S.me || el('privateDialog')) return;
-  const account = S.me, history = [];
-  const dialog = document.createElement('dialog');
-  dialog.id = 'privateDialog';
-  dialog.setAttribute('aria-labelledby', 'privateTitle');
-  dialog.innerHTML = `
-    <header><strong id="privateTitle">Private chat</strong>
-      <button type="button" class="btn btn-sm btn-ghost">Close &amp; clear</button>
-    </header>
-    <p>Only the local model on this host receives your messages. Use a trusted host and network. The host can see the conversation. Garrett verifies access online and saves no chat history here.</p>
-    <div role="log" aria-label="Local conversation" tabindex="0"></div>
-    <form autocomplete="off">
-      ${owner ? '' : '<label>Family connection code<input type="password" required minlength="32" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="From Plan &amp; settings"></label>'}
-      <textarea aria-label="Private message" placeholder="Message the local model" required rows="2" maxlength="8192" autocomplete="off" spellcheck="false"></textarea>
-      <footer><span role="status"></span><button type="submit" class="btn btn-solid btn-sm">Send</button></footer>
-    </form>`;
-  const form = dialog.querySelector('form'), code = form.querySelector('input'), input = form.querySelector('textarea');
-  const log = dialog.querySelector('[role=log]'), status = form.querySelector('[role=status]'), send = form.querySelector('button');
-  function add(role, content) {
-    const line = document.createElement('div');
-    const label = document.createElement('strong');
-    label.textContent = role === 'user' ? 'You' : 'Local model';
-    line.append(label, document.createTextNode(content));
-    log.appendChild(line);
-    log.scrollTop = log.scrollHeight;
-    history.push({role, content});
-  }
-  function clear() {
-    form.reset();
-    history.length = 0;
-    log.replaceChildren();
-    dialog.remove();
-    window.removeEventListener('pagehide', clear);
-  }
-  dialog.querySelector('header button').onclick = () => dialog.close();
-  dialog.addEventListener('close', clear, {once:true});
-  window.addEventListener('pagehide', clear, {once:true});
-  input.onkeydown = e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      form.requestSubmit();
-    }
-  };
-  form.onsubmit = async e => {
-    e.preventDefault();
-    const text = input.value.trim();
-    if (!text || send.disabled || account !== S.me) return;
-    if (new TextEncoder().encode(text).length > 8192) {
-      status.textContent = 'Shorten your message.';
-      return;
-    }
-    send.disabled = input.readOnly = true;
-    if (code) code.readOnly = true;
-    status.textContent = 'Waiting for the local model…';
-    try {
-      const data = await jpost('/api/v1/chat/private', {code:code?.value.trim() || '',text,history}, 190000);
-      if (!dialog.open || !dialog.isConnected || S.me !== account) return;
-      if (!data.ok || typeof data.reply !== 'string') throw new Error();
-      add('user', text);
-      add('assistant', data.reply);
-      if (code) code.parentElement.hidden = true;
-      input.value = '';
-      status.textContent = history.length >= 32 ? 'Close and start a new private chat to continue.' : '';
-    } catch (err) {
-      if (code && err.status === 403) code.parentElement.hidden = false;
-      status.textContent = err.status ? err.message : 'No reply. Check the local host and try again.';
-    } finally {
-      send.disabled = input.readOnly = history.length >= 32;
-      if (code) code.readOnly = false;
-      if (dialog.open && dialog.isConnected) input.focus();
-    }
-  };
-  el('app').append(dialog);
-  dialog.showModal();
-  (code || input).focus();
-}
-
 async function signOut() {
   const account = S.me;
   const actions = [el('outBtn'), el('auRetryOut'), el('auLogin'), el('auReg')].filter(Boolean);
@@ -422,7 +343,6 @@ async function signOut() {
 }
 
 function onSignedOut(reason) {
-  el('privateDialog')?.close();
   sessionCheck++;
   retryLogoutId = reason === 'unconfirmed' ? (S.me?.id ?? expiredSession?.account.id ?? retryLogoutId) : null;
   expiredSession = reason === 'expired' && S.me?.id != null && S.me.email
@@ -679,12 +599,6 @@ function enterApp(user, fromLogin = false) {
   el('themeBtn').addEventListener('click', cycleTheme);
   el('outBtn').addEventListener('click', signOut);
   renderChat(el('view'));
-  jget('/api/v1/chat/private').then(info => {
-    const entry = el('privateChat');
-    if (S.me !== user || !entry || info.available !== true) return;
-    entry.hidden = false;
-    entry.onclick = () => showPrivateChat(info.owner === true);
-  }).catch(() => {}); // A host without private chat still offers regular chat.
   if (fromLogin && matchMedia('(pointer: fine)').matches) el('input').focus({ preventScroll: true });
 }
 
@@ -728,7 +642,6 @@ function renderChat(host) {
             <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
           </button>
           <div class="workspace-title" id="convTitle">New chat</div>
-          <button class="btn btn-ghost btn-sm" type="button" id="privateChat" aria-haspopup="dialog" hidden>Private chat</button>
           <button class="icon-btn" id="delConv" title="Delete conversation" aria-label="Delete conversation" disabled>
             <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>
           </button>

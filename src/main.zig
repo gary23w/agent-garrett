@@ -25,7 +25,6 @@ const control_writer = @import("worker/control/writer.zig");
 const chat_tools = @import("worker/chat/tools.zig");
 const browser_ext_api = @import("worker/browser/ext_api.zig");
 const chat_service = @import("worker/chat/service.zig");
-const family_chat = @import("family_chat.zig");
 const sched = @import("worker/sched.zig");
 const metrics = @import("worker/metrics.zig");
 const rate = @import("worker/rate.zig");
@@ -84,7 +83,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.58";
+const VERSION = "1.1.59";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -707,7 +706,6 @@ pub fn main(init: std.process.Init) !void {
 
     cf_tunnel.configure(init.environ_map, cli_port);
     sentinel_local.configure(init.environ_map);
-    family_chat.configure(init.environ_map);
 
     var app = App{ .membership_gate = true, .serve_port = serve_port, .gpa = gpa, .io = io, .auth = &auth, .sup = &sup, .audit = &audit, .login_guard = &login_guard, .vault = &vault, .data = paths.data, .server_key = sup.server_key, .open_registration = open_reg, .cf_account_id = cf_account, .workers_ai_token = wai_token, .retention_days = retention_days, .production = production, .recipes = recipe_registry, .plugs = plug_registry, .ledger = &ledger, .keys = &api_keys, .cf_oauth_client_id = init.environ_map.get("NL_CF_OAUTH_CLIENT_ID") orelse cf_oauth.DEFAULT_CLIENT_ID, .cf_oauth_scopes = init.environ_map.get("NL_CF_OAUTH_SCOPES") orelse http.CF_OAUTH_SCOPES_DEFAULT, .cf_oauth_redirect = cf_oauth_redirect, .cf_oauth_blocked = cf_oauth_blocked, .cf_oauth_auth_url = init.environ_map.get("NL_CF_OAUTH_AUTH_URL") orelse "https://dash.cloudflare.com/oauth2/auth", .cf_oauth_token_url = init.environ_map.get("NL_CF_OAUTH_TOKEN_URL") orelse "https://dash.cloudflare.com/oauth2/token", .cf_oauth_accounts_url = init.environ_map.get("NL_CF_OAUTH_ACCOUNTS_URL") orelse "https://api.cloudflare.com/client/v4/accounts", .garrett_oauth_issuer = init.environ_map.get("NL_GARRETT_OAUTH_ISSUER") orelse garrett_oauth.ISSUER, .garrett_mcp_url = init.environ_map.get("NL_GARRETT_MCP_URL") orelse garrett_oauth.RESOURCE, .garrett_plan_preview = init.environ_map.get("NL_GARRETT_PLAN_PREVIEW") orelse "", .garrett_oauth_redirect = (std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/api/v1/oauth/garrett/callback", .{serve_port}) catch "http://127.0.0.1:8787/api/v1/oauth/garrett/callback"), .cfg = &server_cfg };
     // SCHEDULED TASKS run on their own background thread (the second one beside Supervisor.bgLoop, same ~5s
@@ -912,8 +910,6 @@ pub fn main(init: std.process.Init) !void {
     // to the local-host daemon, and the extension is attached HERE. These let those processes reach it.
     router.post("/api/v1/browser/ext/live", browser_ext_api.live, .{});
     router.post("/api/v1/browser/ext/relay", browser_ext_api.relay, .{});
-    router.get("/api/v1/chat/private", family_chat.status, .{});
-    router.post("/api/v1/chat/private", family_chat.ask, .{});
     router.get("/api/v1/chat/convs", chat_service.listConvs, .{});
     router.get("/api/v1/chat/convs/:id", chat_service.getConv, .{});
     // What a conversation has BUILT. The desk browses the build tree straight off disk; a browser
@@ -937,7 +933,6 @@ pub fn main(init: std.process.Init) !void {
     router.post("/api/v1/billing/checkout", billing_seam.billingCheckout, .{});
     router.get("/api/v1/admin/users", admin_service.adminUsers, .{});
     router.get("/api/v1/admin/web", admin_service.webApp, .{});
-    router.post("/api/v1/admin/web/family", admin_service.webFamily, .{});
     router.post("/api/v1/admin/web/registration", admin_service.webRegistration, .{});
     router.get("/api/v1/admin/recipes", admin_service.adminRecipes, .{});
     router.post("/api/v1/admin/users/:uid/recipes/:name", admin_service.adminSetRecipeGrant, .{});
@@ -2098,7 +2093,6 @@ const ROUTE_MODS = [_]struct { alias: []const u8, src: []const u8 }{
     .{ .alias = "tail_fanout", .src = @embedFile("worker/control/fanout.zig") },
     .{ .alias = "control_writer", .src = @embedFile("worker/control/writer.zig") },
     .{ .alias = "chat_tools", .src = @embedFile("worker/chat/tools.zig") },
-    .{ .alias = "family_chat", .src = @embedFile("family_chat.zig") },
     .{ .alias = "chat_service", .src = @embedFile("worker/chat/service.zig") },
     .{ .alias = "sched", .src = @embedFile("worker/sched.zig") },
     .{ .alias = "metrics", .src = @embedFile("worker/metrics.zig") },

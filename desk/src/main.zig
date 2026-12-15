@@ -2342,7 +2342,7 @@ fn drawWebRegistration(store: *Store, state: *const webapp.State, x: f32, top: f
     return access.y + t.BTN_MD;
 }
 
-fn drawWebConnection(store: *Store, state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
+fn drawWebConnection(state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
     var y = appHeading("Chat host", x, top, w);
     y += textWrapped("Keep Desk running while people use the browser. The host provides the model. Each person can choose their own theme.", x, y, 13, t.fg_dim, w) + 16;
     const hosted = state.model_len != 0;
@@ -2361,33 +2361,6 @@ fn drawWebConnection(store: *Store, state: *const webapp.State, x: f32, top: f32
         if (stacked) y += t.textH(13) + 5;
         const dx = if (stacked) 0 else inset;
         y += textWrapped(value, x + dx, y, 13, t.fg, w - dx) + 10;
-    }
-    const acct = accountSnap(store);
-    const family = acct.active and (acct.family_organizer or std.mem.eql(u8, acct.plan.str(), "admin"));
-    const chosen = state.private_model.str();
-    if (!family and chosen.len == 0) return y;
-    y = appHeading("Private chat", x, y + 14, w);
-    y += textWrapped("The Family organizer can share a local model. Members sign in to the local app and enter their code from Plan & settings. Private messages use no hosted credits.", x, y, 13, t.fg_dim, w) + t.GAP;
-    if (chosen.len != 0) y += textWrapped(t.z("Local model: {s}", .{chosen}), x, y, 13, t.fg, w) + t.GAP;
-    if (state.private_managed) return y + textWrapped("Managed by the host environment.", x, y, 13, t.fg_dim, w);
-    var controls = AccountButtons{ .x = x, .y = y, .width = w };
-    if (appAction(&controls, "Find local models", t.blue, family and !state.busy and state.host_connected, .tonal))
-        _ = requestWeb(store, .list_models, state.page, "", "");
-    if (chosen.len != 0 and appAction(&controls, "Turn off", t.red, !state.busy, .tonal))
-        _ = requestWeb(store, .family_model, state.page, "", "");
-    y = controls.y + t.BTN_MD + t.GAP;
-    if (state.choice_count > 0) {
-        y += textWrapped("Choose a model you trust. Its local server can read or log messages.", x, y, 13, t.fg_dim, w) + t.GAP;
-        const use = t.btnW("Use", t.BTN_SM);
-        for (state.choices[0..state.choice_count]) |*choice| {
-            const name = choice.str();
-            t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
-            y += 7;
-            const h = textWrapped(name, x, y, 13, t.fg, @max(1, w - use - t.GAP));
-            if (t.buttonSolid(.{ .x = x + w - use, .y = y, .width = use, .height = t.BTN_SM }, "Use", t.blue, family and !state.busy and !std.mem.eql(u8, chosen, name)))
-                _ = requestWeb(store, .family_model, state.page, name, "");
-            y += @max(h, t.BTN_SM) + 7;
-        }
     }
     return y;
 }
@@ -2415,7 +2388,7 @@ fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
     if (appAction(&actions, "Refresh", t.fg_dim, !state.busy and !refresh, .tonal)) _ = requestWeb(store, .read, if (changed) 0 else state.page, "", "");
     y = @max(y, actions.y + t.BTN_MD + t.GAP);
     if (ready and state.model_len != 0) {
-        y += textWrapped(if (state.host_connected) "Agent Garrett is connected. Regular chat uses the host's AI allowance and credits." else "Sign in to Agent Garrett on the host to enable chat for everyone.", x, y, 13, if (state.host_connected) t.fg else t.orange, w) + t.GAP;
+        y += textWrapped(if (state.host_connected) "Agent Garrett is connected. Chat uses the host's AI allowance and credits." else "Sign in to Agent Garrett on the host to enable chat for everyone.", x, y, 13, if (state.host_connected) t.fg else t.orange, w) + t.GAP;
     }
     const labels = [_][:0]const u8{ "Logins", "Registration", "Host" };
     var nx = x;
@@ -2441,7 +2414,7 @@ fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
     return switch (ui.web_page) {
         .logins => drawWebLogins(store, &state, x, y, w),
         .registration => drawWebRegistration(store, &state, x, y, w),
-        .connection => drawWebConnection(store, &state, x, y, w),
+        .connection => drawWebConnection(&state, x, y, w),
     };
 }
 
@@ -4306,7 +4279,9 @@ fn drawMembership(store: *Store, body: t.Rect, name: []const u8) void {
     }
     if (a.known) y = helpPara(if (a.active) t.z("Your plan: {s}.", .{a.planLabel()}) else "Your account has no active plan.", x, y, colw) + t.GAP;
     var actions = AccountButtons{ .x = x, .y = y, .width = colw };
-    if (a.known and a.active and a.max_name.len > 0) {
+    if (a.isFamily()) {
+        if (actions.button("Family settings", "Family", t.blue)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.dashboard ++ "#billing-panel"));
+    } else if (a.known and a.active and a.max_name.len > 0) {
         if (actions.button(t.z("Move to {s}", .{a.max_name.str()}), "Upgrade", t.green))
             store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
     } else if (actions.button("See plans", "Plans", t.green)) {
@@ -4330,6 +4305,7 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     }
     if (a.email.len > 0) y = helpPara(t.z("{s}{s}{s}", .{ a.email.str(), if (a.workspace.len > 0) "  -  workspace: " else "", a.workspace.str() }), x, y, colw);
     y = helpPara(if (!a.active) "No active plan." else if (a.cancel) t.z("Plan: {s} (ends at the close of this period)", .{a.planLabel()}) else t.z("Plan: {s}", .{a.planLabel()}), x, y, colw);
+    if (a.isFamily()) y = helpPara("Your Family plan includes your own AI credits and removal profile. Each person signs in to Garrett on their own device or in a separate computer user account.", x, y, colw);
     // An allowance is shown only where a plan is there to spend it: with no active plan the service may still
     // report the last plan's counts (1000 credits, 993 left), which read as credits the account can use.
     if (a.active and a.day_on) y = helpPara(if (a.day_limit < 0 or a.day_remaining < 0) t.z("Hosted model requests today: {d} used", .{a.day_used}) else t.z("Hosted model requests today: {d} of {d} used, {d} left", .{ a.day_used, a.day_limit, a.day_remaining }), x, y, colw);
@@ -4374,13 +4350,15 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     }
     if (!a.active) {
         if (actions.button("See plans", "Plans", t.green)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
-    } else if (!a.member and a.max_name.len > 0) {
+    } else if (!a.isFamily() and !a.member and a.max_name.len > 0) {
         var pb: [32]u8 = undefined;
         const price = garrett_setup.money(&pb, a.max_cents);
         const up = if (price.len > 0) t.z("Move to {s} (CAD {s} a month)", .{ a.max_name.str(), price }) else t.z("Move to {s}", .{a.max_name.str()});
         if (actions.button(up, "Upgrade", t.green)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
     }
-    if (actions.button("Manage billing", "Billing", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "manage", ""));
+    if (a.isFamily()) {
+        if (actions.button("Family settings", "Family", t.blue)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.dashboard ++ "#billing-panel"));
+    } else if (actions.button("Manage billing", "Billing", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "manage", ""));
     if (actions.button("Refresh", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
     y = actions.y + t.BTN_MD + t.GAP * 2;
 

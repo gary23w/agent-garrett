@@ -15,21 +15,20 @@ const nap = @import("nap.zig");
 
 pub const Resp = httpc.Resp;
 
-pub const WebChange = enum { create, moderate, registration, family_model };
+pub const WebChange = enum { create, moderate, registration };
 
 pub fn webChange(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, change: WebChange, body: []const u8) ?Resp {
     const path: []const u8 = switch (change) {
         .create => "/api/v1/admin/users",
         .moderate => "/api/v1/admin/users/moderate",
         .registration => "/api/v1/admin/web/registration",
-        .family_model => "/api/v1/admin/web/family",
     };
     return httpReq(io, gpa, "POST", port, path, token, body, 12);
 }
 
-pub fn webLogins(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, page: usize, size: usize, models: bool) ?Resp {
+pub fn webLogins(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, page: usize, size: usize) ?Resp {
     var buf: [96]u8 = undefined;
-    const path = std.fmt.bufPrint(&buf, "/api/v1/admin/web?page={d}&size={d}&models={d}", .{ page, size, @intFromBool(models) }) catch return null;
+    const path = std.fmt.bufPrint(&buf, "/api/v1/admin/web?page={d}&size={d}", .{ page, size }) catch return null;
     return httpReq(io, gpa, "GET", port, path, token, null, 5);
 }
 

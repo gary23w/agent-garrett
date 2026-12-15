@@ -9,15 +9,13 @@ These choices are available starting in Agent Garrett 1.1.57. **The desktop app 
 | Desktop chat, tasks and swarms | The hosted model and, depending on the work, websites, connected accounts and other services | The profile can hold history, tool results, memory, files, images and logs. | Local tools, files and automation |
 | Web chat opened in the app | Your hosted web chat and its services | The service keeps the chat. A local copy can also exist. | A reply continues the hosted conversation |
 
-## Share a local model with your family
+## Family accounts
 
-Starting in 1.1.58, the Family organizer can choose an installed Ollama model in **Settings → App → Host → Find local models**. Keep Desk and the model server running. The organizer can stop sharing with **Turn off**. A host configured with `GARRETT_FAMILY_MODEL` uses that setting until the host administrator changes it.
+One subscription covers the organizer and up to nine other people. Each member signs in with their own verified Garrett account, gets 2,000 hosted AI credits each month and controls their own removal profile and permissions. The organizer manages invitations and billing. Family membership gives no access to another person's chats, files, credits or removal cases.
 
-Sign in to the local web app on a trusted network. Choose **Private chat** and enter your own connection code from **Plan & settings**. Keep the code private. You can revoke it from your Garrett account. Use a protected connection when accessing the host from another device.
+Use your own device or a separate operating system user account on a shared computer. Install Garrett and sign in as yourself. Your local profile stays on that device. Each installation of the browser app uses its signed-in desktop account. A local browser login on another person's installation uses that host's credits and does not create a separate Family account.
 
-Garrett checks membership online. The check omits the text and the raw connection code. The host receives the conversation and sends it to the selected local model. The host operator and model server can read or log messages. Use a host and model you trust.
-
-This chat keeps its history in the open dialog. **Close & clear** discards that history. Garrett creates no saved conversation and uses no hosted AI credits for these messages. If the model is unavailable, the request fails without switching to hosted AI. Regular chat and the private chat command below are separate features.
+Regular chat sends requests to Garrett's hosted AI. No model or shared computer is required. The optional command below is independent of Family.
 
 ## Use local text chat
 
