@@ -5166,29 +5166,32 @@ pub const Chat = struct {
         if (idn > 0) self.cmdRenameConv(dd, idb[0..idn], title);
     }
 
+    fn deletionIncludes(id: []const u8, candidate: []const u8) bool {
+        return std.mem.eql(u8, candidate, id) or
+            (store_mod.branchConvParts(id) == null and std.mem.eql(u8, store_mod.branchConvRoot(candidate), id));
+    }
+
+    fn stopDeletedBackground(self: *Chat, id: []const u8) void {
+        if (self.runner().chatControl(self.io, self.gpa, id, "{\"op\":\"stop\"}")) |r| {
+            if (r.body.len > 0) self.gpa.free(r.body);
+        }
+        self.delegCancelFor(id);
+        _ = self.bgRemove(id); // last: id can point into this slot
+    }
+
     fn cmdDeleteConv(self: *Chat, dd: []const u8, id: []const u8) void {
         if (id.len == 0) return;
-        // DELETE STOPS FIRST, then removes: delete > stop chat > remove > land back (user directive).
-        // The old guard REFUSED to delete an active streaming chat; and a BACKGROUNDED conv's live server
-        // turn wasn't stopped at all — deleting left a zombie turn streaming into a removed tree. Now the
-        // active conv goes through the same routine as the Stop button (local stream abort + server
-        // control stop + cast display release), and a backgrounded conv gets the server control stop
-        // directly plus its background slot released; an idle conv ignores the op harmlessly.
-        {
-            var active_now = false;
-            {
-                self.store.lock();
-                defer self.store.unlock();
-                active_now = std.mem.eql(u8, self.store.conv_active[0..self.store.conv_active_len], id);
-            }
-            if (active_now) {
-                if (self.turn != .idle or self.sc_active) self.stopTurn(dd);
-            } else {
-                if (self.runner().chatControl(self.io, self.gpa, id, "{\"op\":\"stop\"}")) |r| {
-                    if (r.body.len > 0) self.gpa.free(r.body);
-                }
-                _ = self.bgRemove(id);
-            }
+        // The sidebar names the primary even when the user is inside a sub-chat. Stop
+        // the same set of conversations that the file and server deletions will remove.
+        self.store.lock();
+        const active = self.store.conv_active[0..self.store.conv_active_len];
+        const on_target = std.mem.eql(u8, active, id);
+        const leaving = deletionIncludes(id, active);
+        self.store.unlock();
+        if (leaving) self.stopTurn(dd);
+        if (!on_target) self.stopDeletedBackground(id);
+        for (&self.bg) |*b| {
+            if (b.conv_len != 0 and deletionIncludes(id, b.convStr())) self.stopDeletedBackground(b.convStr());
         }
         // the family view drops it NOW (NL_FAMILY_VIEW): a lingering tab could be selected and minted again over this
         // conversation's memory before the next poll says it is gone
@@ -5226,7 +5229,7 @@ pub const Chat = struct {
         {
             self.store.lock();
             defer self.store.unlock();
-            was_active = std.mem.eql(u8, self.store.conv_active[0..self.store.conv_active_len], id);
+            was_active = deletionIncludes(id, self.store.conv_active[0..self.store.conv_active_len]);
             if (was_active) {
                 self.store.conv_active_len = 0;
                 self.store.msg_count = 0;
@@ -5246,9 +5249,11 @@ pub const Chat = struct {
             {
                 self.store.lock();
                 defer self.store.unlock();
-                if (self.store.conv_count > 0) {
-                    nn = self.store.convs[0].id_len;
-                    @memcpy(nid[0..nn], self.store.convs[0].id[0..nn]);
+                for (self.store.convs[0..self.store.conv_count]) |*row| {
+                    if (deletionIncludes(id, row.idStr())) continue;
+                    nn = row.id_len;
+                    @memcpy(nid[0..nn], row.idStr());
+                    break;
                 }
             }
             if (nn > 0) self.cmdSelectConv(dd, nid[0..nn]) else self.syncBuildDir(dd); // deleted the LAST chat:
@@ -16959,6 +16964,10 @@ test "the family view guards sub-chat slots: a server member the conv mirror dro
     chat.cmdDeleteConv(dd, "c42__s1");
     try std.testing.expect(!store.familyHas("c42__s1"));
     try std.testing.expectEqual(@as(u32, 2), store.family_gen -% gen);
+    try std.testing.expectEqualStrings("c42__s2", store.conv_active[0..store.conv_active_len]);
+    chat.cmdDeleteConv(dd, "c42__s2");
+    try std.testing.expectEqualStrings(root, store.conv_active[0..store.conv_active_len]);
+    try Io.Dir.cwd().access(io, dd ++ "/.veil-desk/chats/c42.jsonl", .{});
 }
 
 /// TEST ONLY. The app's server as the send path meets it, answered by request line: the send POST with `send`, the
@@ -17043,6 +17052,57 @@ const SendStandin = struct {
         sv.server.deinit(sv.io);
     }
 };
+
+test "deleting a main chat exits its active sub-chat and stops only that family's turns" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = ".veil-desk/chats/";
+    try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "c42.jsonl", "c42__s1.jsonl", "c42__s1.hist", "c42__s2.jsonl", "c420.jsonl" }) |name| {
+        var path: [80]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, dir ++ "{s}", .{name}), .data = "{\"title\":\"example\"}\n" });
+    }
+    var sv: SendStandin = undefined;
+    try sv.start(io, "");
+    defer sv.stop();
+    const store = try gpa.create(Store);
+    defer gpa.destroy(store);
+    store.* = .{};
+    const n = try tmp.dir.realPath(io, &store.settings.data_dir);
+    store.settings.data_dir_len = @intCast(n);
+    store.settings.port = sv.port;
+    store.settings.narrator = false;
+    const chat = try gpa.create(Chat);
+    defer gpa.destroy(chat);
+    chat.* = .{ .io = io, .gpa = gpa, .store = store };
+    const dd = store.settings.dataDir();
+    const active = "c42__s1";
+    testScreenConv(chat, active);
+    @memcpy(chat.sc_conv[0..active.len], active);
+    chat.sc_conv_len = active.len;
+    chat.setServerActive(true);
+    chat.setBusy(true);
+    store.chat_loop = true;
+    chat.bgAdd("c42", 1);
+    chat.bgAdd("c42__s2", 2);
+    chat.bgAdd("c420__s2", 3);
+
+    chat.cmdDeleteConv(dd, "c42");
+    try std.testing.expectEqualStrings("c420", store.conv_active[0..store.conv_active_len]);
+    try std.testing.expect(!store.chat_busy and !store.chat_server_turn and !store.chat_loop);
+    try std.testing.expect(!chat.bgHasConv("c42") and !chat.bgHasConv("c42__s2"));
+    try std.testing.expect(chat.bgHasConv("c420__s2"));
+    try std.testing.expectEqual(@as(u32, 3), sv.controls.load(.acquire));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, dir ++ "c42__s1.jsonl", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, dir ++ "c42__s1.hist", .{}));
+    try tmp.dir.access(io, dir ++ "c420.jsonl", .{});
+
+    chat.cmdDeleteConv(dd, "c420");
+    try std.testing.expect(!chat.bgHasConv("c420__s2"));
+    try std.testing.expect(store.conv_active_len == 0 and store.conv_count == 0 and store.msg_count == 0);
+}
 
 test "a send the server does not take is answered in the chat, never by a local engine: a 409 no turn will read, and a refusal" {
     const gpa = std.testing.allocator;
