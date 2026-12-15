@@ -1,6 +1,6 @@
 pkgname="agent-garrett-deb"
 gives="agent-garrett"
-pkgver="1.1.58"
+pkgver="1.1.59"
 pkgdesc="Desktop AI assistant for chat, scheduled tasks and local tools"
 arch=('amd64' 'arm64')
 url="https://github.com/gary23w/agent-garrett"
@@ -8,5 +8,5 @@ license=('MIT')
 maintainer=("Garrett Stimpson <info@garrettstimpson.ca>")
 source_amd64=("${url}/releases/download/v${pkgver}/${gives}_${pkgver}_amd64.deb")
 source_arm64=("${url}/releases/download/v${pkgver}/${gives}_${pkgver}_arm64.deb")
-sha256sums_amd64=("ba0ef4ece6457e462452e9eb6f0822538c7668339aa3839b3543a96ab668e14e")
-sha256sums_arm64=("90507ae0b98fb6b93c2c64a40ba292fe5b70d5014016e70936fdc8f0108dcab9")
+sha256sums_amd64=("4faa5ea37e52c308a5b9ed9a27f47cfeab84750311a48369514a98bcb22e0af1")
+sha256sums_arm64=("22c70fe11291779c625cc9349f8f6e952eb74ac58dcde56ca326f80f39a57704")

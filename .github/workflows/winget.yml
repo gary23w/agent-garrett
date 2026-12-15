@@ -64,7 +64,7 @@ jobs:
           if ($file.Count -ne 1) { throw 'Expected one installer' }
           $cpu = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
           $digest = (Get-FileHash -LiteralPath $file[0].FullName).Hash
-          if (!(Select-String -LiteralPath 'packaging/dist/checksums.txt' -Pattern "^$digest  Agent-Garrett-1[.]1[.]58-windows-$cpu-setup[.]exe$" -Quiet)) { throw 'Wrong installer' }
+          if (!(Select-String -LiteralPath 'packaging/dist/checksums.txt' -Pattern "^$digest  Agent-Garrett-1[.]1[.]59-windows-$cpu-setup[.]exe$" -Quiet)) { throw 'Wrong installer' }
       # Server editions can display a modal dialog on untrusted local manifests.
       # The separate installers.yml runs the native install, repair, launch
       # and removal checks unconditionally on both architectures.
@@ -78,7 +78,7 @@ jobs:
         if: inputs.install
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\AgentGarrett\garrett.exe"
-          python packaging/dist/smoke-managed.py $exe 1.1.58
+          python packaging/dist/smoke-managed.py $exe 1.1.59
           if ($LASTEXITCODE) { throw 'Launch failed' }
       - name: Remove using WinGet
         if: inputs.install
