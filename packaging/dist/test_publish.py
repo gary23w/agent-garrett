@@ -115,6 +115,39 @@ class TransactionTest(unittest.TestCase):
             self.run_gate()
         self.assertEqual(self.events[-1], ("rollback", OLD))
 
+    def test_mixed_edges_restart_the_streak_without_premature_rollback(self):
+        # Initial comparison, then a good edge followed by an old one.
+        self.client.heads_match = Mock(side_effect=[False, True, False, True, True, True])
+        self.run_gate()
+        self.assertEqual(self.client.heads_match.call_count, 6)
+        self.assertEqual(self.events, ["publish", ("deploy", NEW), ("verify", NEW)])
+
+    def test_flapping_indexes_cannot_reach_the_client_checks(self):
+        self.client.heads_match = Mock(side_effect=[False] + [True, True, False] * 4)
+        with self.assertRaisesRegex(RuntimeError, "propagate"):
+            self.run_gate()
+        self.assertEqual(self.events, ["publish", ("deploy", NEW), ("rollback", OLD)])
+
+    def test_temporary_edge_errors_are_retried(self):
+        busy = feeds.HTTPError(feeds.SITE, 503, "unavailable", {}, None)
+        self.client.heads_match = Mock(side_effect=[False, True, busy, TimeoutError(), True, True, True])
+        self.run_gate()
+        self.assertEqual(self.events[-1], ("verify", NEW))
+
+    def test_denied_response_is_fatal(self):
+        denied = feeds.HTTPError(feeds.SITE, 403, "denied", {}, None)
+        self.client.heads_match = Mock(side_effect=[False, denied])
+        with self.assertRaises(feeds.HTTPError):
+            self.run_gate()
+        self.assertEqual(self.events[-1], ("rollback", OLD))
+
+    def test_deployment_changed_during_propagation_is_left_alone(self):
+        with patch.object(feeds.time, "sleep", side_effect=lambda _: self.live.update(version="newer")):
+            with self.assertRaisesRegex(RuntimeError, "concurrently"):
+                self.run_gate()
+        self.assertEqual(self.events, ["publish", ("deploy", NEW)])
+        self.assertEqual(self.live["version"], "newer")
+
     def test_another_deployment_is_never_rolled_back(self):
         self.client.check = lambda _: self.live.update(version="someone else")
         with self.assertRaisesRegex(RuntimeError, "concurrently"):

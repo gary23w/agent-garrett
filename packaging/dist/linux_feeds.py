@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID
 from xml.etree import ElementTree
@@ -138,8 +139,12 @@ def current_version():
 
 def feed_heads():
     yield "apt/dists/stable/InRelease"
+    for arch in CPUS.values():
+        yield f"apt/dists/stable/main/binary-{arch}/Packages"
     yield "rpm/repodata/repomd.xml"
+    yield "rpm/repodata/repomd.xml.asc"
     yield "flatpak/summary"
+    yield "flatpak/summary.sig"
     for cpu in CPUS:
         yield f"arch/{cpu}/agent-garrett.db"
         yield f"flatpak/refs/heads/app/{APP_ID}/{cpu}/stable"
@@ -236,6 +241,27 @@ class LinuxFeeds:
     def heads_match(self):
         return all(public_file(name) == (self.site / name).read_bytes() for name in feed_heads())
 
+    def wait_for_indexes(self, candidate):
+        # Different requests can hit different edge versions during a rollout.
+        # A stale response resets the streak, it does not end the retry window.
+        matches = 0
+        for delay in (30,) + (15,) * 10:
+            time.sleep(delay)
+            require(self.active()["version"] == candidate, "Cloudflare changed during propagation")
+            try:
+                ready = self.heads_match()
+            except HTTPError as exc:
+                if exc.code not in (404, 408, 429, 500, 502, 503, 504):
+                    raise
+                ready = False
+            except (URLError, TimeoutError):
+                ready = False
+            matches = matches + 1 if ready else 0
+            print(f"Matching public feed indexes on {matches} of 3 consecutive checks", flush=True)
+            if matches == 3:
+                return
+        raise RuntimeError("The new feed indexes did not propagate consistently")
+
     def rollback(self, candidate, previous):
         active = self.active()["version"]
         if active == candidate:
@@ -268,11 +294,7 @@ class LinuxFeeds:
         try:
             if candidate:
                 self.activate(candidate)
-                for delay in (1, 2, 4, 8, 15, 30):
-                    if self.heads_match():
-                        break
-                    time.sleep(delay)
-                require(self.heads_match(), "The new feed indexes did not propagate")
+                self.wait_for_indexes(candidate)
             self.check("verify")
             final = self.active()
             require(final["version"] == (candidate or previous["version"]),
