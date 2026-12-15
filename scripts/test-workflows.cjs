@@ -298,7 +298,8 @@ test('sign-in opens only chat and ignores old browser configuration', async t =>
     localStorage.setItem('veil.settings', JSON.stringify({ api_key: 'obsolete', model: 'old', loop: 2 }));
     localStorage.setItem('veil.cfPending', '1');
   });
-  await page.reload();
+  // Finish loading the public palette before counting requests made by sign-in.
+  await Promise.all([page.waitForResponse(origin + '/api/v1/themes'), page.reload()]);
   const requests = [];
   page.on('request', r => {
     const path = new URL(r.url()).pathname;
@@ -1584,20 +1585,49 @@ test('an old install cache is replaced by the Garrett login and title', async t 
   const page = await browser.newPage({ serviceWorkers: 'allow' });
   t.after(() => page.close());
   page.setDefaultTimeout(8000);
-  await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-  await page.goto(origin + '/api/v1/health');
+  // Drop loopback connections to exercise the offline cache. Browser
+  // offline emulation can reject navigation before the service worker runs.
+  let disconnected = false;
+  const mirror = require('node:http').createServer(async (req, res) => {
+    if (disconnected) return req.socket.destroy();
+    try {
+      const url = new URL(req.url, origin);
+      if (url.origin !== origin || req.method !== 'GET') return res.writeHead(403).end();
+      const upstream = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+      const body = Buffer.from(await upstream.arrayBuffer());
+      res.writeHead(upstream.status, {
+        'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+    } catch {
+      res.writeHead(502).end();
+    }
+  });
+  mirror.listen(0, '127.0.0.1');
+  await once(mirror, 'listening');
+  const local = 'http://127.0.0.1:' + mirror.address().port;
+  t.after(async () => {
+    const closed = once(mirror, 'close');
+    mirror.close();
+    mirror.closeAllConnections();
+    await closed;
+  });
+  await page.route('**/*', route => new URL(route.request().url()).origin === local ? route.continue() : route.abort());
+  await page.goto(local + '/api/v1/health');
   if (!await page.evaluate(() => !!navigator.serviceWorker && !!window.caches)) return t.skip('No service worker support');
   await page.evaluate(async () => {
     const old = await caches.open('veil-shell-old');
     await old.put('/', new Response('<title>the veil</title>', { headers: { 'Content-Type': 'text/html' } }));
     await caches.open('unrelated-cache');
   });
-  await page.goto(origin);
+  await page.goto(local);
   await page.waitForSelector('#auEmail');
   await page.waitForFunction(async () => navigator.serviceWorker.controller && !(await caches.keys()).includes('veil-shell-old'));
   assert.ok((await page.evaluate(() => caches.keys())).includes('unrelated-cache'));
   assert.equal(await page.title(), 'Agent Garrett');
-  await page.context().setOffline(true);
+  disconnected = true;
+  await assert.rejects(fetch(local + '/api/v1/health', { signal: AbortSignal.timeout(2000) }));
   await page.reload();
   await page.waitForSelector('#auEmail');
   assert.equal(await page.title(), 'Agent Garrett');
