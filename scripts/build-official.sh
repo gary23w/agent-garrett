@@ -21,9 +21,9 @@
 #   Rust memory engine (neuron) likewise wants a per-target toolchain.
 #   The server cross-compiles to x86-64 and ARM64 on all three operating systems.
 #
-#   So: run this script ON each OS — or just push a v* tag and let
-#   .github/workflows/release.yml's windows/ubuntu/macos matrix run it — and
-#   each run drops its own full bundle into bin/. Together they are the release.
+#   Run this script on each OS. Once the packages are signed and both release
+#   drafts are staged, packaging/dist/publish.py promotes them and verifies
+#   all four Cloudflare Linux feeds. See packaging/dist/README.md.
 #
 #   sh scripts/build-official.sh              host bundle + every server target
 #   sh scripts/build-official.sh --host-only  skip the cross-compiled servers
