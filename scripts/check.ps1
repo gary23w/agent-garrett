@@ -602,11 +602,7 @@ $ok = (Confirm-Gate (Invoke-Gate "zig build server-only (-Dapp=false)" $zig ($bu
 $ok = (Confirm-Gate (Invoke-ZigTests "src suite" $repo $TimeoutSec "")) -and $ok
 $crossArgs = @("build", "test-compile", "-Dapp=false", "-Dtarget=x86_64-linux", "--cache-dir", $cache)
 $ok = (Confirm-Gate (Invoke-Gate "tests cross-compile (linux)" $zig $crossArgs $repo $TimeoutSec "" -StrictBuild)) -and $ok
-# The note here used to say the desk suite's net test "needs a live server on :8787" and to "treat
-# the earlier tests as the verdict" -- citing an item ledger 0006 had already CLOSED. 0062 corrected
-# that in the working notes and MISSED this copy, which is the worse of the two: it prints at the exact
-# moment the desk gate is red, when someone is deciding whether a hang is expected. It is not.
-$ok = (Confirm-Gate (Invoke-ZigTests "desk suite" (Join-Path $repo "desk") 300 "The desk suite is HERMETIC (ledger 0006): netcli early-returns without ../data/.desktop_key and every call is timeout-bounded, so a hang here is a REAL failure, not the known one. If a server happens to be running, that test casts a 1-minute mock swarm at it.")) -and $ok
+$ok = (Confirm-Gate (Invoke-ZigTests "desk suite" (Join-Path $repo "desk") 300 "The netcli test uses a private loopback listener. A running Garrett instance is unnecessary.")) -and $ok
 if ($Full) {
     $ok = (Confirm-Gate (Invoke-Gate "zig build default (GUI merged in)" $zig ($buildArgs + @("--prefix", $prefix)) $repo $TimeoutSec "" -StrictBuild)) -and $ok
 }

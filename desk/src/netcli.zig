@@ -469,41 +469,53 @@ pub fn delete(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, id: 
     return httpReq(io, gpa, "DELETE", port, path, token, null, 15);
 }
 
-test "netcli round-trips in-process against a running server (best-effort, skips if down)" {
-    // Requires: a veil server on :8787 + a valid key at ../data/.desktop_key. If either is missing this
-    // returns early (harmless). Proves the raw-socket client returns a bounded result and never hangs.
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+test "netcli round-trips fleet and cast against an isolated loopback server" {
+    // A running desktop can route even a mock cast to a real provider. Bind our
+    // own port and use a dummy bearer so this test never touches a user profile.
+    const Fixture = struct {
+        fn respond(io: Io, server: *Io.net.Server, post: bool) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var rbuf: [1024]u8 = undefined;
+            var reader = stream.reader(io, &rbuf);
+            const r = &reader.interface;
+            const line = try r.takeDelimiter('\n') orelse return error.EndOfStream;
+            try std.testing.expectEqualStrings(if (post) "POST /api/v1/cast HTTP/1.1\r" else "GET /api/v1/fleet HTTP/1.1\r", line);
+            var auth = false;
+            while (true) {
+                const header = try r.takeDelimiter('\n') orelse return error.EndOfStream;
+                if (std.mem.eql(u8, header, "\r")) break;
+                if (std.ascii.startsWithIgnoreCase(header, "authorization:")) {
+                    try std.testing.expectEqualStrings("Authorization: Bearer fixture-only\r", header);
+                    auth = true;
+                }
+            }
+            try std.testing.expectEqual(post, auth);
+            if (post) try std.testing.expectEqualStrings("{}", try r.take(2));
+            var wbuf: [128]u8 = undefined;
+            var writer = stream.writer(io, &wbuf);
+            try writer.interface.writeAll(if (post) "HTTP/1.1 201 Created\r\n" else "HTTP/1.1 200 OK\r\n");
+            try writer.interface.writeAll("Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+            try writer.interface.flush();
+        }
+    };
+
+    const gpa = std.testing.allocator;
+    var threaded = Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const raw = Io.Dir.cwd().readFileAlloc(io, "../data/.desktop_key", std.testing.allocator, .limited(256)) catch {
-        std.debug.print("\n[netcli test] no ../data/.desktop_key — start a server first; skipping\n", .{});
-        return;
-    };
-    defer std.testing.allocator.free(raw);
-    const key = std.mem.trim(u8, raw, " \r\n\t");
-
-    // GET /fleet — unauth; proves the client talks and returns (bounded by the timeout either way)
-    if (fleet(io, std.testing.allocator, 8787)) |fr| {
-        defer if (fr.body.len > 0) std.testing.allocator.free(fr.body);
-        std.debug.print("\n[netcli test] fleet status={d} body={s}\n", .{ fr.status, fr.body[0..@min(fr.body.len, 100)] });
-        try std.testing.expect(fr.status > 0);
-    } else {
-        std.debug.print("\n[netcli test] fleet: no response (server down/slow) — bounded, not a hang\n", .{});
-    }
-
-    // POST /cast — the exact door the chat uses; a mock provider keeps it instant and cheap
-    const body = "{\"provider\":\"mock\",\"model\":\"mock\",\"minutes\":1,\"api_key\":\"\",\"goal\":\"netcli in-process round-trip test\"}";
-    if (cast(io, std.testing.allocator, 8787, key, body)) |cr| {
-        defer if (cr.body.len > 0) std.testing.allocator.free(cr.body);
-        std.debug.print("[netcli test] CAST status={d} body={s}\n", .{ cr.status, cr.body[0..@min(cr.body.len, 160)] });
-        // A server that does not own ../data (another install on :8787, e.g. a user's running app) answers the repo's
-        // key 401/403, or drops the connection: the client still returned, bounded, which is all this test proves.
-        if (cr.status == 0 or cr.status == 401 or cr.status == 403) {
-            std.debug.print("[netcli test] CAST: the server on :8787 does not accept ../data's key - another install; skipping\n", .{});
-            return;
-        }
-        try std.testing.expect(cr.status == 200 or cr.status == 201);
-    } else {
-        std.debug.print("[netcli test] CAST: no response (server down/slow) — bounded, not a hang\n", .{});
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    try std.testing.expect(port != 0);
+    for ([_]bool{ false, true }) |post| {
+        var peer = try io.concurrent(Fixture.respond, .{ io, &server, post });
+        defer peer.cancel(io) catch {};
+        const response = (if (post) cast(io, gpa, port, "fixture-only", "{}") else fleet(io, gpa, port)) orelse return error.NoResponse;
+        defer gpa.free(response.body);
+        try peer.await(io);
+        try std.testing.expectEqual(@as(u16, if (post) 201 else 200), response.status);
+        try std.testing.expectEqualStrings("{}", response.body);
     }
 }
