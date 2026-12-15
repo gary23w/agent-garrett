@@ -87,7 +87,6 @@
   --radius-pill: 999px;
   --field-h:  34px;
   --topbar-h: 52px;
-  --navbar-h: 56px;   /* mobile bottom nav */
 
   color-scheme: light;
 }
@@ -265,21 +264,22 @@ label, .label {
 
 /* ============================================================ auth screen */
 .auth-wrap {
-  flex: 1;
-  display: grid;
-  place-items: center;
-  padding: var(--pad);
-  overflow-y: auto;
-  background: radial-gradient(ellipse at 50% 20%, var(--tonal), transparent 70%);
+  display: flex;
+  padding: clamp(18px, 5vw, 44px);
 }
-.auth-card {
-  width: 100%;
-  max-width: 380px;
-  padding: 26px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius-btn) + 8px);
-  box-shadow: 0 16px 44px color-mix(in srgb, var(--fg) 8%, transparent);
+.auth-content {
+  width: min(100%, 380px);
+  min-width: 0;
+  margin: auto;
+}
+.auth-content .auth-brand { margin-bottom: 26px; }
+.auth-content .field { margin-bottom: 16px; }
+.auth-content input, #auActions .btn { min-height: 42px; }
+#auActions { flex-wrap: wrap; margin-top: 22px; }
+#auActions .btn { flex: 1 1 auto; }
+#auResume, #auRetryOut { margin-top: 12px; white-space: normal; }
+@media (pointer: coarse) {
+  .auth-content input { font-size: max(16px, 1em); }
 }
 .auth-brand {
   font-size: calc(var(--fs-h1) * var(--text-scale));
@@ -288,10 +288,6 @@ label, .label {
   text-align: center;
   letter-spacing: -.01em;
 }
-.auth-tag { color: var(--text-secondary); text-align: center; margin: 4px 0 20px; }
-.auth-card .field { margin-bottom: 14px; }
-.auth-actions { display: flex; gap: 10px; margin-top: 20px; }
-.auth-actions .btn { flex: 1; }
 .auth-msg {
   margin-top: 14px; padding: 9px 11px; border-radius: var(--radius);
   font-size: calc(var(--fs-small) * var(--text-scale));
@@ -316,21 +312,14 @@ label, .label {
   color: var(--text); letter-spacing: -.02em;
 }
 .brand small { font-weight: 400; font-size: calc(var(--fs-micro) * var(--text-scale)); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
-
-.status-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 10px; border-radius: var(--radius-pill);
-  background: var(--surface);
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  color: var(--text-secondary);
+.brand { flex: 1; }
+.brand svg { flex: none; }
+#themeBtn {
+  max-width: 41%;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex: 0 0 auto; }
-.status-dot.on  { background: var(--success); }
-.status-dot.off { background: var(--danger); }
-/* Amber, not red: the veil server IS answering. Something between it and a model
-   is not, which is a different problem with a different fix. */
-.status-dot.warn { background: var(--warn); }
 
 .icon-btn {
   width: 38px; height: 38px;
@@ -341,28 +330,6 @@ label, .label {
 }
 .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
 .icon-btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-
-/* ============================================================ tab nav (desktop) */
-.tabbar {
-  flex: 0 0 auto;
-  display: flex;
-  gap: 4px;
-  padding: 0 var(--pad);
-  background: var(--surface-raised);
-  border-bottom: 1px solid var(--border);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.tabbar::-webkit-scrollbar { display: none; }
-.tab {
-  padding: 9px 14px;
-  font-size: calc(var(--fs-ui) * var(--text-scale));
-  color: var(--text-secondary);
-  border-bottom: 2px solid transparent;
-  white-space: nowrap;
-}
-.tab:hover { color: var(--text); }
-.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 
 /* ============================================================ view host */
 .view {
@@ -382,88 +349,8 @@ label, .label {
   font-size: calc(var(--fs-small) * var(--text-scale));
 }
 
-/* ============================================================ dashboard */
-.stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: var(--gap);
-  margin-bottom: var(--gap);
-}
-.stat {
-  padding: 14px;
-  background: var(--surface-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.stat b {
-  display: block;
-  font-size: calc(var(--fs-display) * var(--text-scale));
-  font-weight: 700;
-  line-height: 1.15;
-  font-variant-numeric: tabular-nums;
-}
-.stat span {
-  display: block; margin-top: 3px;
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  letter-spacing: .08em; text-transform: uppercase;
-  color: var(--text-muted);
-}
-.stat.good b { color: var(--success); }
-.stat.bad  b { color: var(--danger); }
-
-.section-head {
-  display: flex; align-items: center; justify-content: space-between; gap: var(--gap);
-  margin: 22px 0 10px;
-}
-.section-head h2 { font-size: calc(var(--fs-h3) * var(--text-scale)); font-weight: 600; }
-
 .table-wrap { overflow-x: auto; border-radius: var(--radius); }
-table.data { width: 100%; border-collapse: collapse; font-size: calc(var(--fs-small) * var(--text-scale)); }
-table.data th {
-  text-align: left; padding: 8px 10px;
-  background: var(--table-head-bg);
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted);
-  white-space: nowrap;
-}
-table.data td { padding: 8px 10px; border-top: 1px solid var(--border); white-space: nowrap; }
-table.data tr:nth-child(even) td { background: var(--table-zebra); }
-table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
-
-.bars { display: flex; align-items: flex-end; gap: 3px; height: 74px; }
-.bars i {
-  flex: 1; min-width: 3px;
-  background: color-mix(in srgb, var(--cyan) 45%, transparent);
-  border-radius: 2px 2px 0 0;
-}
-.bars i.today { background: var(--success); }
-.bars-axis {
-  display: flex; justify-content: space-between;
-  margin-top: 5px;
-  font-size: calc(var(--fs-micro) * var(--text-scale)); color: var(--text-muted);
-}
-
-/* ============================================================ mobile bottom nav */
-.mobilenav {
-  display: none;
-  flex: 0 0 auto;
-  background: var(--surface-raised);
-  border-top: 1px solid var(--border);
-  padding-bottom: env(safe-area-inset-bottom);
-}
-.mobilenav button {
-  flex: 1;
-  min-height: var(--navbar-h);
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-  font-size: 10px; letter-spacing: .04em; text-transform: uppercase;
-  color: var(--text-muted);
-}
-.mobilenav button.active { color: var(--accent); }
-.mobilenav svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-
 @media (max-width: 720px) {
-  .tabbar { display: none; }
-  .mobilenav { display: flex; }
   .topbar { padding: 0 12px; }
   .brand small { display: none; }
   .pad { padding: 12px; }
@@ -598,13 +485,42 @@ table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .workspace-message.error .host-activity { color: var(--danger); }
 
 .workspace-notice { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 14px; padding: 20px 0; text-align: center; color: var(--text-secondary); }
-.workspace-welcome .workspace-setup {
-  max-width: none;
-  margin-top: 16px;
-  color: var(--text-secondary);
-  font-size: calc(var(--fs-ui) * var(--text-scale));
+
+.workspace .workspace-transcript:has(.chat-welcome) {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 18px;
+  container-type: size;
 }
-.workspace-setup .cf-cloud { width: 13px; height: 13px; color: #f6821f; vertical-align: -2px; margin-right: 4px; }
+.chat-welcome {
+  width: min(100%, 690px);
+  margin: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.chat-welcome h1 {
+  margin: 0;
+  font-size: 32px;
+  font-weight: 400;
+  line-height: 1.2;
+}
+.chat-welcome p {
+  margin: 9px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+@container (max-width: 479px) {
+  .chat-welcome h1 { font-size: 24px; }
+}
+@container (max-height: 295px) {
+  .chat-welcome h1 { font-size: 22px; }
+}
+#chatViews { flex: none; padding: 6px var(--workspace-inset); }
+.field-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#chatFamily { min-width: 0; }
+
 
 /* ---------------- messages ---------------- */
 .msg-body > *:first-child { margin-top: 0; }
@@ -811,109 +727,6 @@ table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 @keyframes veil-shimmer { from { background-position: 140% 0; } to { background-position: -140% 0; } }
 
-/* ============================================================ cloudflare
-   The login button wears the brand: the PLATE is Cloudflare orange with a white cloud and label —
-   the vendor's own pairing, and the same button the desk draws (cfBrandButton, desk/src/main.zig),
-   so one identity reads across both clients. This was briefly the near-black "Deploy to Cloudflare"
-   slab instead, brand-fixed in both themes; against a light form that is a hole, not a button.
-   The palette moves exactly one thing — the dark scheme takes the deeper orange, because
-   full-strength brand orange glares against a dark surface. Everything else here uses the vars. */
-.cf-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  min-height: var(--field-h);
-  padding: 0 18px;
-  border-radius: var(--radius-btn);
-  background: #f6821f;
-  border: 1px solid #c9660f;
-  color: #fff;
-  font-weight: 650;
-  white-space: nowrap;
-  transition: background .13s ease, border-color .13s ease;
-}
-:root[data-theme="dark"] .cf-btn { background: #db7314; }
-.cf-btn:hover { background: #ff9436; }
-:root[data-theme="dark"] .cf-btn:hover { background: #f0821f; }
-.cf-btn:active { transform: translateY(1px); }
-.cf-btn:disabled { opacity: .5; cursor: default; }
-.cf-btn:disabled:hover { background: #f6821f; }
-:root[data-theme="dark"] .cf-btn:disabled:hover { background: #db7314; }
-/* the glyph rides `color`, so it is white on the orange plate without a second declaration */
-.cf-btn svg { width: 19px; height: 19px; flex: 0 0 auto; }
-
-/* The cloud glyph's BASE size. Without it an unsized inline SVG stretches to its container —
-   the Settings identity row rendered a half-page cloud. Contexts with their own svg rule
-   (.cf-btn, .cf-card) still win on specificity. */
-.cf-cloud { width: 1.1em; height: 1.1em; flex: 0 0 auto; vertical-align: -0.15em; }
-.set-row b .cf-cloud { color: #f6821f; }   /* the identity row's cloud wears the brand */
-
-/* the sidebar profile card: pinned under the conversation list — the login when signed out,
-   the orange cloud + profile name once connected (click → Settings) */
-.cf-card {
-  flex: 0 0 auto;
-  margin-top: auto;               /* stays on the pane's bottom edge even when the list is short */
-  display: flex; align-items: center; gap: 8px;
-  width: 100%;
-  padding: 10px 12px;
-  border: 0; border-top: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  text-align: left;
-  transition: color .13s ease, background .13s ease;
-}
-.cf-card svg { width: 15px; height: 15px; flex: 0 0 auto; color: #f6821f; }
-/* the tunnel's URL box: the address in the brand orange, monospace, in its own field with Copy / Open */
-.cf-tunnel-box { display: flex; gap: 6px; align-items: center; margin-top: 6px; max-width: 560px; }
-.cf-tunnel-box input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 5px 8px; border: 1px solid var(--border, rgba(128,128,128,.35)); border-radius: 6px; background: transparent; color: #f6821f; }
-.cf-switch { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-.cf-tunnel-choice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
-.cf-tunnel-choice input[type=text] { flex: 1; min-width: 220px; font-size: 12px; padding: 4px 8px; border: 1px solid var(--border, rgba(128,128,128,.35)); border-radius: 6px; background: transparent; color: inherit; }
-.cf-card:hover { background: var(--surface-hover); color: var(--text); }
-.cf-card.on { color: var(--text-secondary); }
-.cf-card.pending { color: var(--warn); }
-.cf-card .ellip { min-width: 0; }
-/* two-line card once connected: the name, and the R2 backup state beneath it */
-.cf-card-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
-.cf-card-sub { font-size: .86em; color: var(--text-muted); }
-
-/* a login in flight breathes: the cloud pulses until the grant lands (or the user retries) */
-@keyframes cf-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
-.cf-card.pending svg, .cf-btn:disabled svg { animation: cf-pulse 1.2s ease-in-out infinite; }
-
-/* the topbar mark: an orange cloud beside the status text while connected */
-.status-cf { display: inline-flex; align-items: center; margin-left: 2px; }
-.status-cf svg { width: 13px; height: 13px; color: #f6821f; }
-
-/* CLOUDFLARE TOOL EVENTS. A cf_ chip wears the cloud and an orange rule, so a transcript reads
-   "this step touched your account" at a glance; a deploy that returned a URL grows a solid orange
-   "live" link beside it — the moment a Worker went on the internet deserves a real control. */
-.tool-chip.cf { border-color: color-mix(in srgb, #f6821f 50%, var(--border)); }
-.tool-chip.cf .cf-cloud { width: 12px; height: 12px; align-self: center; color: #f6821f; }
-.tool-chip.cf.done { border-color: color-mix(in srgb, #f6821f 60%, var(--border)); }
-.tool-live {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  background: #f6821f; color: #fff;
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  font-weight: 650; text-decoration: none; white-space: nowrap;
-}
-.tool-live .cf-cloud { width: 12px; height: 12px; color: #fff; }
-.tool-live:hover { filter: brightness(1.07); }
-.host-activity .cf-cloud { width: 12px; height: 12px; color: #f6821f; vertical-align: -2px; margin-right: 2px; }
-
-/* settings row: the auto checkbox + sync button stack right of the R2 status */
-.cf-r2-controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
-.cf-r2-controls label { display: inline-flex; align-items: center; gap: 5px; margin: 0;
-  text-transform: none; letter-spacing: 0; font-size: calc(var(--fs-small) * var(--text-scale)); }
-.cf-r2-controls input[type=checkbox] { width: auto; min-height: 0; }
-
-/* dashboard panel: three small stats while connected, one pitch row while not */
-.cf-dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: var(--gap); padding: 14px; }
-.cf-dash-row { display: flex; align-items: center; justify-content: space-between;
-  gap: var(--gap); padding: 14px; flex-wrap: wrap; }
-.cf-dash-row .muted { flex: 1 1 260px; }
-
 .composer-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px 0; }
 .chip {
   display: inline-flex; align-items: center; gap: 7px;
@@ -928,195 +741,6 @@ table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chip-x { color: var(--text-muted); font-size: 16px; line-height: 1; padding: 0 4px; }
 .chip-x:hover { color: var(--danger); }
 
-/* ============================================================ cards: tasks + swarms */
-.task-card { padding: 14px; margin-bottom: var(--gap); }
-.task-head { display: flex; align-items: flex-start; gap: var(--gap); margin-bottom: 8px; }
-.task-name { font-weight: 650; font-size: calc(var(--fs-ui) * var(--text-scale)); }
-.task-sched { font-size: calc(var(--fs-small) * var(--text-scale)); margin-top: 2px; }
-.task-prompt {
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  color: var(--text-secondary);
-  margin-bottom: 8px;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
-.task-stats { display: flex; flex-wrap: wrap; gap: 12px; font-size: calc(var(--fs-micro) * var(--text-scale)); margin-bottom: 10px; }
-.task-stats .bad { color: var(--danger); }
-.task-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-/* The task's run transcripts, folded away under its actions. The scheduled runs
-   are kept out of the conversation rail on purpose, so this is the only door to
-   them — it has to read as a LIST of readable things, not as more metadata. Rows
-   borrow the rail's shape (hover fill, hairline separators) because that is what
-   they are: conversation rows. Capped and scrolled so a task with three hundred
-   runs cannot push the next card off the screen. */
-.task-runs {
-  margin-top: 10px; border-top: 1px solid var(--border);
-  max-height: 260px; overflow-y: auto;
-}
-.run-row {
-  display: flex; align-items: baseline; gap: 10px;
-  width: 100%; text-align: left; padding: 7px 4px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text); font-size: calc(var(--fs-small) * var(--text-scale));
-}
-.run-row:last-child { border-bottom: 0; }
-.run-row:hover { background: var(--surface-hover); }
-.run-when {
-  min-width: 74px; color: var(--text-muted);
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  font-variant-numeric: tabular-nums;
-}
-.run-msgs { white-space: nowrap; font-size: calc(var(--fs-micro) * var(--text-scale)); }
-
-.pill {
-  padding: 2px 9px; border-radius: var(--radius-pill);
-  background: var(--surface); border: 1px solid var(--border);
-  font-size: calc(var(--fs-micro) * var(--text-scale)); color: var(--text-muted);
-  white-space: nowrap;
-}
-.pill.on { color: var(--success); border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
-
-.task-form { padding: 14px; margin-bottom: var(--gap); }
-.field-row { display: flex; gap: var(--gap); flex-wrap: wrap; }
-.field-row .field { flex: 1; min-width: 160px; }
-.field { margin-bottom: 12px; }
-
-.sw-events {
-  margin-top: 10px; padding: 10px;
-  max-height: 260px; overflow-y: auto;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  font-family: var(--font-mono); font-size: calc(var(--fs-micro) * var(--text-scale));
-}
-.sw-line { padding: 1px 0; word-break: break-word; }
-
-/* ============================================================ settings */
-.set-panel { padding: 14px; }
-.set-row {
-  display: flex; align-items: center; justify-content: space-between; gap: var(--gap);
-  padding: 10px 0; border-bottom: 1px solid var(--border);
-}
-.set-row:last-child { border-bottom: 0; }
-.set-row .muted { font-size: calc(var(--fs-small) * var(--text-scale)); margin-top: 2px; }
-.w-auto { width: auto; min-height: 0; }
-
-/* The key row: status dot pinned top-left, then the control. The dot aligns to
-   the FIRST LINE rather than centring on the row, so when the field wraps to its
-   own line on a narrow screen the indicator stays put instead of drifting to the
-   vertical middle of a two-line block. */
-.role-key {
-  display: flex; align-items: flex-start; gap: 8px;
-  flex-wrap: wrap;
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  color: var(--text-secondary);
-  margin-top: 4px;
-}
-.role-key:empty { display: none; }
-.role-key b { font-family: var(--font-mono); font-weight: 600; }
-
-.key-what {
-  font-family: var(--font-mono);
-  line-height: calc(var(--field-h) * 0.82);   /* sit on the field's optical centre */
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.ok-dot, .bad-dot {
-  width: 7px; height: 7px; border-radius: 50%;
-  flex: 0 0 auto;
-  margin-top: calc(var(--field-h) / 2 - 3.5px);   /* first-line alignment, not row-centre */
-}
-.ok-dot  { background: var(--success); }
-.bad-dot { background: var(--warn); }
-.role-key .linkbtn { line-height: calc(var(--field-h) * 0.82); }
-
-.model-note {
-  margin-top: 6px;
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  line-height: 1.45;
-}
-.model-note:empty { display: none; }
-
-.role-panel { padding: 12px 0; border-top: 1px solid var(--border); }
-/* The admin default-model panel always renders all three role panels; the "One model
-   for everything" checkbox hides the thinking/prompting pair by toggling this class,
-   so switching modes never destroys typed-in values or round-trips the server. */
-#cfgRoles.one-model .trio-only { display: none; }
-.role-title { font-weight: 650; font-size: calc(var(--fs-ui) * var(--text-scale)); margin-bottom: 8px; }
-.role-title .muted { font-weight: 400; }
-
-/* ---------------- the trio explainer ----------------
-   A native <details>. The summary is focusable and Enter/Space toggles it, so there
-   is no JS here and nothing that can trap focus; :focus-visible is styled explicitly
-   because the default outline is easy to lose against a tonal row.
-
-   The disclosure triangle is drawn with borders rather than typed as a character:
-   list-style:none on a flex summary drops the built-in marker in every engine, and a
-   glyph would depend on a font the user may not have. Every colour is a semantic
-   alias, so light and dark both follow the palette with no theme-specific rule.
-   Layout is single-column and flows, so it survives a phone and a 1.25 text scale. */
-.trio-help { border-top: 1px solid var(--border); padding: 2px 0 6px; }
-.trio-help > summary {
-  display: flex; align-items: center; gap: 7px;
-  padding: 9px 2px;
-  border-radius: var(--radius);
-  cursor: pointer;
-  list-style: none;
-  color: var(--text-secondary);
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  font-weight: 600;
-}
-.trio-help > summary::-webkit-details-marker { display: none; }
-.trio-help > summary::before {
-  content: "";
-  flex: 0 0 auto;
-  width: 0; height: 0;
-  border-left: 5px solid currentColor;
-  border-top: 4px solid transparent;
-  border-bottom: 4px solid transparent;
-  transition: transform 120ms ease;
-}
-.trio-help[open] > summary::before { transform: rotate(90deg); }
-.trio-help > summary:hover { color: var(--text); }
-.trio-help > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-.trio-help-body {
-  padding: 2px 2px 6px;
-  font-size: calc(var(--fs-small) * var(--text-scale));
-  line-height: 1.55;
-  color: var(--text-secondary);
-}
-.trio-help-body p { margin: 9px 0; }
-.trio-help-body b { color: var(--text); font-weight: 650; }
-.trio-help-body h4 {
-  margin: 16px 0 4px;
-  font-size: calc(var(--fs-ui) * var(--text-scale));
-  font-weight: 650;
-  color: var(--text);
-}
-
-/* The fallback rule. Tonal, not loud — it is the reassurance that you do not have to
-   configure three models, and a warning colour would say the opposite. */
-.trio-note {
-  padding: 9px 11px;
-  background: var(--tonal);
-  border-left: 2px solid var(--accent);
-  border-radius: 0 var(--radius) var(--radius) 0;
-  color: var(--text);
-}
-
-.trio-what { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 9px; }
-.trio-what li { padding-left: 11px; border-left: 2px solid var(--border); }
-
-.key-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--border); }
-.key-row:last-child { border-bottom: 0; }
-
-/* Button and its caveat: side by side when there is room, stacked when there is
-   not. A plain flex row let the text run underneath the button at narrow widths. */
-.key-add { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.key-add .muted { flex: 1 1 260px; font-size: calc(var(--fs-micro) * var(--text-scale)); line-height: 1.4; }
-
-/* A button that reads as a link: used for the inline add/remove on a role's key
-   line, where a full button would shout louder than the status it sits beside. */
 .linkbtn {
   color: var(--accent);
   text-decoration: underline;
@@ -1126,24 +750,6 @@ table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
   min-height: 0;
 }
 .linkbtn:hover { color: var(--text); }
-
-/* The key field sits on the role's status row: input first, Save beside it. It
-   takes the remaining width and drops to its own full-width line when the row
-   can no longer hold both — hence flex-wrap on .role-key and a flex-basis here
-   rather than a fixed width. */
-.inline-key { display: flex; gap: 8px; flex: 1 1 240px; min-width: 0; }
-.inline-key input { flex: 1 1 auto; min-width: 0; }
-.inline-key .btn { flex: 0 0 auto; }
-
-.auth-note {
-  margin-top: 12px; text-align: center;
-  font-size: calc(var(--fs-small) * var(--text-scale)); color: var(--text-muted);
-}
-
-@media (max-width: 720px) {
-  .set-row { flex-direction: column; align-items: stretch; }
-  .set-row > .btn, .set-row > select, .set-row > input { align-self: flex-start; }
-}
 
 /* ---------------- chat on a phone ---------------- */
 @media (max-width: 720px) {
@@ -1241,43 +847,6 @@ body:has(.rail-grip.dragging) { cursor: col-resize; user-select: none; }
    end the gesture the instant it snapped shut and strand the pointer. */
 .chat.rail-collapsed .rail-grip { display: none; }
 .chat.rail-collapsed .rail-grip.dragging { display: block; }
-
-/* ============================================================ activity feed
-   One list answering "is anything happening right now?", assembled from the
-   swarm / task / conversation endpoints that already exist. Every row is a
-   button that takes you to the thing it names — a feed you cannot act from is
-   just decoration. */
-.act-row {
-  display: flex; align-items: baseline; gap: 12px;
-  width: 100%; text-align: left;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text);
-  font-size: calc(var(--fs-small) * var(--text-scale));
-}
-.act-row:last-child { border-bottom: 0; }
-.act-row:hover { background: var(--surface-hover); }
-.act-kind {
-  flex: 0 0 62px;
-  font-size: calc(var(--fs-micro) * var(--text-scale));
-  letter-spacing: .08em; text-transform: uppercase;
-  color: var(--text-muted);
-}
-.act-who { font-weight: 600; min-width: 0; }
-.act-detail { flex: 0 1 auto; min-width: 0; }
-/* A live row earns the accent — it is the only thing on this page that is
-   changing while you look at it. */
-.act-row.live .act-kind { color: var(--success); }
-.act-row.live .act-who::after {
-  content: ""; display: inline-block;
-  width: 6px; height: 6px; margin-left: 7px; border-radius: 50%;
-  background: var(--success);
-  animation: veil-pulse 1.6s ease-in-out infinite;
-}
-@media (max-width: 720px) {
-  .act-row { flex-wrap: wrap; }
-  .act-detail { flex-basis: 100%; }
-}
 
 /* ============================================================ tool detail
    A chip is a button now, so it needs the affordances of one. */

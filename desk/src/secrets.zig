@@ -1,25 +1,21 @@
-//! secrets.zig — at-rest storage for the chat API key and the GitHub PAT. This is a LOCAL, single-user,
-//! login-gated app, so secrets are kept as PLAINTEXT inside the (user-private, git-untracked) <data>/ dir —
-//! the trust boundary is the OS login, not per-secret encryption. Storing them plaintext-local is deliberate:
-//! it lets the veil READ its own GitHub token (to curl / set a remote URL) instead of it being locked in an
-//! opaque blob it can't use. Older builds DPAPI-sealed these files; `loadAt` transparently unseals such a
-//! legacy blob ONCE and rewrites it as plaintext (the auto-unseal migration). Nothing here ever reaches a
-//! repo-tracked file. Runs on the CHAT thread (it owns io for all chat-side storage).
+//! Desktop-only key storage. Windows uses current-user DPAPI. Other platforms
+//! use owner-only files. Replacements are atomic and failures never downgrade
+//! a protected file to plaintext or delete the only legacy copy.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const log = @import("log.zig");
 
-const FILE_WIN = "chat_key.bin"; // plaintext now (legacy DPAPI blobs auto-migrate on load); name kept so old files still resolve
-const FILE_POSIX = "chat_key"; // plain (dir is user-private, same trust as .desktop_key)
-const PAT_WIN = "github_pat.bin"; // the GitHub PAT — plaintext-local, same as the chat key
+const FILE_WIN = "chat_key.bin";
+const FILE_POSIX = "chat_key";
+const PAT_WIN = "github_pat.bin";
 const PAT_POSIX = "github_pat";
 
 const win = struct {
     const DATA_BLOB = extern struct { cbData: u32, pbData: ?[*]u8 };
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    // Only UNSEAL survives — used once to migrate a legacy sealed blob to plaintext. We never seal again.
+    extern "crypt32" fn CryptProtectData(input: *const DATA_BLOB, description: ?[*:0]const u16, entropy: ?*const DATA_BLOB, reserved: ?*anyopaque, prompt: ?*anyopaque, flags: u32, output: *DATA_BLOB) callconv(.winapi) i32;
     extern "crypt32" fn CryptUnprotectData(pDataIn: *const DATA_BLOB, ppszDataDescr: ?*?[*:0]u16, pOptionalEntropy: ?*const DATA_BLOB, pvReserved: ?*anyopaque, pPromptStruct: ?*anyopaque, dwFlags: u32, pDataOut: *DATA_BLOB) callconv(.winapi) i32;
     extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
 };
@@ -33,21 +29,21 @@ fn path(gpa: std.mem.Allocator, dir: []const u8) ?[]u8 {
     return pathFor(gpa, dir, FILE_WIN, FILE_POSIX);
 }
 
-/// Persist the GitHub PAT under `dir` as plaintext-local. Empty removes it.
+/// Persist the GitHub PAT under `dir`. Empty removes it.
 pub fn savePat(io: Io, gpa: std.mem.Allocator, dir: []const u8, pat: []const u8) bool {
     const p = pathFor(gpa, dir, PAT_WIN, PAT_POSIX) orelse return false;
     defer gpa.free(p);
     return saveAt(io, gpa, p, pat);
 }
 
-/// Load the GitHub PAT into `out`; returns its length (0 = none / unreadable). Legacy sealed blobs auto-migrate.
+/// Load the GitHub PAT into `out`; returns its length (0 = none / unreadable). Sealed blobs stay sealed.
 pub fn loadPat(io: Io, gpa: std.mem.Allocator, dir: []const u8, out: []u8) usize {
     const p = pathFor(gpa, dir, PAT_WIN, PAT_POSIX) orelse return 0;
     defer gpa.free(p);
     return loadAt(io, gpa, p, out);
 }
 
-/// Persist `key` under `dir` (the .veil-desk sidecar dir) as plaintext-local. An empty key removes it.
+/// Persist `key` under `dir` (the .veil-desk sidecar dir). An empty key removes it.
 pub fn save(io: Io, gpa: std.mem.Allocator, dir: []const u8, key: []const u8) bool {
     log.trace("secrets.save dir={s} key_len={d}", .{ dir, key.len });
     const p = path(gpa, dir) orelse return false;
@@ -55,18 +51,30 @@ pub fn save(io: Io, gpa: std.mem.Allocator, dir: []const u8, key: []const u8) bo
     return saveAt(io, gpa, p, key);
 }
 
-/// Write `key` to `p` as plaintext in the user-private (untracked) data dir. An empty key deletes the file.
-/// LOCAL, login-gated app — the OS account is the trust boundary; no per-secret sealing (see the module doc).
 fn saveAt(io: Io, gpa: std.mem.Allocator, p: []const u8, key: []const u8) bool {
     _ = gpa;
     if (key.len == 0) {
-        Io.Dir.cwd().deleteFile(io, p) catch {};
+        Io.Dir.cwd().deleteFile(io, p) catch |err| return err == error.FileNotFound;
         return true;
     }
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = key }) catch {
-        log.err("secrets: could not write {s}", .{p});
-        return false;
+    if (key.len > 4096) return false;
+    var out: win.DATA_BLOB = .{ .cbData = 0, .pbData = null };
+    defer if (builtin.os.tag == .windows and out.pbData != null) {
+        _ = win.LocalFree(out.pbData);
     };
+    const bytes = if (builtin.os.tag == .windows) blk: {
+        const input = win.DATA_BLOB{ .cbData = @intCast(key.len), .pbData = @constCast(key.ptr) };
+        if (win.CryptProtectData(&input, null, null, null, null, win.CRYPTPROTECT_UI_FORBIDDEN, &out) == 0) return false;
+        break :blk (out.pbData orelse return false)[0..out.cbData];
+    } else key;
+    var file = Io.Dir.cwd().createFileAtomic(io, p, .{
+        .replace = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    }) catch return false;
+    defer file.deinit(io);
+    file.file.writeStreamingAll(io, bytes) catch return false;
+    file.file.sync(io) catch return false;
+    file.replace(io) catch return false;
     return true;
 }
 
@@ -89,7 +97,7 @@ fn pathForSlug(gpa: std.mem.Allocator, dir: []const u8, slug: []const u8) ?[]u8 
     return std.fmt.allocPrint(gpa, "{s}/chat_key_{s}{s}", .{ dir, slug, ext }) catch null;
 }
 
-/// Persist `key` for provider `slug` as plaintext-local. Empty removes just that provider's key.
+/// Persist `key` for provider `slug`. Empty removes just that provider's key.
 pub fn saveFor(io: Io, gpa: std.mem.Allocator, dir: []const u8, slug: []const u8, key: []const u8) bool {
     log.trace("secrets.saveFor slug={s} key_len={d}", .{ slug, key.len });
     const p = pathForSlug(gpa, dir, slug) orelse return false;
@@ -113,38 +121,66 @@ pub fn migrateLegacy(io: Io, gpa: std.mem.Allocator, dir: []const u8, slug: []co
     defer gpa.free(legacy);
     const n = loadAt(io, gpa, legacy, out);
     if (n == 0) return 0;
-    _ = saveFor(io, gpa, dir, slug, out[0..n]);
+    if (!saveFor(io, gpa, dir, slug, out[0..n])) return 0;
     Io.Dir.cwd().deleteFile(io, legacy) catch {};
     log.info("secrets: migrated the legacy shared chat key to provider '{s}'", .{slug});
     return n;
 }
 
-/// Read the plaintext secret from `p`. AUTO-UNSEAL MIGRATION: a file written by an older build is a DPAPI blob;
-/// on Windows we try to unseal it ONCE and, on success, rewrite it as plaintext so at-rest is plaintext-local
-/// from here on. A plaintext file fails the unseal (DPAPI blobs are structured) and falls through unchanged.
 fn loadAt(io: Io, gpa: std.mem.Allocator, p: []const u8, out: []u8) usize {
-    const data = Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4 << 10)) catch return 0;
+    const data = Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(16 << 10)) catch return 0;
     defer gpa.free(data);
+    defer std.crypto.secureZero(u8, data);
     if (data.len == 0) return 0;
     if (builtin.os.tag == .windows) {
-        var in_blob: win.DATA_BLOB = .{ .cbData = @intCast(data.len), .pbData = data.ptr };
-        var out_blob: win.DATA_BLOB = .{ .cbData = 0, .pbData = null };
-        if (win.CryptUnprotectData(&in_blob, null, null, null, null, win.CRYPTPROTECT_UI_FORBIDDEN, &out_blob) != 0) {
-            defer _ = win.LocalFree(out_blob.pbData);
-            const plain = out_blob.pbData.?[0..out_blob.cbData];
-            const n = @min(plain.len, out.len);
-            @memcpy(out[0..n], plain[0..n]);
-            // best-effort: migrate the legacy blob to plaintext so future loads (and the veil) read it directly
-            Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = plain }) catch {};
-            log.info("secrets: migrated a legacy sealed secret to plaintext-local ({s})", .{p});
-            return n;
+        const input = win.DATA_BLOB{ .cbData = @intCast(data.len), .pbData = data.ptr };
+        var result: win.DATA_BLOB = .{ .cbData = 0, .pbData = null };
+        if (win.CryptUnprotectData(&input, null, null, null, null, win.CRYPTPROTECT_UI_FORBIDDEN, &result) != 0) {
+            defer _ = win.LocalFree(result.pbData);
+            const plain = (result.pbData orelse return 0)[0..result.cbData];
+            defer std.crypto.secureZero(u8, plain);
+            if (plain.len > out.len) return 0;
+            @memcpy(out[0..plain.len], plain);
+            return plain.len;
         }
-        // not a sealed blob — already plaintext; fall through
+        // Legacy cleartext only. A corrupt or foreign DPAPI blob must fail closed.
+        const plain = std.mem.trim(u8, data, " \r\n\t");
+        if (plain.len == 0 or plain.len > out.len) return 0;
+        for (plain) |b| if (b < 0x20 or b > 0x7e) return 0;
+        if (!saveAt(io, gpa, p, plain)) {
+            log.err("secrets: could not protect the old key. Original left intact.", .{});
+            return 0;
+        }
+        @memcpy(out[0..plain.len], plain);
+        return plain.len;
     }
     const trimmed = std.mem.trim(u8, data, " \r\n\t");
-    const n = @min(trimmed.len, out.len);
-    @memcpy(out[0..n], trimmed[0..n]);
-    return n;
+    if (trimmed.len > out.len) return 0;
+    @memcpy(out[0..trimmed.len], trimmed);
+    return trimmed.len;
+}
+
+test "privacy: Windows protects both new and legacy PATs and rejects a damaged blob" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "zig-test-pat-protection";
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    defer cwd.deleteTree(io, dir) catch {};
+    const p = dir ++ "/" ++ PAT_WIN;
+    const marker = "fictional-pat-unit-test";
+    var buf: [128]u8 = undefined;
+    for ([_]bool{ false, true }) |legacy| {
+        if (legacy) try cwd.writeFile(io, .{ .sub_path = p, .data = marker }) else try std.testing.expect(savePat(io, gpa, dir, marker));
+        try std.testing.expectEqualStrings(marker, buf[0..loadPat(io, gpa, dir, &buf)]);
+        const saved = try cwd.readFileAlloc(io, p, gpa, .limited(16384));
+        defer gpa.free(saved);
+        try std.testing.expect(std.mem.indexOf(u8, saved, marker) == null);
+        saved[saved.len - 1] ^= 1;
+        try cwd.writeFile(io, .{ .sub_path = p, .data = saved });
+        try std.testing.expectEqual(@as(usize, 0), loadPat(io, gpa, dir, &buf));
+    }
 }
 
 test "secrets round-trip (native store)" {

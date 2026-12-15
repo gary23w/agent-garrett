@@ -1,8 +1,18 @@
 # Agent Garrett
 
-The Agent Garrett desktop app. Sign in with your Agent Garrett account and work from your own computer:
-chat, scheduled tasks and swarms run on Agent Garrett's hosted model, and the tools they call run on
-your machine.
+The Agent Garrett desktop app runs tools on your computer. Regular chats, scheduled tasks and
+swarms use your hosted account. Prompts, saved facts and tool results can reach the hosted model.
+
+## Privacy choices
+
+- **Local text** runs with `garrett private --port 8080 --model LOCAL_MODEL`. Supply the port and model
+  name of a trusted local inference server you already run. This command skips Garrett sign-in,
+  hosted fallback, tools and saved chat history. The model server receives the conversation.
+- **Temporary hosted** runs with `garrett temporary`. It sends one question under your account
+  through the signed-in local app. It creates no harness conversation. Service records can remain.
+
+Type the question when prompted. These commands are separate from desktop chat. See
+[Privacy and data handling](docs/PRIVACY.md) for limits, upgrades and local verification.
 
 Website and accounts: <https://agent.garrettstimpson.ca>
 
@@ -11,7 +21,7 @@ Website and accounts: <https://agent.garrettstimpson.ca>
 - **Chat.** A chat that can act: it runs shell commands and Python, reads and writes files in its
   working folder, and fetches web pages, all on your computer. The tools from your Agent Garrett
   account are available in the same chat.
-- **Your web chats, here too.** Chats from the Agent Garrett web app appear in the app's chat list.
+- **Web chats.** Enable **Import recent web chats on this computer** in account settings to save local copies for this session. Existing copies remain when importing stops.
 - **Tasks.** Give a prompt a schedule and the app runs it for you.
 - **Swarms.** Several agents working one goal together. Swarms need the Max plan.
 - **Your account in Settings.** Plan, usage, purchased credits and account settings are read from your
@@ -23,15 +33,14 @@ Website and accounts: <https://agent.garrettstimpson.ca>
 
 ## How it runs
 
-The app is one program, `agent-garrett`. It starts a local server bound to your computer and opens the
+The app is one program, `garrett`. It starts a local server bound to your computer and opens the
 desktop window on top of it.
 
-- **Sign-in** happens in your browser. The app never sees your password and holds no API key.
-- **The model is hosted.** Every model request goes to Agent Garrett under your sign-in and counts
-  against your plan's allowance and credits. There is no local or custom model.
-- **Tools run locally.** The model decides what to do; your computer does it. Files a chat writes land
-  in that chat's working folder.
-- **An active plan is required.** Without one, or with the allowance and credits used up, the chat
+- **Sign-in** happens in your browser. The app keeps credentials to use your account and its local API.
+- **Desktop chat uses hosted inference.** Requests count against your allowance and credits.
+- **Tools run locally.** Their results can be sent to the model. Files a chat writes land in its
+  working folder.
+- **Hosted chat requires an active plan.** Without one, or with the allowance and credits used up, the chat
   stops and says so, and Settings shows where to buy credits or change plan.
 
 Models: `cyber-general-1` is the model every account uses. `cyber-advanced-2` is listed and is given
@@ -97,6 +106,35 @@ The program is written to `zig-out/bin/`. Before sending a change, run the full 
 sh scripts/check.sh --full    # macOS / Linux
 scripts\check.ps1 -Full       # Windows
 ```
+
+The checks use Zig 0.16.0, Python 3 and, when available, Node.js for the web console syntax check. Set `ZIG`, `PYTHON` or `ZIG_CACHE` to override the executables or cache directory. Put a matching Neuron executable in `bin/neuron` or `bin/neuron.exe` to run the storage tests. Desktop builds on Linux also need the [graphics development packages used in CI](.github/actions/setup-desktop/action.yml).
+
+### Platform checks
+
+Run the full check locally on Windows, macOS and Linux, each on x86-64 and ARM64. It builds both executables and runs the server, catalog and desktop suites. Use a separate checkout for each concurrent run because some tests use fixed temporary directories.
+
+Run `scripts/smoke-release.py` once with `--server` and once with `--app` to check the executable and Neuron architectures, load the console and sign in with a disposable local profile. The full check puts the server in `server/bin` and the desktop app in `bin` under `$TMPDIR/nlveil-check-out` (default `/tmp/nlveil-check-out`) or `$env:LOCALAPPDATA\zig-nlveil\check-out` on Windows. Use a fresh output directory for each run. For example, on Linux x64 with Xvfb installed, run the following commands from the repository root.
+
+```sh
+prefix="${TMPDIR:-/tmp}/nlveil-check-out"
+version=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' src/main.zig)
+work=$(mktemp -d)
+python3 scripts/smoke-release.py --server "$prefix/server/bin/garrett" --version "$version" --target linux-x86_64 --output "$work/server"
+xvfb-run -a python3 scripts/smoke-release.py --app "$prefix/bin/garrett" --desktop --version "$version" --target linux-x86_64 --output "$work/desktop"
+```
+
+On Windows x64, also run the console workflows in Chrome, Edge, Firefox and WebKit. They include phone and tablet viewport sizes, larger text and keyboard navigation. These browser checks do not cover physical devices or mobile installation.
+
+To run a browser check locally, build the server first and install `playwright-core` 1.62.1 for Node.js 24. Run `node --test scripts/test-workflows.cjs` with local Chrome, or set `GARRETT_TEST_BROWSER` to `msedge`, `firefox` or `webkit`. For the latter two, run `npx playwright-core install firefox webkit` first. Set `GARRETT_TEST_EXE` to test a binary outside `zig-out/bin`.
+
+To check another target from one computer, build the server and link the server, catalog and desktop tests without running them.
+
+```sh
+zig build install test-compile -Dapp=false -Dtarget=aarch64-windows --prefix zig-out/windows-arm64
+(cd desk && zig build test-compile -Dtarget=aarch64-windows)
+```
+
+The release targets are `x86_64-windows`, `aarch64-windows`, `x86_64-macos`, `aarch64-macos`, `x86_64-linux-gnu` and `aarch64-linux-gnu`. Cross-compilation checks the compiler and linker. Use a native runner for the desktop, storage engine and installer. On Windows ARM64 the checks use the x64 Zig compiler under emulation and explicitly target ARM64.
 
 ## Layout
 

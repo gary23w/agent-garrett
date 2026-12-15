@@ -281,11 +281,16 @@ const QUICK_S: u32 = 15;
 
 /// The release asset for this OS/arch, or null on a platform Cloudflare does not ship for.
 fn releaseAsset() ?[]const u8 {
-    const arch = builtin.cpu.arch;
-    return switch (builtin.os.tag) {
+    return connectorAsset(builtin.os.tag, builtin.cpu.arch);
+}
+
+fn connectorAsset(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?[]const u8 {
+    return switch (os) {
         .windows => switch (arch) {
             .x86_64 => "cloudflared-windows-amd64.exe",
-            .x86 => "cloudflared-windows-386.exe",
+            // Cloudflare ships no Windows ARM64 connector. Both Windows 10 and
+            // Windows 11 on ARM can run its x86 executable as a separate process.
+            .x86, .aarch64 => "cloudflared-windows-386.exe",
             else => null,
         },
         .linux => switch (arch) {
@@ -302,6 +307,17 @@ fn releaseAsset() ?[]const u8 {
         },
         else => null,
     };
+}
+
+test "the tunnel connector has a runnable asset on each desktop architecture" {
+    const expect = std.testing.expectEqualStrings;
+    try expect("cloudflared-windows-386.exe", connectorAsset(.windows, .aarch64).?);
+    try expect("cloudflared-windows-amd64.exe", connectorAsset(.windows, .x86_64).?);
+    try expect("cloudflared-linux-arm64", connectorAsset(.linux, .aarch64).?);
+    try expect("cloudflared-linux-amd64", connectorAsset(.linux, .x86_64).?);
+    try expect("cloudflared-darwin-arm64.tgz", connectorAsset(.macos, .aarch64).?);
+    try expect("cloudflared-darwin-amd64.tgz", connectorAsset(.macos, .x86_64).?);
+    try std.testing.expect(connectorAsset(.linux, .riscv64) == null);
 }
 
 /// Streaming sha256 of a file, hex into `out` (64 bytes). Null if unreadable.

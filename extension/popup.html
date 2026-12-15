@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <style>
@@ -82,21 +82,22 @@
   <body>
     <div class="eyebrow">Browser link</div>
     <h1>Agent Garrett</h1>
-    <div id="state"><span class="dot off"></span><span id="label">checking…</span></div>
+    <div id="state" role="status"><span class="dot off"></span><span id="label">checking…</span></div>
     <div class="muted" id="detail"></div>
+    <div id="error" role="alert" hidden></div>
 
     <label for="port">App port</label>
-    <input id="port" type="number" placeholder="8787" />
+    <input id="port" type="number" min="1" max="65535" step="1" placeholder="Automatic" />
 
     <div class="row">
-      <button id="connect">Connect</button>
-      <button id="pause">Pause</button>
+      <button id="connect" disabled>Connect</button>
+      <button id="pause" disabled>Pause</button>
     </div>
     <div class="row">
-      <button id="disconnect">Disconnect</button>
+      <button id="disconnect" disabled>Disconnect</button>
     </div>
 
-<p class="muted foot">
+    <p class="muted foot">
       Agent Garrett drives one background tab of its own. It never takes over the tab you are reading, and it
       will stop and ask you if a site puts up a human-verification check.
     </p>

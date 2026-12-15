@@ -26,7 +26,7 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // Nobody is signed in or connected: every account's chats on this computer are sealed (garrett_seal.zig).
     // This asks the sign-in kept here, not the network, so being offline never seals a signed-in account's own.
     if (!paired and !garrett_oauth.signedIn(app, u.id)) garrett_seal.kick(app, u.id, null);
-    try res.json(.{ .ok = true, .managed = true, .legacy = false, .launched = paired, .url = if (paired) cf_garrett.MCP_URL else "", .mcp_url = if (paired) cf_garrett.MCP_URL else "", .status = if (paired) "connected" else "disconnected", .runtime_phase = if (paired) "connected" else "none", .runtime_ready = paired, .runtime_building = false, .tools = managed.tools, .checked_at = managed.checked_at, .cloud_sync_pending = false, .@"error" = "", .dashboard = cf_garrett.DASHBOARD }, .{});
+    try res.json(.{ .ok = true, .web_chat_sync = garrett_chats.enabled(app.io, u.id), .managed = true, .legacy = false, .launched = paired, .url = if (paired) cf_garrett.MCP_URL else "", .mcp_url = if (paired) cf_garrett.MCP_URL else "", .status = if (paired) "connected" else "disconnected", .runtime_phase = if (paired) "connected" else "none", .runtime_ready = paired, .runtime_building = false, .tools = managed.tools, .checked_at = managed.checked_at, .cloud_sync_pending = false, .@"error" = "", .dashboard = cf_garrett.DASHBOARD }, .{});
 }
 
 /// POST verifies and saves a dashboard API key for the signed-in user.
@@ -43,6 +43,9 @@ pub fn connect(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const checked = security_runtime.checkConnection(.{ .gpa = a, .io = app.io, .scratch = app.data, .url = url, .token = key });
     if (!checked.ok) return badReq(res, "Garrett could not verify this key. Check your plan, ready agent, and API key in the dashboard, then retry. Your existing connection is unchanged.");
     cf_garrett.saveManaged(app, u.id, key, checked.tools) catch return badReq(res, "Could not save the connection securely. Your existing connection is unchanged.");
+    garrett_seal.forget(app.io);
+    @import("garrett_account.zig").forget(app.io);
+    @import("cf_r2.zig").revoke(app.io, u.id);
     try res.json(.{ .ok = true, .managed = true, .url = cf_garrett.MCP_URL, .tools = checked.tools, .warning = "", .cloud_sync_pending = false }, .{});
 }
 pub var test_mcp_url: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {};
@@ -52,6 +55,7 @@ pub fn disconnect(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = http.requireUser(app, req, res) orelse return;
     garrett_oauth.forget(app, u.id); // the browser sign-in, when there is one: revoked and dropped
     cf_garrett.saveManaged(app, u.id, "", 0) catch return badReq(res, "Could not save the local disconnect. Retry.");
+    garrett_seal.kick(app, u.id, null);
     try res.json(.{ .ok = true, .removed = true, .disconnected = true, .cloud_agent_retained = true, .warning = "" }, .{});
 }
 

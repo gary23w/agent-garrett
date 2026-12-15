@@ -7,8 +7,7 @@
 //! access + refresh token, resolve the account (id AND display name) plus the user's own name/email, seal the
 //! bundle in the key vault under one uid, and write the non-secret profile beside the user's data. Clients
 //! poll .../status (which carries the profile) and, once connected, drive Workers AI with no pasted key —
-//! the chat/cast/sched paths resolve the (auto-refreshed) token from the vault. A successful login also
-//! kicks cf_r2 (the R2 chat/data backup) into provisioning the user's bucket.
+//! the chat/cast/sched paths resolve the (auto-refreshed) token from the vault. R2 backup requires a separate choice.
 //!
 //! Config is env-overridable (main.zig) so a deployment registers its OWN OAuth client and bakes only its
 //! public client_id in. Disabled (start returns 501) until cf_oauth_client_id is set.
@@ -188,6 +187,8 @@ pub const CurlOpts = struct {
     body_prefix: []const u8,
     max_time_s: u32,
     stdout_limit: usize,
+    /// Refuse any request that would use a body file instead of the input pipe.
+    memory_only: bool = false,
     /// More argv, for what may sit on the process table: never a secret (cftools' multipart -F parts).
     extra: []const []const u8 = &.{},
 };
@@ -218,6 +219,7 @@ pub fn curl(o: CurlOpts, method: []const u8, url: []const u8, body: []const u8, 
     if (body.len > 0 and content_type.len > 0 and !(llm.cfgHeader(gpa, &cfg, "Content-Type: ", content_type) catch return null)) return null;
     if (cfg.items.len > llm.KEY_CFG_MAX) return null; // runCurl's precondition: the pipe holds the config whole
     const in_file = body.len > 0 and !(cfgData(gpa, &cfg, body) catch return null);
+    if (in_file and o.memory_only) return null;
 
     var sfx: [8]u8 = undefined;
     io.random(&sfx);
@@ -234,7 +236,8 @@ pub fn curl(o: CurlOpts, method: []const u8, url: []const u8, body: []const u8, 
     const max_time = std.fmt.bufPrint(&max_time_buf, "{d}", .{o.max_time_s}) catch return null;
     var av: std.ArrayListUnmanaged([]const u8) = .empty;
     defer av.deinit(gpa);
-    av.appendSlice(gpa, &.{ "curl", "-sS", "--max-time", max_time, "-X", method, "-K", "-" }) catch return null;
+    // Ignore user curl settings that could log bodies, append extra targets or follow redirects.
+    av.appendSlice(gpa, &.{ "curl", "-q", "-sS", "--max-time", max_time, "-X", method, "-K", "-" }) catch return null;
     if (in_file) av.appendSlice(gpa, &.{ "--data-binary", data_at }) catch return null;
     av.appendSlice(gpa, o.extra) catch return null;
     av.append(gpa, url) catch return null;
@@ -959,13 +962,12 @@ pub fn callback(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     app.vault.putOAuth(pend.uid, CF_PROVIDER, tok.key, tok.refresh_token, tok.expires_at, account.id, base) catch
         return page(res, false, "could not store the credential");
     // Presentation data beside the sealed credential: the account's display name plus the user's own
-    // name/email (user:read — degrades to empties if the grant lacks it). Written before the R2 kick
+    // name/email (user:read — degrades to empties if the grant lacks it). Written before the callback returns
     // so the first status poll after this redirect already carries the profile.
     const uinfo = fetchUserInfo(app, a, tok.key);
     writeProfile(app, pend.uid, .{ .account_id = account.id, .account_name = account.name, .email = uinfo.email, .user_name = uinfo.name });
-    // Cook the R2 backup bucket in the background (bucket create if missing + first sync). Best-effort:
-    // an account without the R2 subscription just records why in the r2 status, login still succeeds.
-    cf_r2.kickSync(app, pend.uid);
+    // A connection is not authorization to copy chat content.
+    cf_r2.revoke(app.io, pend.uid);
     return page(res, true, if (account.name.len > 0) account.name else account.id);
 }
 
@@ -998,7 +1000,7 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             email = p.email;
             user_name = p.user_name;
         }
-        cf_r2.maybeAutoSync(app, u.id);
+        cf_r2.maybeAutoSync(app, u.id, account);
     }
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(app.gpa);
@@ -1022,6 +1024,7 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// everything.
 pub fn logout(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = requireUser(app, req, res) orelse return;
+    cf_r2.revoke(app.io, u.id);
     app.vault.del(u.id, CF_PROVIDER);
     deleteProfile(app, u.id);
     // Drop the cached model list too: within its TTL (and forever via the stale-fallback path) the
@@ -1474,6 +1477,11 @@ test "a body curl's config cannot carry goes whole from a file that never holds 
         defer ScratchWatch.disarm();
         var ub: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&ub, "http://127.0.0.1:{d}/client/v4/objects/k", .{srv.port});
+        // Temporary mode must refuse these same inputs before sending or staging a file.
+        const refused = curl(.{ .gpa = gpa, .io = io, .scratch = root, .body_prefix = ".cftest-body-", .max_time_s = 30, .stdout_limit = 1 << 20, .memory_only = true }, "PUT", url, body, TEST_BEARER, "application/octet-stream");
+        defer if (refused) |x| gpa.free(x);
+        try std.testing.expect(refused == null);
+        try std.testing.expectEqual(@as(u32, 0), try ScratchWatch.leftAfter());
         const r = curl(.{ .gpa = gpa, .io = io, .scratch = root, .body_prefix = ".cftest-body-", .max_time_s = 30, .stdout_limit = 1 << 20 }, "PUT", url, body, TEST_BEARER, "application/octet-stream");
         defer if (r) |x| gpa.free(x);
         srv.stop();

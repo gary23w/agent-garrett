@@ -2024,20 +2024,9 @@ fn callPath(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, comptime kind: 
     return std.fmt.allocPrint(gpa, "{s}/" ++ kind ++ "{s}{s}-{s}" ++ ext, .{ dir, if (tag.len > 0) "-" else "", tag, &hex });
 }
 
-/// The tag's copy of a finished call's request body, or of a streamed call's reply: `{dir}/{kind}-{tag}{ext}`, the
-/// file a replay starts from (keepLast). Every call under the tag leaves its own there, so it holds whichever
-/// finished last. No curl ever reads it.
+/// Filename used by old builds for replays. Retained only for compatibility tests.
 fn lastPath(gpa: std.mem.Allocator, dir: []const u8, comptime kind: []const u8, tag: []const u8, comptime ext: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/" ++ kind ++ "{s}{s}" ++ ext, .{ dir, if (tag.len > 0) "-" else "", tag });
-}
-
-/// A call is over, its curl has exited: its own body (or sink) becomes the tag's copy. The rename replaces the old
-/// copy in one step, so a replay never opens a half-written body, however many siblings finish at once. When the
-/// rename fails (a reader holding the old copy open without delete sharing), the call's file is deleted instead:
-/// the copy is a convenience, and the dir must not keep one body per call.
-fn keepLast(io: std.Io, call_path: []const u8, last_path: []const u8) void {
-    const cwd = std.Io.Dir.cwd();
-    cwd.rename(call_path, cwd, last_path, io) catch cwd.deleteFile(io, call_path) catch {};
 }
 
 /// Whether a file `name` is a request body or stream sink one call wrote under its own name (callPath), never a tag's
@@ -2278,8 +2267,7 @@ var test_before_curl: if (builtin.is_test) ?*const fn () void else void = if (bu
 
 /// POST a fully-formed request body to {base_url}/chat/completions. Returns the raw response JSON (caller
 /// frees) or an error message (ok=false). The key rides the config curl reads from its stdin (keyToCurl), never
-/// the argv and never a file. The body curl sends is a file, the call's own, and `tag` names the copy of it the call
-/// leaves for a replay (keepLast).
+/// the argv and never a file. Scratch belongs to the call and is removed on return.
 /// `budget_tokens` is the max_tokens/num_predict THIS body asked for — it sizes the deadline (see callTimeoutS).
 /// 0 means "unknown/tiny" and yields the historical floor.
 fn post(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const u8, base_url: []const u8, key: []const u8, body: []const u8, budget_tokens: u32) Reply {
@@ -2337,17 +2325,12 @@ fn postUrl(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const
     if (cfg.len > KEY_CFG_MAX) return err(gpa, KEY_CFG_TOO_LONG);
     const reqpath = callPath(gpa, io, run_dir, POST_BODY, tag, ".json") catch return oom(gpa);
     defer gpa.free(reqpath);
-    const lastpath = lastPath(gpa, run_dir, POST_BODY, tag, ".json") catch return oom(gpa);
-    defer gpa.free(lastpath);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = reqpath, .data = body }) catch {
         std.Io.Dir.cwd().deleteFile(io, reqpath) catch {};
         return err(gpa, ERR_WRITE_BODY);
     };
-    // THE BODY IS THE CALL'S OWN. Calls sharing this dir and tag run at once (callPath), and curl reads the body
-    // only when it starts: one .llmreq-<tag>.json for all of them let a sibling's write land first, and this call
-    // sent the sibling's prompt. When the call returns, curl has exited and its body becomes .llmreq-<tag>.json,
-    // the copy a replay starts from (keepLast). It holds no key.
-    defer keepLast(io, reqpath, lastpath);
+    // Remove only our own scratch, after the child exits, even on error.
+    defer std.Io.Dir.cwd().deleteFile(io, reqpath) catch {};
 
     const data_at = std.fmt.allocPrint(gpa, "@{s}", .{reqpath}) catch return oom(gpa);
     defer gpa.free(data_at);
@@ -5438,18 +5421,14 @@ fn streamAttempt(
     // ---- scratch files, every one the call's own (callPath): the request body, the sink ----
     const reqpath = callPath(gpa, io, run_dir, STREAM_BODY, tag, ".json") catch return null;
     defer gpa.free(reqpath);
-    const lastreq = lastPath(gpa, run_dir, STREAM_BODY, tag, ".json") catch return null;
-    defer gpa.free(lastreq);
     const outpath = callPath(gpa, io, run_dir, STREAM_SINK, tag, ".sse") catch return null;
     defer gpa.free(outpath);
-    const lastout = lastPath(gpa, run_dir, STREAM_SINK, tag, ".sse") catch return null;
-    defer gpa.free(lastout);
 
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = reqpath, .data = body }) catch {
         std.Io.Dir.cwd().deleteFile(io, reqpath) catch {};
         return null;
     };
-    defer keepLast(io, reqpath, lastreq); // the body is the call's own until it returns, as in postUrl
+    defer std.Io.Dir.cwd().deleteFile(io, reqpath) catch {};
 
     const data_at = std.fmt.allocPrint(gpa, "@{s}", .{reqpath}) catch return null;
     defer gpa.free(data_at);
@@ -5492,10 +5471,8 @@ fn streamAttempt(
     const argv: []const []const u8 = av.items;
 
     var sink = std.Io.Dir.cwd().createFile(io, outpath, .{ .truncate = true }) catch return null;
-    // The sink is the call's own too: in a shared one, a sibling's curl writes its reply where this call's tail loop
-    // reads. It becomes .stream-<tag>.sse once the call returns. Declared before `defer child.kill`, so it runs
-    // after curl is dead and reaped and nothing holds the file open.
-    defer keepLast(io, outpath, lastout);
+    // Registered before child cleanup so the writer is gone before removal on Windows.
+    defer std.Io.Dir.cwd().deleteFile(io, outpath) catch {};
     if (builtin.is_test) if (test_before_curl) |hold| hold();
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -7424,14 +7401,7 @@ test "a hosted call never puts its key on disk: not while curl runs, and not aft
         // not with curl connected and waiting on the reply (every case reaches the stand-in; curl's --retry may dial
         // twice)...
         try MidCall.expectClean(1, 1);
-        // ...nor once it returned...
-        _ = try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY);
-        // ...while the request body stays, key-free: it is what a replay starts from. Reading it back is also the
-        // proof the scans above looked at the dir this call wrote to.
-        var pb: [128]u8 = undefined;
-        const kept = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&pb, "{s}/.llmreq-{s}.json", .{ root, c.tag }), gpa, .limited(1 << 16));
-        defer gpa.free(kept);
-        try std.testing.expectEqualStrings(body, kept);
+        try std.testing.expectEqual(@as(usize, 0), try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY));
     }
 }
 
@@ -7494,10 +7464,7 @@ test "a streamed call never puts its key on disk: not while curl streams, and no
         // No file held the key while curl was starting, nor while the stand-in held each request. (The fallback posts
         // to loopback in-process, so it starts no second curl; a Stop may kill curl before it dials.)
         try MidCall.expectClean(1, if (c.stop) 0 else c.conns);
-        _ = try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY);
-        var pb: [128]u8 = undefined;
-        const kept = try std.Io.Dir.cwd().statFile(io, try std.fmt.bufPrint(&pb, "{s}/.streamreq-{s}.json", .{ root, c.tag }), .{});
-        try std.testing.expect(kept.size > 0);
+        try std.testing.expectEqual(@as(usize, 0), try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY));
     }
 }
 
@@ -7749,7 +7716,7 @@ const CurlGate = struct {
     }
 };
 
-test "calls running at once under one dir and tag each send their own request body, and the tag keeps one whole body to replay" {
+test "calls running at once under one dir and tag each send their own request body without retaining a replay" {
     // Each call dials a stand-in of its own, so what a stand-in received is exactly what that call's curl read off
     // disk. The gate holds every call until all of them have written their scratch.
     const gpa = std.testing.allocator;
@@ -7818,29 +7785,7 @@ test "calls running at once under one dir and tag each send their own request bo
         try std.testing.expect(std.mem.indexOf(u8, s.request(), "Authorization: Bearer " ++ SCRATCH_TEST_KEY) != null);
     }
 
-    // The calls took their own files along: of all the files left, one holds a body, whole, under the tag's name -
-    // the copy a replay starts from - and none holds the key.
-    _ = try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY);
-    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
-    defer dir.close(io);
-    var holding: usize = 0;
-    var it = dir.iterate();
-    while (try it.next(io)) |ent| {
-        if (ent.kind != .file) continue;
-        const data = try dir.readFileAlloc(io, ent.name, gpa, .limited(1 << 16));
-        defer gpa.free(data);
-        if (std.mem.indexOf(u8, data, "the prompt of call") == null) continue;
-        holding += 1;
-        if (!std.mem.eql(u8, ent.name, ".llmreq-etl.json")) std.debug.print("\na call's body outlived it: {s}\n", .{ent.name});
-    }
-    try std.testing.expectEqual(@as(usize, 1), holding);
-    const copy = try std.Io.Dir.cwd().readFileAlloc(io, root ++ "/.llmreq-etl.json", gpa, .limited(1 << 16));
-    defer gpa.free(copy);
-    var whole: usize = 0;
-    for (bodies) |b| {
-        if (std.mem.eql(u8, copy, b)) whole += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), whole);
+    try std.testing.expectEqual(@as(usize, 0), try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY));
 }
 
 test "streamed calls running at once under one dir and tag each send their own body and read their own reply" {
@@ -7962,34 +7907,7 @@ test "streamed calls running at once under one dir and tag each send their own b
         try std.testing.expectEqualStrings(answers[i], steps[i].content);
     }
 
-    // The calls took their own files along: one file left holds a body and one a reply, under the tag's names, and
-    // none holds the key.
-    _ = try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY);
-    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
-    defer dir.close(io);
-    var holding: usize = 0;
-    var it = dir.iterate();
-    while (try it.next(io)) |ent| {
-        if (ent.kind != .file) continue;
-        const data = try dir.readFileAlloc(io, ent.name, gpa, .limited(1 << 16));
-        defer gpa.free(data);
-        if (std.mem.indexOf(u8, data, "the prompt of stream") == null and std.mem.indexOf(u8, data, "the answer to stream") == null) continue;
-        holding += 1;
-        if (!std.mem.eql(u8, ent.name, ".streamreq-chat.json") and !std.mem.eql(u8, ent.name, ".stream-chat.sse")) std.debug.print("\na call's scratch outlived it: {s}\n", .{ent.name});
-    }
-    try std.testing.expectEqual(@as(usize, 2), holding);
-    const body_copy = try std.Io.Dir.cwd().readFileAlloc(io, root ++ "/.streamreq-chat.json", gpa, .limited(1 << 16));
-    defer gpa.free(body_copy);
-    const reply_copy = try std.Io.Dir.cwd().readFileAlloc(io, root ++ "/.stream-chat.sse", gpa, .limited(1 << 16));
-    defer gpa.free(reply_copy);
-    var bodies_in: usize = 0;
-    var replies_in: usize = 0;
-    for (prompts, answers) |p, a| {
-        if (std.mem.indexOf(u8, body_copy, p) != null) bodies_in += 1;
-        if (std.mem.indexOf(u8, reply_copy, a) != null) replies_in += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), bodies_in);
-    try std.testing.expectEqual(@as(usize, 1), replies_in);
+    try std.testing.expectEqual(@as(usize, 0), try expectNoKeyOnDisk(gpa, io, root, SCRATCH_TEST_KEY));
 }
 
 test "a streamed call whose curl exits before its transfer falls back at once, not at the stream's wall" {
@@ -9296,7 +9214,7 @@ test "a streamed call the engine asked to have silenced keeps its reasoning-off 
     }
 }
 
-test "the scratch sweeps know a call's own body from the copy a replay starts from" {
+test "the scratch sweeps distinguish current call bodies from legacy replays" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();

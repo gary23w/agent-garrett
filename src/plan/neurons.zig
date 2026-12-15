@@ -40,6 +40,8 @@ pub const NeuronLedger = struct {
     gpa: std.mem.Allocator,
     nb: Neuron,
     mu: std.Io.Mutex = .init,
+    // Keep boundary tests independent of wall-clock adjustments during storage I/O.
+    test_now: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {},
 
     pub fn init(gpa: std.mem.Allocator, nb: Neuron) NeuronLedger {
         return .{ .gpa = gpa, .nb = nb };
@@ -150,6 +152,7 @@ pub const NeuronLedger = struct {
     }
 
     fn nowSecs(self: *NeuronLedger) i64 {
+        if (builtin.is_test) if (self.test_now) |now| return now;
         return std.Io.Timestamp.now(self.nb.io, .real).toSeconds();
     }
 
@@ -550,20 +553,19 @@ test "ledger: usage resets once the period is a full PERIOD_SECS old, and a top-
     defer h.stop();
     const L = &h.led;
 
-    // Waiting 30 days is not a test, so the period is aged by writing the record the ledger itself would have
-    // written. Two minutes of slack on the "not yet" side keeps it immune to the wall clock ticking during the
-    // subprocess round trips below; the rollover side sits on the exact `>=` boundary, where drift only helps.
-    const t = L.nowSecs();
-    try L.save(31, .{ .used = 400_000, .topup = 250_000, .period_start = t - PERIOD_SECS + 120 });
+    // Move the clock across the exact boundary without rewriting the record.
+    const start = L.nowSecs();
+    try L.save(31, .{ .used = 400_000, .topup = 250_000, .period_start = start });
+    L.test_now = start + PERIOD_SECS - 1;
     const before = try L.status(31, .pro);
     try std.testing.expectEqual(@as(u64, 400_000), before.used);
-    try std.testing.expectEqual(t - PERIOD_SECS + 120, before.period_start); // still inside: nothing is rewritten
+    try std.testing.expectEqual(start, before.period_start);
     try std.testing.expectEqual(@as(u64, 1_500_000 + 250_000), before.granted);
 
-    try L.save(31, .{ .used = 400_000, .topup = 250_000, .period_start = t - PERIOD_SECS });
+    L.test_now = start + PERIOD_SECS;
     const after = try L.status(31, .pro);
     try std.testing.expectEqual(@as(u64, 0), after.used); // exactly one period old → metered usage is forgiven
-    try std.testing.expect(after.period_start >= t); // …and the next period starts NOW, not at the old mark
+    try std.testing.expectEqual(start + PERIOD_SECS, after.period_start);
     // The top-up is not part of the period: purchased neurons carry over instead of expiring with the month.
     try std.testing.expectEqual(@as(u64, 1_750_000), after.granted);
     try std.testing.expectEqual(@as(i64, 1_750_000), after.balance);
@@ -691,9 +693,7 @@ test "ledger: cursor confirmation failure, period rollover, and legacy baseline 
     var reopened = NeuronLedger.init(h.gpa, L.nb);
     try reopened.chargeRun(76, id, 500);
     try std.testing.expectEqual(@as(u64, 500), (try reopened.status(76, .free)).used);
-    var aged = try reopened.load(76);
-    aged.period_start = reopened.nowSecs() - PERIOD_SECS;
-    try reopened.save(76, aged);
+    reopened.test_now = (try reopened.load(76)).period_start + PERIOD_SECS;
     try std.testing.expectEqual(@as(u64, 0), (try reopened.status(76, .free)).used);
     try reopened.chargeRun(76, id, 500);
     try std.testing.expectEqual(@as(u64, 0), (try reopened.status(76, .free)).used);
@@ -732,9 +732,7 @@ test "ledger: a legacy three-field record retains its credit across keyed top-up
     const after = try reopened.status(73, .free);
     try std.testing.expectEqual(@as(u64, 25), after.used);
     try std.testing.expectEqual(@as(u64, 500_800), after.granted);
-    var aged = try reopened.load(73);
-    aged.period_start = reopened.nowSecs() - PERIOD_SECS;
-    try reopened.save(73, aged);
+    reopened.test_now = after.period_start + PERIOD_SECS;
     try reopened.addTopup(73, 500, id);
     const rolled = try reopened.status(73, .free);
     try std.testing.expectEqual(@as(u64, 0), rolled.used);
@@ -747,6 +745,7 @@ test "ledger: expired top-up IDs can be pruned but cannot be replayed" {
     defer h.stop();
     const L = &h.led;
     const now = L.nowSecs();
+    L.test_now = now;
     var r: Rec = .{ .period_start = now, .topup = MAX_TOPUP_OPS };
     var idbuf: [96]u8 = undefined;
     for (0..MAX_TOPUP_OPS) |i| {

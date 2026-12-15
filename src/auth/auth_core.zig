@@ -25,7 +25,39 @@ pub const User = struct {
 
 pub const UserInfo = struct { id: u64, email: []const u8, plan: Plan, created: i64, banned: bool = false, tool_grants: []const []const u8 = &.{} };
 
-const SessionVal = struct { email: []const u8, created: i64, uid: u64, generation: u64 };
+const SessionTime = struct {
+    wall_s: i64,
+    boot_s: i64,
+
+    fn now(io: std.Io) SessionTime {
+        return .{
+            .boot_s = std.Io.Timestamp.now(io, .boot).toSeconds(),
+            .wall_s = std.Io.Timestamp.now(io, .real).toSeconds(),
+        };
+    }
+
+    // A boot clock is local to this machine and boot. Only the creation time
+    // travels to storage. On reload, grant at most the remaining lifetime.
+    fn deadline(self: SessionTime, created: i64) ?i64 {
+        if (Auth.sessionExpired(created, self.wall_s)) return null;
+        return self.boot_s + (Auth.SESSION_TTL_S - (self.wall_s - created));
+    }
+};
+
+const SessionVal = struct {
+    email: []const u8,
+    created: i64,
+    uid: u64,
+    generation: u64,
+    expires_boot_s: i64,
+
+    fn expired(self: SessionVal, now: SessionTime) bool {
+        // A clock correction can put a login we already witnessed in the future.
+        // Still honor forward jumps and the elapsed-time limit, including sleep.
+        return now.boot_s >= self.expires_boot_s or now.wall_s <= 0 or
+            Auth.sessionExpired(self.created, @max(now.wall_s, self.created));
+    }
+};
 
 pub const AuthError = error{ EmailTaken, BadCredentials, WeakInput, BadEmail, StorageFailure };
 
@@ -436,7 +468,7 @@ pub const Auth = struct {
             for (sscopes) |s| self.gpa.free(s);
             self.gpa.free(sscopes);
         }
-        const now = std.Io.Timestamp.now(self.nb.io, .real).toSeconds();
+        const now = SessionTime.now(self.nb.io);
         for (sscopes) |scope| {
             if (scope.len <= 2) continue; // the scope key is "s_" ++ token
             const enc = (self.nb.get(scope) catch continue) orelse continue;
@@ -446,7 +478,8 @@ pub const Auth = struct {
             const sp = std.json.parseFromSlice(struct { email: []const u8, created: i64 = 0, v: u8 = 0, uid: u64 = 0, generation: u64 = 0 }, self.gpa, json, .{ .ignore_unknown_fields = true }) catch continue;
             defer sp.deinit();
             const owner = self.users.get(sp.value.email);
-            if (sessionExpired(sp.value.created, now) or sp.value.v != 2 or owner == null or owner.?.banned or owner.?.id != sp.value.uid or owner.?.session_generation != sp.value.generation) {
+            const deadline = now.deadline(sp.value.created);
+            if (deadline == null or sp.value.v != 2 or owner == null or owner.?.banned or owner.?.id != sp.value.uid or owner.?.session_generation != sp.value.generation) {
                 self.nb.del(scope);
                 continue;
             }
@@ -455,8 +488,13 @@ pub const Auth = struct {
                 self.gpa.free(tok);
                 continue;
             };
-            // Keep the persisted creation time so a long-running process can enforce expiry on lookup.
-            self.sessions.put(self.gpa, tok, .{ .email = email, .created = sp.value.created, .uid = sp.value.uid, .generation = sp.value.generation }) catch {
+            self.sessions.put(self.gpa, tok, .{
+                .email = email,
+                .created = sp.value.created,
+                .uid = sp.value.uid,
+                .generation = sp.value.generation,
+                .expires_boot_s = deadline.?,
+            }) catch {
                 self.gpa.free(tok);
                 self.gpa.free(email);
             };
@@ -626,12 +664,20 @@ pub const Auth = struct {
 
     fn mintSession(self: *Auth, email: []const u8) ![]u8 {
         const owner = self.users.get(email).?;
+        const now = SessionTime.now(self.nb.io);
+        const created = now.wall_s;
+        const deadline = now.deadline(created) orelse return error.InvalidSessionTime;
         var raw: [24]u8 = undefined;
         self.nb.io.random(&raw);
         const hex = std.fmt.bytesToHex(raw, .lower);
         const token = try self.gpa.dupe(u8, &hex);
-        const created = std.Io.Timestamp.now(self.nb.io, .real).toSeconds();
-        try self.sessions.put(self.gpa, token, .{ .email = try self.gpa.dupe(u8, email), .created = created, .uid = owner.id, .generation = owner.session_generation });
+        try self.sessions.put(self.gpa, token, .{
+            .email = try self.gpa.dupe(u8, email),
+            .created = created,
+            .uid = owner.id,
+            .generation = owner.session_generation,
+            .expires_boot_s = deadline,
+        });
         const sv = try std.fmt.allocPrint(self.gpa, "{{\"v\":2,\"email\":\"{s}\",\"created\":{d},\"uid\":{d},\"generation\":{d}}}", .{ email, created, owner.id, owner.session_generation });
         defer self.gpa.free(sv);
         const enc = try b64(self.gpa, sv);
@@ -646,7 +692,7 @@ pub const Auth = struct {
         self.mu.lockUncancelable(self.nb.io);
         defer self.mu.unlock(self.nb.io);
         const session = self.sessions.get(token) orelse return null;
-        if (sessionExpired(session.created, std.Io.Timestamp.now(self.nb.io, .real).toSeconds())) {
+        if (session.expired(SessionTime.now(self.nb.io))) {
             self.removeSessionLocked(token);
             return null;
         }
@@ -878,6 +924,52 @@ pub const Auth = struct {
         return true;
     }
 
+    /// Resolve the configured Desk owner under the account lock. Never substitute
+    /// the first registered login if a named administrator is missing.
+    pub fn hostId(self: *Auth) ?u64 {
+        self.mu.lockUncancelable(self.nb.io);
+        defer self.mu.unlock(self.nb.io);
+        if (self.admin_email) |email| {
+            const owner = self.users.get(email) orelse return null;
+            return if (owner.banned) null else owner.id;
+        }
+        var it = self.users.valueIterator();
+        while (it.next()) |user| if (!user.banned and self.isAdmin(user.*)) return user.id;
+        return null;
+    }
+
+    pub const WebLogin = struct {
+        id: u64,
+        email: []const u8,
+        banned: bool,
+        admin: bool,
+
+        fn newestFirst(_: void, a: WebLogin, b: WebLogin) bool {
+            return a.id > b.id;
+        }
+    };
+
+    pub const LoginPage = struct { users: []WebLogin, page: usize, total: usize };
+
+    /// Own only the displayed strings before unlocking. A concurrent deletion
+    /// can free the backing User while Desk is reading connection status.
+    pub fn webLogins(self: *Auth, arena: std.mem.Allocator, requested: usize, size: usize) !LoginPage {
+        if (size == 0 or size > 50) return error.InvalidPageSize;
+        self.mu.lockUncancelable(self.nb.io);
+        defer self.mu.unlock(self.nb.io);
+        const rows = try arena.alloc(WebLogin, self.users.count());
+        var it = self.users.valueIterator();
+        for (rows) |*row| {
+            const user = it.next().?;
+            row.* = .{ .id = user.id, .email = user.email, .banned = user.banned, .admin = self.isAdmin(user.*) };
+        }
+        std.mem.sort(WebLogin, rows, {}, WebLogin.newestFirst);
+        const page = @min(requested, (rows.len -| 1) / size);
+        const visible = rows[page * size .. @min((page + 1) * size, rows.len)];
+        for (visible) |*row| row.email = try arena.dupe(u8, row.email);
+        return .{ .users = visible, .total = rows.len, .page = page };
+    }
+
     pub fn listUsers(self: *Auth, gpa: std.mem.Allocator) ![]UserInfo {
         self.mu.lockUncancelable(self.nb.io);
         defer self.mu.unlock(self.nb.io);
@@ -899,6 +991,40 @@ test "warm fails closed when user enumeration is unavailable" {
     try std.testing.expectEqual(@as(usize, 0), auth.userCount());
 }
 
+test "a live login survives a backward clock step without extending its lifetime" {
+    const login: SessionTime = .{ .wall_s = 1_800_000_000, .boot_s = 500 };
+    const session: SessionVal = .{
+        .email = "u@x.co",
+        .created = login.wall_s,
+        .uid = 1,
+        .generation = 0,
+        .expires_boot_s = login.deadline(login.wall_s).?,
+    };
+    const corrected: SessionTime = .{ .wall_s = login.wall_s - 2, .boot_s = login.boot_s + 1 };
+    try std.testing.expect(!session.expired(corrected));
+    // The same timestamp from disk has no trusted elapsed-time history.
+    try std.testing.expect(corrected.deadline(session.created) == null);
+    try std.testing.expect(!session.expired(.{ .wall_s = corrected.wall_s, .boot_s = login.boot_s + Auth.SESSION_TTL_S - 1 }));
+    try std.testing.expect(session.expired(.{ .wall_s = corrected.wall_s, .boot_s = login.boot_s + Auth.SESSION_TTL_S }));
+    try std.testing.expect(session.expired(.{ .wall_s = login.wall_s + Auth.SESSION_TTL_S, .boot_s = login.boot_s + 1 }));
+}
+
+test "a restored session keeps only its remaining lifetime across a clock correction" {
+    const reload: SessionTime = .{ .wall_s = 1_800_000_000, .boot_s = 90 };
+    const created = reload.wall_s - Auth.SESSION_TTL_S + 3;
+    const session: SessionVal = .{
+        .email = "u@x.co",
+        .created = created,
+        .uid = 1,
+        .generation = 0,
+        .expires_boot_s = reload.deadline(created).?,
+    };
+    try std.testing.expect(!session.expired(.{ .wall_s = reload.wall_s - 5, .boot_s = 92 }));
+    try std.testing.expect(session.expired(.{ .wall_s = reload.wall_s - 5, .boot_s = 93 }));
+    try std.testing.expect(reload.deadline(reload.wall_s - Auth.SESSION_TTL_S) == null);
+    try std.testing.expect(reload.deadline(0) == null);
+}
+
 // Exercise the live lookup: startup cleanup alone cannot expire a token on a long-running server.
 
 test "whoami expires loaded sessions during a long-running process" {
@@ -918,16 +1044,19 @@ test "whoami expires loaded sessions during a long-running process" {
         .plan = .free,
         .created = 1,
     });
-    const now = std.Io.Timestamp.now(io, .real).toSeconds();
+    const clock = SessionTime.now(io);
+    const now = clock.wall_s;
     try auth.sessions.put(gpa, try gpa.dupe(u8, "fresh"), .{
         .email = try gpa.dupe(u8, email),
         .created = now - 60,
+        .expires_boot_s = clock.deadline(now - 60).?,
         .uid = 1,
         .generation = 0,
     });
     try auth.sessions.put(gpa, try gpa.dupe(u8, "expired"), .{
         .email = try gpa.dupe(u8, email),
         .created = now - Auth.SESSION_TTL_S - 10,
+        .expires_boot_s = clock.boot_s,
         .uid = 1,
         .generation = 0,
     });
@@ -954,6 +1083,7 @@ test "logoutChecked rejects live token use and reports a failed stored delete on
     try auth.sessions.put(gpa, try gpa.dupe(u8, token), .{
         .email = try gpa.dupe(u8, "u@x.co"),
         .created = std.Io.Timestamp.now(io, .real).toSeconds(),
+        .expires_boot_s = std.Io.Timestamp.now(io, .boot).toSeconds() + Auth.SESSION_TTL_S,
         .uid = 1,
         .generation = 0,
     });
@@ -982,6 +1112,7 @@ test "moderation storage failure keeps bans effective and refuses an unban" {
     try auth.sessions.put(gpa, try gpa.dupe(u8, "active"), .{
         .email = try gpa.dupe(u8, email),
         .created = std.Io.Timestamp.now(io, .real).toSeconds(),
+        .expires_boot_s = std.Io.Timestamp.now(io, .boot).toSeconds() + Auth.SESSION_TTL_S,
         .uid = 1,
         .generation = 0,
     });

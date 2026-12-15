@@ -21,35 +21,37 @@ const RETRY_MS = 3000;
 const VERSION = chrome.runtime.getManifest().version;
 const BROWSER = navigator.userAgent.includes("Edg/") ? "edge" : "chrome";
 
-let running = false; // one poll loop at a time, even if several wake-ups race
-let stop = false;
+let polling = null;
+let changingLink = false;
 
 // ---------------------------------------------------------------------------- config
 
 async function cfg() {
-  const d = await chrome.storage.local.get(["port", "token", "paused"]);
-  return { port: d.port || 0, token: d.token || "", paused: !!d.paused };
+  const d = await chrome.storage.local.get(["port", "token", "paused", "disconnected", "fixedPort"]);
+  return { port: d.port || 0, token: d.token || "", paused: !!d.paused, disconnected: !!d.disconnected, fixedPort: !!d.fixedPort };
 }
 
 const base = (port) => `http://127.0.0.1:${port}/api/v1/browser/ext`;
 
 // Find the veil on this machine and pair with it. Pairing is loopback-only server-side, so this only ever
 // succeeds from the user's own computer.
-async function connect(preferPort) {
-  const ports = preferPort ? [preferPort, ...DEFAULT_PORTS] : DEFAULT_PORTS;
+async function connect(preferPort, fixedPort, signal) {
+  // A port typed by the user is a choice of instance. Only auto-discovery may try other ports.
+  const ports = fixedPort ? [preferPort] : new Set([preferPort, ...DEFAULT_PORTS].filter(Boolean));
   for (const port of ports) {
+    if (signal?.aborted) return null;
     try {
       const hello = await fetch(`${base(port)}/hello`, { signal: AbortSignal.timeout(1500) });
       if (!hello.ok) continue;
       const who = await hello.json();
-      if (who.app !== "agent-garrett") continue;
+      if (signal?.aborted || who.app !== "agent-garrett") continue;
 
       const paired = await fetch(`${base(port)}/pair`, { method: "POST", signal: AbortSignal.timeout(3000) });
       if (!paired.ok) continue;
       const { token } = await paired.json();
-      if (!token) continue;
+      if (signal?.aborted || !token) continue;
 
-      await chrome.storage.local.set({ port, token, protocol: who.protocol });
+      await chrome.storage.local.set({ port, token, protocol: who.protocol, fixedPort, disconnected: false });
       return { port, token };
     } catch (_) {
       // A closed port, a different app answering, or a timeout. Try the next one.
@@ -179,14 +181,17 @@ function drainEvents() {
 // ---------------------------------------------------------------------------- the poll loop
 
 async function loop() {
-  if (running) return;
-  running = true;
-  stop = false;
+  if (polling || changingLink) return;
+  const controller = new AbortController();
+  polling = controller;
+  const { signal } = controller;
   try {
-    while (!stop) {
-      let { port, token, paused } = await cfg();
+    while (!signal.aborted) {
+      let { port, token, paused, disconnected, fixedPort } = await cfg();
+      if (disconnected || signal.aborted) return;
       if (!token || !port) {
-        const got = await connect(port);
+        const got = await connect(port, fixedPort, signal);
+        if (signal.aborted) return;
         if (!got) {
           await sleep(RETRY_MS);
           continue;
@@ -199,8 +204,9 @@ async function loop() {
       try {
         const r = await fetch(url, {
           headers: { "x-veil-ext-token": token },
-          signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]),
         });
+        if (signal.aborted) return;
         if (r.status === 401) {
           // The server restarted and minted a new token. Re-pair rather than spinning on 401s.
           await chrome.storage.local.remove("token");
@@ -212,6 +218,7 @@ async function loop() {
         }
         batch = (await r.json()).cmds || [];
       } catch (_) {
+        if (signal.aborted) return;
         // Server down, restarting, or the long poll timed out on our side. Neither is an error worth
         // surfacing — back off briefly and poll again.
         await sleep(RETRY_MS);
@@ -221,12 +228,14 @@ async function loop() {
       // Sequentially, not in parallel: the commands in one batch are steps of one interaction (move, press,
       // release), and running them concurrently would scramble the order the page sees them in.
       for (const cmd of batch) {
+        if (paused || signal.aborted) break;
         let payload;
         try {
           payload = { id: cmd.id, result: await execute(cmd) };
         } catch (e) {
           payload = { id: cmd.id, err: String((e && e.message) || e) };
         }
+        if (signal.aborted) break;
         try {
           await fetch(`${base(port)}/result`, {
             method: "POST",
@@ -240,7 +249,7 @@ async function loop() {
       }
     }
   } finally {
-    running = false;
+    if (polling === controller) polling = null;
   }
 }
 
@@ -274,41 +283,45 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (sender.id !== chrome.runtime.id || !String(sender.url || "").startsWith(chrome.runtime.getURL(""))) return reply({ ok: false });
     if (msg.type === "status") {
       const c = await cfg();
-      reply({ port: c.port, paused: c.paused, linked: !!c.token && !!c.port, tabId: await getTab(), browser: BROWSER, version: VERSION, running });
+      reply({ port: c.port, paused: c.paused, linked: !c.disconnected && !!c.token && !!c.port, disconnected: c.disconnected, tabId: await getTab(), browser: BROWSER, version: VERSION, running: !!polling });
       return;
     }
-    if (msg.type === "connect") {
-      await chrome.storage.local.set({ port: msg.port || 0, paused: false });
-      await chrome.storage.local.remove("token");
-      const got = await connect(msg.port);
-      loop();
-      reply({ ok: !!got, port: got?.port });
-      return;
-    }
-    if (msg.type === "pause") {
-      await chrome.storage.local.set({ paused: !!msg.paused });
-      if (msg.paused) {
-        const tabId = await getTab();
-        if (tabId) await closeTab(tabId); // hand the tab back rather than leaving it attached and idle
-      }
-      loop();
-      reply({ ok: true });
-      return;
-    }
-    if (msg.type === "disconnect") {
+    if (changingLink || !["connect", "disconnect", "pause"].includes(msg.type)) return reply({ ok: false });
+    if (msg.type === "connect" && (!Number.isInteger(msg.port) || msg.port < 0 || msg.port > 65535)) return reply({ ok: false });
+    changingLink = true;
+    polling?.abort();
+    polling = null;
+    try {
       const { port, token } = await cfg();
-      const tabId = await getTab();
-      if (tabId) await closeTab(tabId);
-      if (port && token) {
-        await fetch(`${base(port)}/bye`, { method: "POST", headers: { "x-veil-ext-token": token } }).catch(() => {});
+      if (msg.type === "pause") {
+        if (!token) return reply({ ok: false });
+        await chrome.storage.local.set({ paused: !!msg.paused });
+        if (msg.paused) await closeTab(await getTab());
+        return reply({ ok: true });
       }
-      await chrome.storage.local.remove(["token", "port"]);
-      stop = true;
+
+      // Remember Disconnect across alarm wake-ups and service worker restarts.
+      // A failed explicit connection also stays offline until the user retries.
+      await chrome.storage.local.set({ disconnected: true, paused: false, token: "", port: 0, fixedPort: false });
+      if (port && token) {
+        const tabId = await getTab();
+        if (tabId) await closeTab(tabId);
+        await fetch(`${base(port)}/bye`, {
+          method: "POST", headers: { "x-veil-ext-token": token }, signal: AbortSignal.timeout(2000),
+        }).catch(() => {});
+      }
+      events = [];
+      dropped = 0;
+      if (msg.type === "connect") {
+        const got = await connect(msg.port, !!msg.port);
+        return reply({ ok: !!got, port: got?.port });
+      }
       reply({ ok: true });
-      return;
+    } finally {
+      changingLink = false;
+      loop();
     }
-    reply({ ok: false });
-  })();
+  })().catch(() => reply({ ok: false }));
   return true; // keeps the message channel open for the async reply
 });
 

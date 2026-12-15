@@ -5,11 +5,8 @@
 //! conversation under the user's data, `_chat/convs/web-{chat id}/messages.jsonl`: the same folder and line
 //! format a chat started here has, so the conversation list and the desk show it with no code of their own.
 //!
-//! ONE WAY, AND APPEND ONLY. The service has no way to accept a conversation written elsewhere, so nothing
-//! here goes up. Coming down, a message is appended once (`.web_sync` beside the log remembers which), and
-//! the log is never rewritten: whatever was added to the conversation on this computer stays.
-//!
-//! A pass runs right after a sign-in and then at most every EVERY_S, off the status poll (kick).
+//! Background imports require an explicit choice for the current sign-in. The
+//! service keeps web chats. Sending a message in one is always a hosted turn.
 
 const std = @import("std");
 const httpz = @import("httpz");
@@ -19,6 +16,7 @@ const garrett = @import("../worker/garrett.zig"); // rpc: the one MCP call
 const garrett_oauth = @import("garrett_oauth.zig");
 const chat_engine = @import("../worker/chat/engine.zig"); // endTurn: a cloud turn holds the conversation's turn slot
 const App = http.App;
+const seal = @import("garrett_seal.zig");
 
 const EVERY_S: i64 = 300;
 /// The newest chats one pass reads (the service lists newest first).
@@ -28,7 +26,64 @@ const SEEN_FILE = ".web_sync";
 var running: std.atomic.Value(bool) = .init(false);
 var last_s: std.atomic.Value(i64) = .init(0);
 
-const Job = struct { app: *App, uid: u64 };
+// Desktop owner only. The session number invalidates a grant across logout,
+// even when the next Garrett account uses the same local user id.
+const Consent = struct { uid: u64, gen: u64, serial: u64 };
+var consent: ?Consent = null;
+var serial: u64 = 0;
+const Job = struct { app: *App, uid: u64, ticket: Consent };
+
+fn current(io: std.Io, uid: u64) ?Consent {
+    mirror_mtx.lockUncancelable(io);
+    defer mirror_mtx.unlock(io);
+    const c = consent orelse return null;
+    return if (c.uid == uid and c.gen == seal.generation()) c else null;
+}
+
+pub fn enabled(io: std.Io, uid: u64) bool {
+    return current(io, uid) != null;
+}
+
+fn choose(io: std.Io, uid: u64, gen: u64, on: bool) bool {
+    mirror_mtx.lockUncancelable(io);
+    defer mirror_mtx.unlock(io);
+    if (gen != seal.generation()) return false;
+    serial +%= 1;
+    consent = if (on) .{ .uid = uid, .gen = gen, .serial = serial } else null;
+    last_s.store(0, .monotonic);
+    return true;
+}
+
+pub fn setSync(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = http.requireAdmin(app, req, res) orelse return;
+    if (http.viaProxy(req) or !http.isLoopbackPeer(req.address)) {
+        res.status = 403;
+        return res.json(.{ .ok = false }, .{});
+    }
+    const gen = seal.generation();
+    const Choice = struct { enabled: bool };
+    const b = (req.json(Choice) catch null) orelse return http.badReq(res, "Choose whether to import web chats.");
+    if (b.enabled and !garrett_oauth.signedIn(app, u.id)) return http.badReq(res, "Sign in with your browser to import web chats.");
+    if (!choose(app.io, u.id, gen, b.enabled)) return http.badReq(res, "Sign-in changed. Try again.");
+    if (b.enabled) kick(app, u.id, true);
+    try res.json(.{ .ok = true, .enabled = b.enabled }, .{});
+}
+
+test "privacy: web chat imports require a fresh choice for each sign-in" {
+    const io = std.testing.io;
+    const gen = seal.generation();
+    try std.testing.expect(!enabled(io, 1));
+    try std.testing.expect(choose(io, 1, gen, true));
+    try std.testing.expect(enabled(io, 1) and !enabled(io, 2));
+    const first = current(io, 1).?;
+    try std.testing.expect(choose(io, 1, gen, false));
+    try std.testing.expect(!enabled(io, 1));
+    try std.testing.expect(choose(io, 1, gen, true));
+    try std.testing.expect(first.serial != current(io, 1).?.serial);
+    seal.forget(io);
+    try std.testing.expect(!enabled(io, 1));
+    try std.testing.expect(!choose(io, 1, gen, true));
+}
 
 fn nowS(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toSeconds();
@@ -36,6 +91,7 @@ fn nowS(io: std.Io) i64 {
 
 /// Start a pass in the background unless one is running or (without `now`) one ran inside EVERY_S.
 pub fn kick(app: *App, uid: u64, now: bool) void {
+    const ticket = current(app.io, uid) orelse return;
     const t = nowS(app.io);
     if (!now and t - last_s.load(.monotonic) < EVERY_S) return;
     if (running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
@@ -44,7 +100,7 @@ pub fn kick(app: *App, uid: u64, now: bool) void {
         running.store(false, .release);
         return;
     };
-    job.* = .{ .app = app, .uid = uid };
+    job.* = .{ .app = app, .uid = uid, .ticket = ticket };
     if (vthread.spawn("garrett-chats", thread, .{job})) |th| th.detach() else |_| {
         app.gpa.destroy(job);
         running.store(false, .release);
@@ -55,26 +111,29 @@ fn thread(job: *Job) void {
     defer running.store(false, .release);
     const app = job.app;
     const uid = job.uid;
+    const ticket = job.ticket;
     app.gpa.destroy(job);
-    pass(app, uid);
+    pass(app, uid, ticket);
 }
 
-fn pass(app: *App, uid: u64) void {
+fn pass(app: *App, uid: u64, ticket: Consent) void {
+    if ((current(app.io, uid) orelse return).serial != ticket.serial) return;
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const creds = garrett_oauth.credsFor(app, uid, a) orelse return;
     const c: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = creds.mcp_url, .token = creds.token };
+    if ((current(app.io, uid) orelse return).serial != ticket.serial) return;
     const listed = toolCall(c, a, "garrett_chat_list", "{}") orelse return;
     const chats = arrayOf(listed, "chats") orelse return;
     for (chats, 0..) |chat, i| {
-        if (i >= MAX_CHATS) break;
+        if (i >= MAX_CHATS or (current(app.io, uid) orelse return).serial != ticket.serial) break;
         const id = strOf(chat, "id");
-        if (!validChatId(id)) continue;
+        if (!validChatId(id) or removed(app, uid, id)) continue;
         const args = std.fmt.allocPrint(a, "{{\"chat_id\":\"{s}\"}}", .{id}) catch return;
         const history = toolCall(c, a, "garrett_chat_get", args) orelse continue;
         const messages = arrayOf(history, "messages") orelse continue;
-        mirror(app, uid, a, id, messages);
+        mirror(app, uid, a, id, messages, ticket.gen, ticket.serial);
     }
 }
 
@@ -170,11 +229,71 @@ fn render(gpa: std.mem.Allocator, messages: []const std.json.Value, seen: []cons
     }
 }
 
-var mirror_mtx: std.Io.Mutex = .init; // a pass and a cloud turn may land the same chat at once
+// Persist just a digest of a removed remote ID outside its conversation.
+// A later sync must not re-download a removed chat or append an in-flight page.
+fn marker(app: *App, uid: u64, id: []const u8, buf: []u8) ?[]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+    return std.fmt.bufPrint(buf, "{s}/u{d}/_chat/.removed/{s}", .{ app.data, uid, std.fmt.bytesToHex(digest, .lower) }) catch null;
+}
 
-fn mirror(app: *App, uid: u64, a: std.mem.Allocator, id: []const u8, messages: []const std.json.Value) void {
+pub fn removed(app: *App, uid: u64, id: []const u8) bool {
+    var pb: [1024]u8 = undefined;
+    const path = marker(app, uid, id, &pb) orelse return true;
+    std.Io.Dir.cwd().access(app.io, path, .{}) catch |err| return err != error.FileNotFound;
+    return true;
+}
+
+pub fn suppressMirror(app: *App, uid: u64, id: []const u8) !void {
+    if (!validChatId(id)) return error.InvalidId;
     mirror_mtx.lockUncancelable(app.io);
     defer mirror_mtx.unlock(app.io);
+    var pb: [1024]u8 = undefined;
+    const path = marker(app, uid, id, &pb) orelse return error.PathTooLong;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(app.io, std.fs.path.dirname(path).?);
+    try cwd.writeFile(app.io, .{ .sub_path = path, .data = "" });
+}
+
+test "privacy: deleting a mirrored chat prevents late responses and new polls from restoring it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const root = "zig-private-mirror";
+    const ta = try http.testApp(gpa, io, root);
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    const messages = try std.json.parseFromSliceLeaky([]const std.json.Value, a, "[{\"id\":\"t1\",\"role\":\"user\",\"text\":\"synthetic\",\"state\":\"accepted\"}]", .{});
+    const dir = root ++ "/u1/_chat/convs/web-" ++ id;
+    try std.testing.expect(choose(io, 1, seal.generation(), true));
+    const old = current(io, 1).?;
+    try std.testing.expect(choose(io, 1, seal.generation(), false));
+    mirror(&ta.app, 1, a, id, messages, old.gen, old.serial);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dir, .{}));
+    mirror(&ta.app, 1, a, id, messages, seal.generation(), null);
+    try std.Io.Dir.cwd().access(io, dir ++ "/messages.jsonl", .{});
+    try suppressMirror(&ta.app, 1, id);
+    try std.Io.Dir.cwd().deleteTree(io, dir);
+    try std.testing.expect(removed(&ta.app, 1, id));
+    try std.testing.expect(!removed(&ta.app, 2, id));
+    mirror(&ta.app, 1, a, id, messages, seal.generation(), null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dir, .{}));
+}
+
+var mirror_mtx: std.Io.Mutex = .init; // a pass and a cloud turn may land the same chat at once
+
+fn mirror(app: *App, uid: u64, a: std.mem.Allocator, id: []const u8, messages: []const std.json.Value, gen: u64, sync_serial: ?u64) void {
+    mirror_mtx.lockUncancelable(app.io);
+    defer mirror_mtx.unlock(app.io);
+    if (gen != seal.generation()) return;
+    if (sync_serial) |expected| {
+        const c = consent orelse return;
+        if (c.uid != uid or c.gen != gen or c.serial != expected) return;
+    }
+    // A deletion may have landed while the download was in flight.
+    if (!validChatId(id) or removed(app, uid, id)) return;
     const dir = std.fmt.allocPrint(a, "{s}/u{d}/_chat/convs/web-{s}", .{ app.data, uid, id }) catch return;
     const seen_path = std.fmt.allocPrint(a, "{s}/" ++ SEEN_FILE, .{dir}) catch return;
     const log_path = std.fmt.allocPrint(a, "{s}/messages.jsonl", .{dir}) catch return;
@@ -233,7 +352,7 @@ fn uuid(io: std.Io, out: *[36]u8) void {
     }
 }
 
-const Send = struct { app: *App, uid: u64, conv: [64]u8, conv_len: usize, text: []u8, ctrl_at: u64 };
+const Send = struct { app: *App, uid: u64, gen: u64, conv: [64]u8, conv_len: usize, text: []u8, ctrl_at: u64 };
 
 /// Run `text` as the next prompt of the web chat `conv`, in the background. The caller holds the
 /// conversation's turn slot; this releases it and then writes the turn's `done`.
@@ -245,7 +364,7 @@ pub fn spawnSend(app: *App, uid: u64, conv: []const u8, text: []const u8) void {
         app.gpa.destroy(job);
         return finish(app, uid, conv, "out of memory");
     };
-    job.* = .{ .app = app, .uid = uid, .conv = undefined, .conv_len = @min(conv.len, 64), .text = copy, .ctrl_at = ctrl_at };
+    job.* = .{ .app = app, .uid = uid, .gen = seal.generation(), .conv = undefined, .conv_len = @min(conv.len, 64), .text = copy, .ctrl_at = ctrl_at };
     @memcpy(job.conv[0..job.conv_len], conv[0..job.conv_len]);
     if (vthread.spawn("garrett-send", sendThread, .{job})) |th| th.detach() else |_| {
         app.gpa.free(copy);
@@ -262,11 +381,12 @@ fn sendThread(job: *Send) void {
     @memcpy(conv, job.conv[0..job.conv_len]);
     const text = job.text;
     const ctrl_at = job.ctrl_at;
+    const gen = job.gen;
     app.gpa.destroy(job);
     defer app.gpa.free(text);
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
-    finish(app, uid, conv, sendTurn(app, uid, conv, text, ctrl_at, arena.allocator()));
+    finish(app, uid, conv, sendTurn(app, uid, conv, text, ctrl_at, arena.allocator(), gen));
 }
 
 /// The conversation's control.jsonl, where POST .../control writes the user's Stop.
@@ -374,11 +494,13 @@ fn follow(c: garrett.Ctx, a: std.mem.Allocator, first: std.json.Value, poll: []c
 }
 
 /// Bring the chat's whole history down into the conversation (the mirror) and hand it back.
-fn land(app: *App, uid: u64, c: garrett.Ctx, a: std.mem.Allocator, chat: []const u8) []const std.json.Value {
+fn land(app: *App, uid: u64, c: garrett.Ctx, a: std.mem.Allocator, chat: []const u8, gen: u64) []const std.json.Value {
+    if (gen != seal.generation()) return &.{};
     const history_args = std.fmt.allocPrint(a, "{{\"chat_id\":\"{s}\"}}", .{chat}) catch return &.{};
     const history = toolCall(c, a, "garrett_chat_get", history_args);
     const messages: []const std.json.Value = if (history) |h| arrayOf(h, "messages") orelse &.{} else &.{};
-    mirror(app, uid, a, chat, messages);
+    mirror(app, uid, a, chat, messages, gen, null);
+    if (gen != seal.generation()) return &.{};
     return messages;
 }
 
@@ -422,7 +544,8 @@ const STOP_UNCONFIRMED = "Stopped here, but Agent Garrett did not confirm the st
 
 /// The turn itself. Null when the reply landed, or when the user stopped it and the service took the cancel;
 /// otherwise what to tell the user. `ctrl_at`: where this turn starts reading control.jsonl for a Stop.
-fn sendTurn(app: *App, uid: u64, conv: []const u8, text: []const u8, ctrl_at: u64, a: std.mem.Allocator) ?[]const u8 {
+fn sendTurn(app: *App, uid: u64, conv: []const u8, text: []const u8, ctrl_at: u64, a: std.mem.Allocator, gen: u64) ?[]const u8 {
+    if (gen != seal.generation()) return "Sign-in changed.";
     const chat = webChat(conv) orelse return "this is not a web chat";
     event(app, uid, conv, "message", "content", text, "user");
     if (text.len > MESSAGE_MAX) return "A message to a web chat can be up to 4,000 characters.";
@@ -435,6 +558,7 @@ fn sendTurn(app: *App, uid: u64, conv: []const u8, text: []const u8, ctrl_at: u6
     http.jstr(a, &args, text) catch return "out of memory";
     args.append(a, '}') catch return "out of memory";
     event(app, uid, conv, "status", "text", "Agent Garrett is working on it", "");
+    if (gen != seal.generation()) return "Sign-in changed.";
     const sent = toolCall(c, a, "garrett_chat_send", args.items) orelse return REFUSED;
     const poll = std.fmt.allocPrint(a, "{{\"chat_id\":\"{s}\",\"request_id\":\"{s}\"}}", .{ chat, id }) catch return "out of memory";
     const ctrl_path = controlPath(a, app, uid, conv) orelse return "out of memory";
@@ -443,7 +567,7 @@ fn sendTurn(app: *App, uid: u64, conv: []const u8, text: []const u8, ctrl_at: u6
         .waited_out => return "Agent Garrett is still working. The reply will appear here when the chat next syncs.",
         .lost => return "Lost contact with Agent Garrett. The reply will appear here when the chat next syncs.",
         .stopped => |confirmed| {
-            _ = land(app, uid, c, a, chat); // the prompt is kept here too, as the web app keeps it
+            _ = land(app, uid, c, a, chat, gen); // the prompt is kept here too, as the web app keeps it
             if (confirmed) return null; // the desk has already shown "(stopped)"
             // Unconfirmed even after follow()'s retry: hand the conversation back anyway. The service may still
             // be writing that reply, and since it runs an account's turns one at a time, the next message may
@@ -451,7 +575,7 @@ fn sendTurn(app: *App, uid: u64, conv: []const u8, text: []const u8, ctrl_at: u6
             return STOP_UNCONFIRMED;
         },
     };
-    const messages = land(app, uid, c, a, chat);
+    const messages = land(app, uid, c, a, chat, gen);
     if (!std.mem.eql(u8, strOf(receipt, "state"), "complete")) {
         const why = strOf(receipt, "error");
         return if (why.len > 0) (a.dupe(u8, why) catch REFUSED) else "Agent Garrett stopped before it replied.";

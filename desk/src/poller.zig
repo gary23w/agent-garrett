@@ -10,6 +10,7 @@ const Io = std.Io;
 const store_mod = @import("store.zig");
 const scan = @import("scan.zig");
 const netcli = @import("netcli.zig");
+const webapp = @import("webapp.zig");
 const garrett_account = @import("garrett.zig"); // Account.parse
 const log = @import("log.zig");
 
@@ -203,11 +204,20 @@ pub const Poller = struct {
                 .sched_run => self.doSchedRun(c.idStr()),
                 .oauth_cf_login => self.doOauthCfLogin(),
                 .oauth_cf_logout => self.doOauthCfLogout(),
-                .cf_tunnel_on => self.doCfTunnel(true, std.mem.eql(u8, c.idStr(), "domain"), c.textStr()),
-                .cf_tunnel_off => self.doCfTunnel(false, false, ""),
+                .cf_tunnel_off => self.closeCfTunnel(),
                 .garrett_deploy => self.openUrl("https://agent.garrettstimpson.ca/dashboard"),
                 .garrett_connect => self.doGarrett(c.textStr()),
                 .garrett_login => self.doGarrettLogin(),
+                .web_app => self.doWebApp(),
+                .web_open => {
+                    self.store.lock();
+                    const local = netcli.localHost(self.store.settings.hostStr());
+                    const port_now = self.store.settings.port;
+                    self.store.unlock();
+                    var addr: [64]u8 = undefined;
+                    if (local) self.openUrl(std.fmt.bufPrint(&addr, "http://127.0.0.1:{d}/", .{port_now}) catch unreachable);
+                },
+                .garrett_web_sync => self.doWebSync(std.mem.eql(u8, c.textStr(), "true")),
                 .garrett_account => self.refreshAccount(true),
                 .garrett_setting => self.doGarrettSetting(c.idStr(), c.textStr()),
                 .garrett_new_chat => self.doGarrettNewChat(),
@@ -226,6 +236,25 @@ pub const Poller = struct {
                 .lineage_reject => self.doLineageDecide(c.idStr(), c.textStr(), false),
             }
         }
+    }
+
+    fn doWebApp(self: *Poller) void {
+        const store = self.store;
+        var token: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &token);
+        store.lock();
+        var request = store.web_request;
+        store.web_request.wipe();
+        defer request.wipe();
+        const local = netcli.localHost(store.settings.hostStr()) and store.settings.port == request.port;
+        const n = @min(token.len, store.settings.tokenStr().len);
+        @memcpy(token[0..n], store.settings.tokenStr()[0..n]);
+        store.unlock();
+        const result = if (local) webapp.run(self.io, self.gpa, token[0..n], &request) else webapp.State.failure(request.port, "Connection changed. Refresh to reconnect.");
+        store.lock();
+        defer store.unlock();
+        store.web = if (request.port == store.settings.port and netcli.localHost(store.settings.hostStr()) and
+            std.mem.eql(u8, token[0..n], store.settings.tokenStr())) result else .{};
     }
 
     /// Snapshot the bearer token under the store lock into `tbuf` (the doDeploy/doDelete pattern, shared).
@@ -1161,6 +1190,20 @@ pub const Poller = struct {
         self.store.pushNotif(title, if (reason.len > 0) reason else "Opened in your browser. Finish there, then press Refresh.", 0);
     }
 
+    fn doWebSync(self: *Poller, on: bool) void {
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettWebSync(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), on) orelse {
+            self.store.pushNotif("Web chat import unchanged", "Check the local server.", 2);
+            return;
+        };
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status != 200) {
+            self.store.pushNotif("Web chat import unchanged", "Check your browser sign-in and local connection.", 2);
+            return;
+        }
+        self.refreshGarrett();
+    }
+
     fn doGarrettNewChat(self: *Poller) void {
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
@@ -1650,22 +1693,15 @@ pub const Poller = struct {
             @memcpy(self.store.cf_tun_err[0..en], err[0..en]);
             self.store.cf_tun_err_len = en;
         }
-        if (went_live) self.store.pushNotif("Tunnel live", if (url.len > 0) url else "your veil is reachable through Cloudflare", 1);
+        if (went_live) self.store.pushNotif("Tunnel live", if (url.len > 0) url else "Your Garrett Web App is reachable through Cloudflare", 1);
         if (failed) self.store.pushNotif("Tunnel failed", if (err.len > 0) err else "see Settings for the reason", 2);
     }
 
-    /// POST /oauth/cloudflare/tunnel {on}: the switch. The server answers at once and works in the
-    /// background; the fast poll above shows the state, then the URL.
-    fn doCfTunnel(self: *Poller, on: bool, use_domain: bool, hostname: []const u8) void {
+    /// Existing user-managed tunnels can still be shut down.
+    fn closeCfTunnel(self: *Poller) void {
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
-        var body: [320]u8 = undefined;
-        const hn = @min(hostname.len, 200);
-        const req_body: []const u8 = if (on)
-            (std.fmt.bufPrint(&body, "{{\"on\":true,\"use_domain\":{},\"hostname\":\"{s}\"}}", .{ use_domain, hostname[0..hn] }) catch "{\"on\":true}")
-        else
-            "{\"on\":false}";
-        const resp = netcli.oauthCfTunnelSet(self.io, self.gpa, self.port(), tok, req_body) orelse {
+        const resp = netcli.oauthCfTunnelSet(self.io, self.gpa, self.port(), tok, "{\"on\":false}") orelse {
             self.store.pushNotif("Cloudflare tunnel", "server unreachable - is it running?", 2);
             return;
         };
@@ -1679,13 +1715,11 @@ pub const Poller = struct {
         {
             self.store.lock();
             defer self.store.unlock();
-            self.store.cf_tun_on = on;
-            self.store.cf_tun_busy = on;
-            if (!on) {
-                self.store.cf_tun_live = false;
-                self.store.cf_tun_url_len = 0;
-                self.store.cf_tun_state_len = 0;
-            }
+            self.store.cf_tun_on = false;
+            self.store.cf_tun_busy = false;
+            self.store.cf_tun_live = false;
+            self.store.cf_tun_url_len = 0;
+            self.store.cf_tun_state_len = 0;
         }
         self.last_tun_s = 0; // poll promptly so the state line moves at once
     }
@@ -1704,6 +1738,8 @@ pub const Poller = struct {
             defer self.store.unlock();
             self.store.garrett_seen = true;
             self.store.garrett_deployed = false;
+            self.store.garrett_web_sync = false;
+            self.store.garrett_acct = .{};
             return;
         }
         if (resp.status != 200) return;
@@ -1716,6 +1752,8 @@ pub const Poller = struct {
         defer self.store.unlock();
         self.store.garrett_seen = true;
         self.store.garrett_deployed = deployed;
+        self.store.garrett_web_sync = deployed and std.mem.indexOf(u8, resp.body, "\"web_chat_sync\":true") != null;
+        if (!deployed) self.store.garrett_acct = .{};
         self.store.garrett_managed = std.mem.indexOf(u8, resp.body, "\"managed\":true") != null;
         if (deployed and self.store.garrett_managed) self.store.garrett_login_pending = false;
         const parsed_tools = std.json.parseFromSlice(struct { tools: usize = 0 }, self.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch null;
@@ -1777,6 +1815,8 @@ pub const Poller = struct {
             defer self.store.unlock();
             self.store.garrett_seen = true;
             self.store.garrett_deployed = deploy;
+            self.store.garrett_web_sync = false;
+            self.store.garrett_acct = .{};
             self.store.garrett_managed = true;
             self.store.settings.use_garrett = deploy;
 

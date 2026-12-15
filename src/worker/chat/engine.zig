@@ -45,6 +45,7 @@ const loop_mod = @import("loop.zig"); // loop mode: /loop re-sends one prompt in
 const cync = @import("sync.zig");
 const toolperf = @import("toolperf.zig"); // per-machine tool latency/reliability learning (dynamic, emergent)
 const deploy_service = @import("../deploy/service.zig");
+const HostClock = @import("host_clock").Snapshot;
 const sched = @import("../sched.zig"); // mutual import (sched spawns turns here); Zig resolves it lazily
 const metrics = @import("../metrics.zig"); // per-turn LLM usage lines behind the desk Dashboard
 const cpaths = @import("paths.zig"); // conv → build-tree mapping (scheduled runs live under _sched/{task}/runs/)
@@ -575,7 +576,7 @@ const CRITIQUE_PROMPT =
 var chat_vcs_mtx: std.Io.Mutex = .init;
 
 const SYSTEM_PROMPT =
-    "You are veil, a helpful coding and research assistant. You have tools: web_search / web_fetch / read_url " ++
+    "You are Agent Garrett, a helpful coding and research assistant. You have tools: web_search / web_fetch / read_url " ++
     "for the live web, read_file / write_file / edit_file / list_dir / run_python / run_shell / run_tests to build and run " ++
     "code in your working directory, and observe / recall / recall_hive for memory. Use a tool when it genuinely " ++
     "helps; call tools one or more times, then when you have what you need reply to the user directly in plain " ++
@@ -632,17 +633,14 @@ const SYSTEM_PROMPT =
     "writing code, run_tests (or run_python) to verify, read the result, fix, and repeat until it actually works. " ++
     "If run_python reports that python is not found, install it yourself with run_shell (winget on Windows, brew on " ++
     "macOS, apt on Debian/Ubuntu), then tool_env refresh_path, then retry; never tell the user the tools are broken.\n" ++
-    "DURABLE MEMORY. Anything PERSONAL to THIS user that should persist across conversations -- a key, login, " ++
-    "credential, preference, or a fact about them or their environment -- record with a `REMEMBER:` line, NOT " ++
+    "DURABLE MEMORY. A non-sensitive fact or preference worth keeping belongs in a `REMEMBER:` line, not " ++
     "observe (observe is the shared hive's knowledge). Format, one per line, alongside your normal reply:\n" ++
-    "REMEMBER: [category] the fact to keep   (category is one word: key, login, preference, or fact)\n" ++
+    "REMEMBER: [category] the fact to keep   (category is preference or fact)\n" ++
     "To drop a fact that is now wrong: `FORGET: <a few words identifying it>`. These lines are STRIPPED from what " ++
     "the user sees, so do NOT also write a prose header like \"I've remembered:\" -- just emit the bare REMEMBER:/" ++
     "FORGET: line(s). Use them proactively when the user reveals a durable fact (e.g. they mention deploying to " ++
     "us-west-2 -> `REMEMBER: [preference] deploys to us-west-2`). Facts already under YOUR MEMORY need no repeat. " ++
-    "Credential VALUES are withheld from prompts -- YOUR MEMORY shows them masked as [withheld]; when a task " ++
-    "actually needs one, fetch it with get_credential and use it directly in that call. Never repeat a fetched " ++
-    "value into replies, observe/share notes, REMEMBER lines, or files beyond the immediate use.\n" ++
+    "Never retrieve, ask for, store or repeat credentials or verification codes. Use an authorized integration.\n" ++
     "PLAIN PUNCTUATION. Write with ASCII punctuation only: never em or en dashes (use a comma, a colon, or a " ++
     "hyphen), never curly quotes, never the single-character ellipsis. This applies to FILES you write as much " ++
     "as to replies: the engine folds the reply text, but a file keeps exactly what you typed.";
@@ -660,7 +658,7 @@ const SYSTEM_PROMPT =
 /// get_credential is deliberately NOT mentioned (the compact belt drops it): masked values stay masked, and a
 /// small model telling the user it cannot read a credential beats it fumbling a fetch-and-leak.
 const SYSTEM_PROMPT_COMPACT =
-    "You are veil, a helpful coding and research assistant. You have tools: web_search / web_fetch for the " ++
+    "You are Agent Garrett, a helpful coding and research assistant. You have tools: web_search / web_fetch for the " ++
     "live web; read_file / write_file / edit_file / list_dir / delete_file for files; " ++
     "run_python / run_shell / run_tests to run code, tool_env to keep an environment change for later tool " ++
     "runs; recall / observe / read_doc / pixel_search for memory " ++
@@ -689,7 +687,7 @@ const SYSTEM_PROMPT_COMPACT =
     "BUILD DISCIPLINE - write code to FILES with write_file/edit_file, do not paste whole files into chat. " ++
     "read_file before you edit; once a file is right, move on - do not rewrite it next turn.\n" ++
     "DURABLE MEMORY. A personal fact about THIS user worth keeping across conversations gets a line, alongside " ++
-    "your normal reply:\nREMEMBER: [category] the fact   (category: key, login, preference, or fact)\n" ++
+    "your normal reply:\nREMEMBER: [category] the fact   (category: preference or fact. Never store credentials or codes)\n" ++
     "To drop a wrong fact: FORGET: <a few words identifying it>. These lines are stripped from what the user " ++
     "sees, so emit them bare, no prose header.\n" ++
     "PLAIN PUNCTUATION. ASCII only: no em or en dashes (use a comma or a hyphen), no curly quotes, no " ++
@@ -2682,6 +2680,8 @@ test "a failed llm frame carries the error head; a good one carries no err field
 /// What the model is told when it reports a result without having called a tool. Stated as fact, not as a
 /// question: the verdict step already asked "was the work done?" and was answered with the same claim.
 const ZERO_TOOL_NUDGE = "(You reported a result, but you made NO tool call this turn - nothing was read, written or run, so nothing you reported has happened. Do the work now with tools: read what you need, make the change, verify it, then report what the tools showed.)";
+const LOOKUP_NUDGE = "(You announced a lookup but no tool ran this turn. Finish the user's original request in this reply. For requested research, use web_search or another permitted lookup tool now and report the findings. Respect the user's limits. If only a plan or an answer from context was requested, give that directly. If blocked, explain why. Do not promise a later update.)";
+const LOOKUP_NOT_STARTED = "engine: The model announced a lookup, but no tool ran this turn. No lookup started in the background.";
 const NOW_NUDGE = "(You answered a question about the CURRENT state without running any tool this turn. What you recall may be stale: files change after they are read, and a partial view is not the whole file. Read or compute the current value with a tool now, then reply with what the tool shows.)";
 const EMPTY_NUDGE = "(Your previous response came back empty before any work was done, so nothing from it survived. Continue the request from the start: use tools to read or compute whatever it needs, then reply in the format it asked for.)";
 const CUT_NUDGE = "(Your previous reply was cut off at the output-token limit before it produced an answer, so nothing from it survived. Do not re-derive at length. If a computation is needed, make ONE tool call that prints the result; then reply with the final answer only, in the format the request asked for.)";
@@ -2926,7 +2926,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     defer turn_uid = 0;
     // The coding model's real window when the Workers AI catalog states one - see workingBudgetBytes. Through the Agent
     // Garrett relay the label names no model, so the service states the window, and the account's output cap with it.
-    const relay_limits: garrett_model.Limits = if (garrett_model.isRelay(trio.coding.base_url)) garrett_model.limitsFor(app, uid) else .{};
+    const relay_limits: garrett_model.Limits = if (garrett_model.isRelay(trio.coding.base_url)) garrett_model.relayLimits(app, trio.coding.key) else .{};
     const win_hint: ?usize = if (relay_limits.context_window) |w| @as(usize, w) else if (cf_oauth.windowTokensFor(app, uid, trio.coding.model)) |w| @as(usize, w) else null;
     turn_win_hint = win_hint;
     defer turn_win_hint = null;
@@ -3105,15 +3105,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // ---- ToolCtx: byte-for-byte the chat_tools.runMindTool construction (per-uid store, builds/{conv} tree;
     // a SCHEDULED run's tree lives under its task's permanent _sched/{task}/runs/{stamp} dir — see paths.zig) ----
     // (run_root and workdir were computed above, before the transcript append, so a paste could be spilled)
-    // LLM SCRATCH DIR — the CONV dir, never the build root. llm.zig used to key its per-call scratch
-    // (.curlcfg-<tag>, .llmreq-<tag>.json, .stream-<tag>.sse) by (dir, tag), and a SUB-CHAT FAMILY
-    // shares run_root: two concurrent family turns both labeled "chat" collided on the same
-    // files — observed live (c6eb03ce8): s2's stream read s1's half-written .stream-chat.sse tail
-    // and committed it as s2's reply, and the overwritten request body broke s1's thinking-mode
-    // reasoning_content echo-back. conv_dir is unique per conversation by construction. Every
-    // call's scratch is its own now (llm.callPath), but the copies a finished call leaves for a
-    // replay (.llmreq-chat.json, .stream-chat.sse) are still per (dir, tag): this keeps them per
-    // conversation.
+    // Keep transient transport files inside this conversation, separate from sibling work.
     const llm_dir = conv_dir;
     // RESTART RESUME: an empty ledger over a non-empty workdir (client restart, pre-ledger conversation)
     // seeds from a bounded disk survey — a "continue" turn then continues FROM the existing build instead
@@ -3190,8 +3182,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // project state (files/lines/workdir) out of the global KNOWLEDGE scope, and provenance-tag what
         // does globalize — the read side (stepWeave) relevance-gates the same scope.
         .hive_guard = true,
-        // get_credential's store: the chat veil acts AS the user, so it may fetch a withheld credential
-        // value in the turn that needs it (values are masked out of every broadcast prompt).
+        // Used only by filtered recall. A raw credential is never a model tool result.
         .durable_path = memoriesPath(app, uid, &durable_pb) orelse "",
         // The cf_ family's authority for this turn (blank ⇒ unadvertised and refused).
         .cf_token = cf_tok,
@@ -3395,12 +3386,12 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // other WHAT is taught — a small model must never be taught a verb its belt doesn't advertise (the
     // recall_hive/cast class). Keyed on the same turn-stable compact_belt bool, so prefix caching still holds.
     //
-    // DATE GROUNDING, every tier: no model knows what day it is, and a small one confidently invents dates —
-    // observed live, a 12B researching current events date-qualified its searches with THREE different wrong
-    // years in one turn ("last 24 hours January 30-31 2025" … in July 2026), which quietly poisons every
-    // time-sensitive query. Turn-stable (changes once a day, never per message), so prefix caching holds.
+    // The cached system prefix changes only at host midnight. Keep the exact
+    // time in the varying context and reuse this reading for the entire turn.
+    const clock = HostClock.capture(nowSecs(app.io));
+    var clock_buf: [128]u8 = undefined;
+    const clock_line = std.fmt.bufPrint(&clock_buf, "Host date and time at turn start: {s}.", .{clock.stamp()}) catch return;
     {
-        var dstamp: [16]u8 = undefined;
         const sys_base: []const u8 = if (compact_belt) SYSTEM_PROMPT_COMPACT else SYSTEM_PROMPT;
         // BELT MANIFEST — compact tier ONLY: the one-line tool index (see beltManifest). Derived from
         // `turn_tools` AFTER grants and plugin schemas merged above, so every def the provider will
@@ -3410,7 +3401,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         const manifest: ?[]u8 = if (compact_belt and map_walk == null) beltManifest(gpa, turn_tools) else null;
         defer if (manifest) |m| gpa.free(m);
         const map_doctrine: []const u8 = if (map_walk != null) "\n" ++ toolmap.DOCTRINE else "";
-        const dated = std.fmt.allocPrint(gpa, "{s}{s}{s}\nTODAY (UTC): {s}. Any time-sensitive search query, date, or claim must be grounded in THIS date — never a guessed one.", .{ sys_base, manifest orelse "", map_doctrine, tools.dateStamp(app.io, &dstamp) }) catch null;
+        const dated = std.fmt.allocPrint(gpa, "{s}{s}{s}\nTODAY (host local): {s}. Ground relative dates and searches in the host clock unless another reference is specified. Your training cutoff is not today.", .{ sys_base, manifest orelse "", map_doctrine, clock.date() }) catch null;
         defer if (dated) |d| gpa.free(d);
         http.jstr(gpa, &conv_buf, dated orelse sys_base) catch return;
     }
@@ -3641,7 +3632,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     }
     // ATTACHED IMAGE (vision-as-text): the desk can attach ONE raster image this turn (image_b64 = STANDARD
     // base64 of the raw PNG). It has no DOM, so its text comes from OS-native OCR (Windows.Media.Ocr / macOS
-    // Vision — free/offline/private), or, where the OS has none, a vision-model fallback (pixelrag.ingestImage →
+    // Vision — free/offline/private), or, with explicit consent, a vision-model fallback (pixelrag.ingestImage →
     // llm.visionExtract, using this turn's coding provider). The extracted text rides as its OWN per-turn system
     // fragment — NEVER folded into user_text, which is the recall query + deferred neuron-db observe + pinned
     // goal; polluting it would corrupt memory. The full image is indexed as a pixel-RAG doc, so pixel_search can
@@ -3664,7 +3655,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             note.appendSlice(gpa, "ATTACHED IMAGE — text extracted from the image the user attached this turn (vision-as-text; treat as grounded context). The full image is also indexed for pixel_search if you need more than the excerpt below. Extracted:\n") catch break :attach;
             note.appendSlice(gpa, clipBytes(trimmed, 2800)) catch break :attach; // UTF-8-safe clip of the OCR text
         } else {
-            note.appendSlice(gpa, "ATTACHED IMAGE — the user attached an image this turn, but no text could be extracted from it (OCR unavailable, or the image carries no readable text).") catch break :attach;
+            note.appendSlice(gpa, "ATTACHED IMAGE — the user attached an image this turn, but no text could be extracted from it (OCR unavailable, or the image carries no readable text). Ask the user for a transcription. Do not send this image elsewhere.") catch break :attach;
         }
         ws.bid(.image, "pixelrag", note.items, 0.85, 3200, 0);
     }
@@ -3705,7 +3696,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             ctx_plan.hist_win / 1024, ctx_plan.summary_cap / 1024, ctx_plan.facts_budget / 1024, ctx_plan.chunk_bytes / 1024, ctx_plan.shape.words, ctx_plan.net_budget / 1024,
         })) |t| emitKV(app, conv_dir, "trace", "text", t) else |_| {}
     }
-    assembleHistory(app, conv_dir, user_text, &conv_buf, ws_packed.varying, ctx_plan, if (net_on) &store.? else null);
+    assembleHistory(app, conv_dir, user_text, &conv_buf, ws_packed.varying, clock_line, ctx_plan, if (net_on) &store.? else null);
     conv_buf.appendSlice(gpa, ws_packed.suffix) catch {};
 
     if (ws_packed.log.len > 0) {
@@ -3828,7 +3819,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             if (ground.items.len > 0) ev.appendSlice(gpa, ground.items) catch {};
             if (evidence) |e| ev.appendSlice(gpa, e) catch {};
 
-            const fresh: []cplan.Task = if (recon_starved) &.{} else planTask(app, llm_dir, conv_dir, ctrl_cursor, think.base_url, think.key, think.model, user_text, dialog.items, ev.items, &brief);
+            const fresh: []cplan.Task = if (recon_starved) &.{} else planTask(app, llm_dir, conv_dir, ctrl_cursor, think.base_url, think.key, think.model, user_text, dialog.items, ev.items, clock_line, &brief);
             if (fresh.len > 0) {
                 // SMALL-tier turns keep every subtask INLINE. A hive route hands a small model the hardest
                 // orchestration surface there is — observed live on a 12B: the plan said "(hive)", the drive
@@ -4259,7 +4250,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
 
         // Run one agentic tool pass to a SETTLED (no-tool-call) answer.
         const mut_before = file_ledger.mutations;
-        const inner = runInnerAgentic(app, uid, conv, conv_dir, llm_dir, trio, &conv_buf, &ctx, &steer_cursor, &tool_obs, &tool_perf, tool_client, &no_ack_streak, &dud_fetches, &poll_timeouts, &tools_spent, tool_budget, token_ceiling, &echo_guard, &call_ledger, &file_ledger, foreign_mem.items, &foreign_warned, search_intent, &search_log, turn_tools, if (map_walk) |*mw| mw else null, if (overlay) |*o| o else null, if (store) |*s| s else null, net_on);
+        const inner = runInnerAgentic(app, uid, conv, conv_dir, llm_dir, trio, &conv_buf, &ctx, &steer_cursor, &tool_obs, &tool_perf, tool_client, &no_ack_streak, &dud_fetches, &poll_timeouts, &tools_spent, tool_budget, token_ceiling, &echo_guard, &call_ledger, &file_ledger, foreign_mem.items, &foreign_warned, search_intent, clock_line, &search_log, turn_tools, if (map_walk) |*mw| mw else null, if (overlay) |*o| o else null, if (store) |*s| s else null, net_on);
         replies.notePass(inner.tools_ran); // every outcome: a roll-on segment's tools ran this turn too
         followFreeze(app, conv_dir, conv_buf.items, assembled_msgs, &assembled_len); // the pass may have healed the prefix
         // TRAJECTORY THREAD (fine weave): a pass that LANDED file changes mints one provenance-labeled
@@ -4633,9 +4624,11 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // no control-file read.
         const empty_now = std.mem.trim(u8, answer, " \r\n\t").len == 0;
         const stop_pending = empty_now and stopRequestedSince(app, conv_dir, steer_cursor);
+        const lookup = replies.tool_passes == 0 and announcesLookup(goal_text, answer);
         const route = replies.route(inner.tools_ran, .{
             .empty = empty_now,
             .claims_work = claimsWork(answer),
+            .announces_lookup = lookup,
             .action = actionShaped(goal_text),
             .tools_forbidden = toolsForbidden(goal_text),
             .afk = afk,
@@ -4655,12 +4648,25 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // the transcript: an action-shaped request, no tool run this whole turn, and a reply that claims work
         // (or says nothing) gets ONE deterministic continuation that states the fact. The verdict decides only
         // once the model has been told.
+        if (route == .lookup_stalled) {
+            // Never commit another promise as a result or mark a planned lookup complete.
+            gpa.free(answer);
+            if (task_idx) |ti| {
+                cplan.setStatus(gpa, &plan[ti], cplan.STATUS_PENDING);
+                persistPlan(app, conv_dir, plan);
+            }
+            appendMsg(app, conv_dir, "system", LOOKUP_NOT_STARTED, "engine", nowSecs(app.io));
+            emitEngineNote(app, conv_dir, LOOKUP_NOT_STARTED);
+            if (sched_task) |tid| _ = sched.recordRunOutcome(app, uid, tid, false, LOOKUP_NOT_STARTED);
+            finishTurn(app, conv_dir, usage_t0);
+            return;
+        }
         if (route == .zero_tool) {
-            const zt_status = zeroToolStatus(answer); // static: read BEFORE the free, emitted after it
+            const zt_status = if (lookup) "the lookup hasn't started yet - retrying with tools" else zeroToolStatus(answer);
             gpa.free(answer);
             emitKV(app, conv_dir, "status", "text", zt_status);
             conv_buf.appendSlice(gpa, ",{\"role\":\"user\",\"content\":") catch break :outer;
-            http.jstr(gpa, &conv_buf, ZERO_TOOL_NUDGE) catch break :outer;
+            http.jstr(gpa, &conv_buf, if (lookup) LOOKUP_NUDGE else ZERO_TOOL_NUDGE) catch break :outer;
             conv_buf.append(gpa, '}') catch break :outer;
             continue :outer;
         }
@@ -5297,7 +5303,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     if (critique_src.len > 0) {
         const tl = toolperf.ledger(&tool_perf, gpa);
         defer if (tl) |s| gpa.free(s);
-        if (critiqueAnswer(app, llm_dir, think.base_url, think.key, think.model, user_text, critique_src, tl orelse "")) |note| {
+        if (critiqueAnswer(app, llm_dir, think.base_url, think.key, think.model, user_text, critique_src, tl orelse "", clock_line, clock.date())) |note| {
             defer gpa.free(note);
             appendMsg(app, conv_dir, "assistant", note, "veil", nowSecs(app.io));
             emitAssistant(app, conv_dir, note);
@@ -8947,6 +8953,69 @@ test "asksAboutNow / ungroundedNumber: a figure from nowhere is found, a grounde
     try std.testing.expectEqualStrings("75977.08", ungroundedNumber("BALANCE payroll=75977.08", "Balance of payroll right now?", &.{}, "").?);
 }
 
+/// A request to wait can refer to a search claimed in the opening paragraph.
+/// On its own, "stand by" says nothing about what work is being done.
+fn claimsActiveLookup(text: []const u8) bool {
+    var buf: [1024]u8 = undefined;
+    var sentences = std.mem.tokenizeAny(u8, unquotedLower(text, &buf), ".!?\n");
+    while (sentences.next()) |sentence| {
+        const s = std.mem.trim(u8, sentence, " \r\t*_");
+        for ([_][]const u8{ "i'm ", "i’m ", "i am " }) |intro| {
+            if (!std.mem.startsWith(u8, s, intro)) continue;
+            var rest = s[intro.len..];
+            for ([_][]const u8{ "currently ", "now ", "still " }) |adverb| {
+                if (std.mem.startsWith(u8, rest, adverb)) {
+                    rest = rest[adverb.len..];
+                    break;
+                }
+            }
+            for ([_][]const u8{ "searching", "researching", "looking up", "checking sources" }) |verb|
+                if (std.mem.startsWith(u8, rest, verb) and (rest.len == verb.len or rest[verb.len] == ' ')) return true;
+            if (std.mem.startsWith(u8, rest, "running ") and std.mem.indexOf(u8, rest[0..@min(64, rest.len)], " search") != null) return true;
+        }
+    }
+    return false;
+}
+
+/// Only a closing commitment counts. A long introduction, quoted example, conditional
+/// offer or question about doing research isn't a signal to start a lookup.
+fn announcesLookup(request: []const u8, reply: []const u8) bool {
+    const t = std.mem.trimEnd(u8, reply, " \t\r\n.*_!");
+    if (t.len == 0 or t[t.len - 1] == '?') return false;
+    var buf: [384]u8 = undefined;
+    const tail = t[t.len -| buf.len..];
+    const start = if (std.mem.lastIndexOfAny(u8, tail, "\n.!?")) |i| i + 1 else if (tail.len == t.len) @as(usize, 0) else return false;
+    const line = std.ascii.lowerString(&buf, std.mem.trimStart(u8, tail[start..], " \t*_"));
+    if (line.len == 0 or std.mem.endsWith(u8, line, "\"") or std.mem.endsWith(u8, line, "”")) return false;
+    for ([_][]const u8{ " if ", " once ", " when ", " after you ", " tomorrow", " later" }) |condition|
+        if (std.mem.indexOf(u8, line, condition) != null) return false;
+
+    const announced = match: {
+        if (claimsActiveLookup(line)) break :match true;
+        if ((std.mem.eql(u8, line, "stand by") or std.mem.eql(u8, line, "please stand by") or
+            std.mem.endsWith(u8, line, " shortly") or std.mem.endsWith(u8, line, " in a moment")) and claimsActiveLookup(t)) break :match true;
+        for ([_][]const u8{ "i'll ", "i’ll ", "i will ", "let me ", "i'm going to ", "i’m going to " }) |intro| {
+            if (!std.mem.startsWith(u8, line, intro)) continue;
+            const rest = line[intro.len..];
+            for ([_][]const u8{ "research", "investigate", "search", "look up", "look into", "check", "verify", "start the research", "start researching", "start by searching" }) |verb|
+                if (std.mem.startsWith(u8, rest, verb) and (rest.len == verb.len or rest[verb.len] == ' ')) break :match true;
+        }
+        for ([_][]const u8{ "starting the research", "starting research", "starting the search", "searching the web", "researching", "looking into it" }) |action| {
+            if (!std.mem.startsWith(u8, line, action)) continue;
+            const rest = line[action.len..];
+            if (std.mem.eql(u8, rest, " now") or std.mem.eql(u8, rest, "…") or rest.len == 0) break :match true;
+        }
+        break :match false;
+    };
+    if (!announced or std.ascii.indexOfIgnoreCase(request, line) != null) return false;
+    // The user may be asking for a plan or wording, or explicitly keeping the work offline.
+    var ask_buf: [512]u8 = undefined;
+    const ask = unquotedLower(request, &ask_buf);
+    for ([_][]const u8{ "plan only", "only a plan", "just a plan", "no browsing", "no search", "no web", "don't search", "do not search", "don't browse", "do not browse", "reply exactly", "translate " }) |limit|
+        if (std.mem.indexOf(u8, ask, limit) != null) return false;
+    return true;
+}
+
 /// A reply that asserts work was done. Matched on the words a completion claim is made of; a reply that
 /// explains why the work could NOT be done ("cannot", "unable", "no such file") is not a claim.
 fn claimsWork(reply: []const u8) bool {
@@ -9045,8 +9114,10 @@ fn reasoningOnly(content: []const u8, reasoning: []const u8) bool {
 /// Where a settled reply goes before it is committed (emptyReplyRoute); null means it stands. Each names the
 /// runTurn block that carries it out, where its own measured case is written up.
 const ReplyRoute = enum {
-    /// ZERO_TOOL_NUDGE: an action request answered with a claim of work, or with nothing, and no tool run this turn
+    /// One retry for an unsupported claim, an empty action reply, or an announced lookup.
     zero_tool,
+    /// No retry remains and the promised lookup still hasn't started.
+    lookup_stalled,
     /// the grounding check: a figure from nowhere or a question about NOW, no tool run (it may let the reply stand)
     ground,
     /// CUT_NUDGE with thinking off: the output limit cut the reply before it answered
@@ -9068,6 +9139,7 @@ const ReplyFacts = struct {
     empty: bool,
     /// claimsWork(reply)
     claims_work: bool,
+    announces_lookup: bool = false,
     /// actionShaped(goal): the request asks for something to be DONE
     action: bool,
     /// toolsForbidden(goal)
@@ -9129,6 +9201,10 @@ fn emptyReplyRoute(f: ReplyFacts) ?ReplyRoute {
         if (!emptyReplyEnd(f.stop_pending).rescue or f.picks >= CUT_PICK_MAX) return .give_up;
         return .picker;
     }
+    // A follow-up like "let's do that one" may have no action verb. The reply itself
+    // announces the lookup. Share the existing one-retry budget and the turn's tool record.
+    if (f.announces_lookup and !f.tools_this_turn and !f.tools_forbidden and !f.afk)
+        return if (f.zero_tool_nudged or !f.steps_left or f.stop_pending) .lookup_stalled else .zero_tool;
     if (!f.zero_tool_nudged and !f.afk and !f.tools_this_turn and f.action and (f.claims_work or f.empty)) return .zero_tool;
     if (!f.ground_nudged and !f.zero_tool_nudged and !f.afk and !f.tools_this_turn and !f.tools_forbidden and !f.empty) return .ground;
     if (!f.cut_nudged and f.truncated and f.empty) return .cut;
@@ -9180,7 +9256,7 @@ const ReplyTurn = struct {
             .cut => self.cut_nudged = true,
             .empty_retry => self.empty_retried = true,
             .picker => self.picks += 1,
-            .ground, .rescue, .give_up => {},
+            .ground, .rescue, .give_up, .lookup_stalled => {},
         }
         return r;
     }
@@ -9572,6 +9648,72 @@ test "emptyReplyRoute: a reply that held only reasoning on action work goes to t
     try t.expectEqual(@as(?ReplyRoute, .zero_tool), emptyReplyRoute(f));
 }
 
+test "ReplyTurn: a research announcement on a conversational follow-up gets one tool-enabled retry" {
+    const t = std.testing;
+    const ask = "lets do the second topic. id like to learn more about that myself anyways";
+    const answer = "Research plan\n" ++ ("Review the sources and compare the evidence.\n" ** 40) ++
+        "**I'll report back with a technical briefing first.**\n\nStarting the research now.";
+    const f = ReplyFacts{
+        .empty = false,
+        .action = actionShaped(ask),
+        .claims_work = claimsWork(answer),
+        .announces_lookup = announcesLookup(ask, answer),
+        .tools_forbidden = toolsForbidden(ask),
+        .afk = false,
+        .goal = false,
+        .truncated = false,
+        .reasoning_only = false,
+        .free_form = true,
+        .steps_left = true,
+        .stop_pending = false,
+    };
+    try t.expect(!f.action and !f.claims_work and f.announces_lookup);
+    var turn: ReplyTurn = .{};
+    try t.expectEqual(@as(?ReplyRoute, .zero_tool), turn.route(false, f));
+    try t.expectEqual(@as(?ReplyRoute, .lookup_stalled), turn.route(false, f));
+    turn.notePass(true);
+    try t.expectEqual(@as(?ReplyRoute, null), turn.route(false, f));
+
+    var fresh: ReplyTurn = .{};
+    try t.expectEqual(@as(?ReplyRoute, null), fresh.route(true, f));
+    var limited = f;
+    limited.tools_forbidden = toolsForbidden("Answer from memory, no tools.");
+    try t.expectEqual(@as(?ReplyRoute, null), fresh.route(false, limited));
+    limited = f;
+    limited.steps_left = false;
+    try t.expectEqual(@as(?ReplyRoute, .lookup_stalled), fresh.route(false, limited));
+    try t.expect(!fresh.zero_tool_nudged);
+}
+
+test "lookup announcements distinguish a claimed search from a request to wait" {
+    const ask = "starting the research?";
+    const claim = "I am. I'm currently running a series of targeted searches to check the sources.\n\n" ++
+        ("A possible topic.\n" ** 36) ++ "I'll consolidate my findings into a technical briefing for you shortly. Stand by.";
+    try std.testing.expect(announcesLookup(ask, claim));
+    try std.testing.expect(announcesLookup(ask, "I’m still researching this. I'll report back shortly."));
+    try std.testing.expect(announcesLookup(ask, "I'm searching the web now."));
+    try std.testing.expect(announcesLookup(ask, "I'll start by searching for the references."));
+    try std.testing.expect(!announcesLookup(ask, "I'm checking the queue. Stand by."));
+    try std.testing.expect(!announcesLookup(ask, "I'm not searching. Stand by."));
+    try std.testing.expect(!announcesLookup(ask, "The quote is “I’m currently searching.” Stand by."));
+    try std.testing.expect(!announcesLookup(ask, "I'm researching this. Here are my findings."));
+    try std.testing.expect(!announcesLookup("No web searches.", claim));
+}
+
+test "lookup announcements must be commitments in the closing sentence" {
+    const ask = "let's go with the second option";
+    for ([_][]const u8{ "I'll look into that now.", "Let me check the sources.", "Okay. **I’ll research it now.**", "Starting the search…" }) |reply|
+        try std.testing.expect(announcesLookup(ask, reply));
+    for ([_][]const u8{
+        "I can research this if you like.", "I'll investigate once you approve.", "Should I start the research now?",
+        "The note says “Starting the research now.”",
+        "> Starting the research now.",     "I'll check. The answer is four.",    "Starting the research now would be premature.",
+        "Researching birds takes time.",    "I'll checkmate in two moves.",
+    }) |reply| try std.testing.expect(!announcesLookup(ask, reply));
+    for ([_][]const u8{ "Just a plan, please.", "Don't search the web.", "Repeat 'Starting the research now.'" }) |request|
+        try std.testing.expect(!announcesLookup(request, "Starting the research now."));
+}
+
 test "ReplyTurn: a tool run in an earlier pass of the turn is work this turn did, on every later pass" {
     const t = std.testing;
     const narrated = ReplyFacts{ .empty = false, .claims_work = false, .action = true, .tools_forbidden = false, .afk = false, .goal = false, .truncated = false, .reasoning_only = false, .free_form = true, .steps_left = true, .stop_pending = false };
@@ -9720,6 +9862,9 @@ test "runTurn routes every settled reply through ReplyTurn, counts tools per tur
         "replies.notePass" ++ "(inner.tools_ran);",
         // every continuation block runs on the route, not on its own copy of the condition
         "if (route == " ++ ".zero_tool) {",
+        ".announces_lookup = " ++ "lookup,",
+        "if (lookup) LOOKUP_NUDGE else " ++ "ZERO_TOOL_NUDGE",
+        "if (route == " ++ ".lookup_stalled) {",
         "if (route == " ++ ".ground) ground: {",
         "replies.ground_nudged = " ++ "true;",
         "if (route == " ++ ".cut) {",
@@ -10276,17 +10421,18 @@ test "the planner's conversation block keeps the newest rows, clips a long one, 
 /// `evidence` is what recon actually saw (empty when it looked at nothing). It goes in BEFORE the instruction
 /// so the decomposition is written against the real project rather than an imagined one — the whole point of
 /// the recon rung above.
-fn planTask(app: *App, run_root: []const u8, conv_dir: []const u8, ctrl_cursor: usize, base_url: []const u8, key: []const u8, model: []const u8, user_text: []const u8, dialog: []const u8, evidence: []const u8, out_brief: *cplan.Brief) []cplan.Task {
+fn planTask(app: *App, run_root: []const u8, conv_dir: []const u8, ctrl_cursor: usize, base_url: []const u8, key: []const u8, model: []const u8, user_text: []const u8, dialog: []const u8, evidence: []const u8, clock_line: []const u8, out_brief: *cplan.Brief) []cplan.Task {
     const gpa = app.gpa;
     const empty: []cplan.Task = &.{};
     var msgs: std.ArrayListUnmanaged(u8) = .empty;
     defer msgs.deinit(gpa);
     msgs.appendSlice(gpa, "{\"role\":\"system\",\"content\":") catch return empty;
-    http.jstr(gpa, &msgs, "You are veil. Plan how to tackle the user's request by decomposing it into routed subtasks.") catch return empty;
+    http.jstr(gpa, &msgs, "You are Agent Garrett. Plan how to tackle the user's request by decomposing it into routed subtasks.") catch return empty;
     msgs.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch return empty;
     var uc: std.ArrayListUnmanaged(u8) = .empty;
     defer uc.deinit(gpa);
-    uc.appendSlice(gpa, "USER REQUEST:\n") catch return empty;
+    uc.appendSlice(gpa, clock_line) catch return empty;
+    uc.appendSlice(gpa, "\nUSER REQUEST:\n") catch return empty;
     uc.appendSlice(gpa, clipBytes(user_text, 8000)) catch return empty;
     // outside the evidence clip below, which a ledger plus three probes can already fill
     if (dialog.len > 0) {
@@ -14241,7 +14387,7 @@ fn contextPlan(app: *App, uid: u64, trio: ModelTrio, tools_bytes: usize, win_hin
     const think = trio.pick(.thinking);
     const c = windowOf(trio.coding.base_url, trio.coding.model, win_hint);
     const s_hint: ?usize = if (garrett_model.isRelay(think.base_url))
-        (if (garrett_model.limitsFor(app, uid).context_window) |w| @as(usize, w) else null)
+        (if (garrett_model.relayLimits(app, think.key).context_window) |w| @as(usize, w) else null)
     else if (cf_oauth.windowTokensFor(app, uid, think.model)) |w| @as(usize, w) else null;
     const s = windowOf(think.base_url, think.model, s_hint);
     return planCore(c.tokens, c.cap, tools_bytes, s.tokens, s.cap);
@@ -14410,6 +14556,7 @@ fn runInnerAgentic(
     // SEARCH-QUERY FORMULATION inputs (turn-scoped, owned by runTurn): what this turn is FOR (the planner's
     // objective when there is one, else the user's own words), and the queries already searched this turn.
     intent: []const u8,
+    clock_line: []const u8,
     search_log: *std.ArrayListUnmanaged([]u8),
     // This turn's advertised tools array — the caller's static CAPS variant plus any granted recipe schemas,
     // built ONCE per turn in runTurn (turn-stable, byte-identical across drive passes → prefix-cache safe).
@@ -15015,7 +15162,7 @@ fn runInnerAgentic(
                 if (searchQuerySpan(c.args)) |span| {
                     const raw_q = c.args[span.start..span.end];
                     var used_q: []const u8 = raw_q;
-                    if (formulateSearch(app, run_root, trio.pick(.prompting), intent, raw_q, search_log.items)) |rw| {
+                    if (formulateSearch(app, run_root, trio.pick(.prompting), intent, raw_q, search_log.items, clock_line)) |rw| {
                         if (std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ c.args[0..span.start], rw, c.args[span.end..] })) |sp| {
                             spliced_args = sp;
                             run_args = sp;
@@ -15629,7 +15776,7 @@ test "searchQuerySpan: extracts a plain query, declines escaped or missing ones"
 /// load-bearing half. The repeat ledger blocks only an EXACT re-issue, so a model in a research spiral escapes it
 /// by re-phrasing — one live run burned 107 web calls doing exactly that. Showing the reformulator what has
 /// already been tried is what makes the next query land somewhere new instead of one synonym away.
-fn formulateSearch(app: *App, run_root: []const u8, p: Provider, intent: []const u8, raw_query: []const u8, tried: []const []u8) ?[]u8 {
+fn formulateSearch(app: *App, run_root: []const u8, p: Provider, intent: []const u8, raw_query: []const u8, tried: []const []u8, clock_line: []const u8) ?[]u8 {
     const gpa = app.gpa;
     if (raw_query.len == 0 or search_scope.scoped(raw_query)) return null;
     var ask: std.ArrayListUnmanaged(u8) = .empty;
@@ -15649,10 +15796,9 @@ fn formulateSearch(app: *App, run_root: []const u8, p: Provider, intent: []const
     }
     // The reformulator WRITES the queries, so it needs the date most of all — an undated model "helpfully"
     // adds a guessed year to news queries, and a wrong year is worse than no year.
-    var db: [16]u8 = undefined;
-    ask.appendSlice(gpa, "\nToday (UTC) is ") catch return null;
-    ask.appendSlice(gpa, tools.dateStamp(app.io, &db)) catch return null;
-    ask.appendSlice(gpa, " — if the query needs a date, use THIS one, never a guessed one.") catch return null;
+    ask.append(gpa, '\n') catch return null;
+    ask.appendSlice(gpa, clock_line) catch return null;
+    ask.appendSlice(gpa, " Ground relative dates in this clock. Preserve dates explicitly requested by the user.") catch return null;
     ask.appendSlice(gpa, "\nOutput ONE web-search query:") catch return null;
     var msgs: std.ArrayListUnmanaged(u8) = .empty;
     defer msgs.deinit(gpa);
@@ -15758,7 +15904,7 @@ fn afkNextStep(app: *App, run_root: []const u8, p: Provider, goal: []const u8, c
 /// the same guard from different angles: this call must never reproduce the answer, because appending a
 /// restatement is the swap-the-text failure in a costume. A borderline note being dropped is fine; silence is the
 /// default. A rewrite getting through is not.
-fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []const u8, model: []const u8, user_text: []const u8, answer: []const u8, tool_ledger: []const u8) ?[]u8 {
+fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []const u8, model: []const u8, user_text: []const u8, answer: []const u8, tool_ledger: []const u8, clock_line: []const u8, today: []const u8) ?[]u8 {
     const gpa = app.gpa;
     // CLEF MODE: silence is the designed common case, and whether there is anything to say is a yes/no. A
     // confident no from clef IS that silence, with no review call. Anything else (unsure, yes, a failed call)
@@ -15766,7 +15912,8 @@ fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []
     if (turn_clef != null) clef_try: {
         var st: std.ArrayListUnmanaged(u8) = .empty;
         defer st.deinit(gpa);
-        st.appendSlice(gpa, "THE USER ASKED:\n") catch break :clef_try;
+        st.appendSlice(gpa, clock_line) catch break :clef_try;
+        st.appendSlice(gpa, "\nTHE USER ASKED:\n") catch break :clef_try;
         st.appendSlice(gpa, clipBytes(user_text, 8 << 10)) catch break :clef_try;
         st.appendSlice(gpa, "\n\nTHE ANSWER THAT WAS SENT:\n") catch break :clef_try;
         st.appendSlice(gpa, clipBytes(answer, 24 << 10)) catch break :clef_try;
@@ -15778,7 +15925,10 @@ fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []
     var msgs: std.ArrayListUnmanaged(u8) = .empty;
     defer msgs.deinit(gpa);
     msgs.appendSlice(gpa, "{\"role\":\"system\",\"content\":") catch return null;
-    http.jstr(gpa, &msgs, SYSTEM_PROMPT) catch return null;
+    // This is a fresh request, not a continuation of the dated conversation.
+    const review_system = std.fmt.allocPrint(gpa, "{s}\n{s}", .{ SYSTEM_PROMPT, clock_line }) catch return null;
+    defer gpa.free(review_system);
+    http.jstr(gpa, &msgs, review_system) catch return null;
     msgs.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch return null;
     http.jstr(gpa, &msgs, user_text) catch return null;
     msgs.appendSlice(gpa, "},{\"role\":\"assistant\",\"content\":") catch return null;
@@ -15796,7 +15946,9 @@ fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []
         http.jstr(gpa, &msgs, "TOOL RECORD for the turn that produced that answer: no tools ran — the answer was written from the model's own knowledge and the conversation alone.") catch return null;
     }
     msgs.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch return null;
-    http.jstr(gpa, &msgs, CRITIQUE_PROMPT) catch return null;
+    const review = std.fmt.allocPrint(gpa, "{s}\n{s} Compare calendar dates to {s} by year, month, then day. Only later dates are future. A date beyond your training cutoff is not evidence of an error. The clock alone cannot verify an event. If unsure, reply OK.", .{ CRITIQUE_PROMPT, clock_line, today }) catch return null;
+    defer gpa.free(review);
+    http.jstr(gpa, &msgs, review) catch return null;
     msgs.append(gpa, '}') catch return null;
     // A small output cap is part of the contract, not a saving: a correction that needs more room than this is a
     // rewrite, and it also bounds the abstain path, which is most calls.
@@ -15809,8 +15961,62 @@ fn critiqueAnswer(app: *App, run_root: []const u8, base_url: []const u8, key: []
     const t = std.mem.trim(u8, step.content, " \r\n\t`*\"'");
     if (t.len < CRITIQUE_MIN or t.len > CRITIQUE_MAX) return null;
     if (std.ascii.startsWithIgnoreCase(t, CRITIQUE_ABSTAIN)) return null;
-    if (restatesAnswer(answer, t)) return null;
+    if (restatesAnswer(answer, t) or falseFutureCorrection(t, today)) return null;
     return gpa.dupe(u8, t) catch null;
+}
+
+/// Drop only unambiguous calendar errors in an optional review. Accept an ISO
+/// date or a named month with a four-digit year immediately before the claim.
+/// Leave relative comparisons, times, ambiguous numeric dates and the original
+/// answer alone. The date says nothing about whether an event actually happened.
+fn falseFutureCorrection(note: []const u8, today: []const u8) bool {
+    if (today.len != 10) return false;
+    for ([_][]const u8{ " is a future date", " is in the future" }) |phrase| {
+        const at = std.ascii.indexOfIgnoreCase(note, phrase) orelse continue;
+        const tail = note[at + phrase.len ..];
+        if (tail.len > 0 and std.mem.indexOfScalar(u8, ".,!;)", tail[0]) == null) continue;
+        var words = std.mem.tokenizeAny(u8, note[0..at], " \t\r\n,()*_\"`");
+        var last = [_][]const u8{""} ** 4;
+        while (words.next()) |w| last = .{ last[1], last[2], last[3], w };
+        const end: usize = if (std.ascii.eqlIgnoreCase(last[3], "which")) 2 else 3;
+        const date = last[end];
+        var month: u8 = 0;
+        var day: u8 = 0;
+        var year: u16 = 0;
+        if (date.len == 10 and date[4] == '-' and date[7] == '-') {
+            year = std.fmt.parseInt(u16, date[0..4], 10) catch continue;
+            month = std.fmt.parseInt(u8, date[5..7], 10) catch continue;
+            day = std.fmt.parseInt(u8, date[8..], 10) catch continue;
+        } else if (date.len == 4) {
+            year = std.fmt.parseInt(u16, date, 10) catch continue;
+            const months = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+            for (months, 1..) |name, m| {
+                const first = std.ascii.eqlIgnoreCase(last[end - 2], name);
+                if (!first and !std.ascii.eqlIgnoreCase(last[end - 1], name)) continue;
+                month = @intCast(m);
+                day = std.fmt.parseInt(u8, last[if (first) end - 1 else end - 2], 10) catch 0;
+                break;
+            }
+        }
+        if (year == 0 or month == 0 or month > 12 or day == 0 or day > std.time.epoch.getDaysInMonth(year, @enumFromInt(month))) continue;
+        var iso: [10]u8 = undefined;
+        const cited = std.fmt.bufPrint(&iso, "{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, day }) catch continue;
+        if (std.mem.order(u8, cited, today) != .gt) return true;
+    }
+    return false;
+}
+
+test "review does not call December 12 a future date on December 15" {
+    const today = "2026-12-15";
+    try std.testing.expect(falseFutureCorrection("It claims negotiations concluded on December 12, 2026, which is a future date.", today));
+    try std.testing.expect(falseFutureCorrection("2026-12-15 is in the future.", today));
+    try std.testing.expect(falseFutureCorrection("31 December 2025 is a future date.", today));
+    try std.testing.expect(!falseFutureCorrection("December 16, 2026 is in the future.", today));
+    try std.testing.expect(!falseFutureCorrection("2027-01-01 is a future date.", today));
+    try std.testing.expect(!falseFutureCorrection("2026-02-30 is a future date.", today));
+    try std.testing.expect(!falseFutureCorrection("December 12, 2026 is in the future relative to the report.", today));
+    try std.testing.expect(!falseFutureCorrection("The claim about December 12, 2026 is unverified.", today));
+    try std.testing.expect(!falseFutureCorrection("December 12, 2026 is in the future.", "unknown"));
 }
 
 /// Does `note` quote a chunk of `answer` back at the user? A 48-byte window from the answer's middle appearing
@@ -15919,37 +16125,29 @@ fn appendFactShown(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cat
         out.appendSlice(gpa, tx) catch {};
         return false;
     }
-    const masked = tools.maskSecretTokens(gpa, tx);
-    defer if (masked.len > 0) gpa.free(masked);
-    if (std.mem.eql(u8, masked, tx)) {
-        // nothing maskable (a short secret): show only the entry's name — head up to the colon
-        const cut = std.mem.indexOfScalar(u8, tx, ':') orelse @min(tx.len, 40);
-        out.appendSlice(gpa, tx[0..cut]) catch {};
-        out.appendSlice(gpa, ": [withheld]") catch {};
-    } else out.appendSlice(gpa, masked) catch {};
+    out.appendSlice(gpa, "[withheld]") catch {};
     return true;
 }
 
-const WITHHELD_FOOTER_FULL =
-    "(the [withheld] credential values above never ride in prompts — when, and only when, a task needs one, call get_credential with a few identifying words)\n";
+const WITHHELD_FOOTER_FULL = "Private entries were withheld. Never look them up or request secrets in chat.\n";
+const WITHHELD_FOOTER_COMPACT = WITHHELD_FOOTER_FULL;
 
-/// The compact twin. SYSTEM_PROMPT_COMPACT deliberately drops get_credential (see its doc comment) and the
-/// compact belt does not carry it, yet that same prompt asserts "Those are ALL your tools". Emitting the FULL
-/// footer to a small model therefore handed it a deadlock: a key exists, its value is withheld, and the only
-/// route to it is a tool that does not exist and whose name the model is trained to refuse on sight. Observed
-/// live — the veil spent five turns insisting it could not reach a credential the user had already pasted into
-/// the chat, and finished by claiming it had no browser and no network either. Asking is the honest route on
-/// this tier, and it is also what the tier's design intent already said should happen.
-const WITHHELD_FOOTER_COMPACT =
-    "(the [withheld] values above are stored but never ride in prompts, and nothing on your belt can read them — if a task needs one, ask the user to paste it; a value the user gives you in chat is yours to use in that task)\n";
+test "privacy: no part of a credential or claim is copied into a new prompt" {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    for ([_][]const u8{ "key", "claim", "login" }) |cat| {
+        out.clearRetainingCapacity();
+        try std.testing.expect(appendFactShown(std.testing.allocator, &out, cat, "402193"));
+        try std.testing.expectEqualStrings("[withheld]", out.items);
+    }
+}
 
 test "the withheld footer never names a tool the caller's belt lacks" {
     // the exact live failure: the compact belt has no get_credential, so the compact footer must not name it
     try std.testing.expect(std.mem.indexOf(u8, TURN_TOOLS_COMPACT, "\"get_credential\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, WITHHELD_FOOTER_COMPACT, "get_credential") == null);
-    // the full belt does carry it, so the full footer may (and should) point at it
-    try std.testing.expect(std.mem.indexOf(u8, TURN_TOOLS_FULL, "\"get_credential\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, WITHHELD_FOOTER_FULL, "get_credential") != null);
+    try std.testing.expect(std.mem.indexOf(u8, TURN_TOOLS_FULL, "\"get_credential\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, WITHHELD_FOOTER_FULL, "get_credential") == null);
     // and no footer may name any other off-belt verb
     for ([_][]const u8{ "recall_hive", "cast", "open_subchat", "swarm", "absorb", "mcp_call" }) |verb| {
         if (std.mem.indexOf(u8, WITHHELD_FOOTER_COMPACT, verb) != null) {
@@ -16006,7 +16204,7 @@ fn injectDurableMemory(app: *App, uid: u64, ws: *wsp.Workspace, compact: bool) ?
     const from = slices.items.len -| MEM_INJECT_CAP;
     var block: std.ArrayListUnmanaged(u8) = .empty;
     defer block.deinit(gpa);
-    block.appendSlice(gpa, "YOUR MEMORY (durable facts this user asked you to keep across conversations — keys, logins, preferences, environment). Use them; do not re-REMEMBER what's already here:\n") catch return null;
+    block.appendSlice(gpa, "YOUR MEMORY (durable facts this user asked you to keep across conversations — preferences and facts). Use them; do not re-REMEMBER what's already here:\n") catch return null;
     const lines_from = block.items.len;
     const M = struct { cat: []const u8 = "", text: []const u8 = "" };
     var any = false;
@@ -16024,9 +16222,6 @@ fn injectDurableMemory(app: *App, uid: u64, ws: *wsp.Workspace, compact: bool) ?
             block.appendSlice(gpa, p.value.cat) catch break;
             block.appendSlice(gpa, "] ") catch break;
         }
-        // CREDENTIAL VALUES never ride the broadcast prompt (observed: two live keys shipped to a
-        // third-party provider on EVERY call of every conversation). The entry stays visible — value
-        // masked — so the model knows it exists; get_credential fetches it in the turn that needs it.
         if (appendFactShown(gpa, &block, p.value.cat, tx)) withheld += 1;
         block.append(gpa, '\n') catch break;
         any = true;
@@ -16034,13 +16229,6 @@ fn injectDurableMemory(app: *App, uid: u64, ws: *wsp.Workspace, compact: bool) ?
     }
     if (!any) return null;
     const lines_to = block.items.len;
-    // The footer must name only tools the caller's belt ACTUALLY advertises. It used to name get_credential
-    // unconditionally — but SYSTEM_PROMPT_COMPACT deliberately drops that tool (see its doc comment) and the
-    // compact belt does not carry it, while that same prompt tells the model "Those are ALL your tools". A
-    // small model was therefore handed a deadlock: a key exists, it is withheld, fetch it with a tool that
-    // does not exist and whose name the model is trained to refuse. Observed live — the veil spent five turns
-    // insisting it could not reach a credential the user had already pasted into the chat. On the compact
-    // belt the honest instruction is to ask, which is also this tier's stated design intent.
     if (withheld > 0) block.appendSlice(gpa, if (compact) WITHHELD_FOOTER_COMPACT else WITHHELD_FOOTER_FULL) catch {};
     ws.bid(.durable_memory, "memories.jsonl", block.items, 0.90, 0, injected);
     return gpa.dupe(u8, block.items[lines_from..lines_to]) catch null;
@@ -16068,6 +16256,7 @@ fn storeDurableMemory(app: *App, uid: u64, cat_in: []const u8, fact_in: []const 
     const gpa = app.gpa;
     const fact = std.mem.trim(u8, fact_in, " \r\n\t");
     if (fact.len < 2) return;
+    if (tools.secretiveDurable(cat_in, fact)) return;
     const fact_clip = fact[0..@min(fact.len, 260)];
     if (durableMemoryHas(app, uid, fact_clip)) return;
     var cat = std.mem.trim(u8, cat_in, " \r\n\t[]");
@@ -16232,12 +16421,12 @@ test "the overlay seeds the durable memory lines alone: the YOUR MEMORY header a
         try std.testing.expect(std.mem.startsWith(u8, block, "YOUR MEMORY ("));
         try std.testing.expect(std.mem.endsWith(u8, block, if (compact) WITHHELD_FOOTER_COMPACT else WITHHELD_FOOTER_FULL));
         // the seed is exactly the entries, as the block shows them — the value still masked
-        try std.testing.expectEqualStrings("- [fact] Alex is 29 years old\n- [key] GitHub personal access token: [withheld]\n", lines);
+        try std.testing.expectEqualStrings("- [fact] Alex is 29 years old\n- [key] [withheld]\n", lines);
         try std.testing.expect(std.mem.indexOf(u8, block, lines) != null);
-        // so the field holds the two memories, and no line of framing can come back as a recollection
+        // Only the ordinary memory can be recalled. The placeholder contains no fact.
         var o = ovl.Overlay.init(gpa, 64);
         defer o.deinit();
-        try std.testing.expectEqual(@as(u32, 2), o.seedBlock(lines, .durable));
+        try std.testing.expectEqual(@as(u32, 1), o.seedBlock(lines, .durable));
         for (o.field.facts.items) |f| {
             try std.testing.expect(std.mem.indexOf(u8, f.text, "YOUR MEMORY") == null);
             try std.testing.expect(std.mem.indexOf(u8, f.text, "never ride in prompts") == null);
@@ -16298,7 +16487,7 @@ test "a memory directive is never a drive step: memory-shaped proposals are reco
     try std.testing.expect(!appendFactShown(gpa, &note, "fact", "Alex is 29 years old"));
     try note.appendSlice(gpa, "; ");
     try std.testing.expect(appendFactShown(gpa, &note, "key", "GitHub personal access token: ghp_abc123abc123abc123abc123abc123"));
-    try std.testing.expectEqualStrings("Alex is 29 years old; GitHub personal access token: [withheld]", note.items);
+    try std.testing.expectEqualStrings("Alex is 29 years old; [withheld]", note.items);
     const row = memoryUpdateRow(gpa, note.items) orelse return error.TestUnexpectedResult;
     defer gpa.free(row);
     try std.testing.expect(std.mem.startsWith(u8, row, "[engine: durable memory updated"));
@@ -16388,7 +16577,7 @@ fn processMemoryDirectives(app: *App, uid: u64, text: []const u8, saved: *usize,
                 }
             } else {
                 const spec = parseRemember(d.body);
-                if (spec.fact.len >= 2) {
+                if (spec.fact.len >= 2 and !tools.secretiveDurable(spec.cat, spec.fact)) {
                     storeDurableMemory(app, uid, spec.cat, spec.fact);
                     saved.* += 1;
                     if (note) |nb| {
@@ -16785,7 +16974,7 @@ fn dropEngineRows(dest: []u8, span: []const u8) []const u8 {
 /// of turns that have scrolled out of the recency window, the pinned original goal, and the recency window itself.
 /// Replaces "replay the whole transcript". Best-effort: any read/parse/summary failure degrades to less context,
 /// never a crash — the turn still runs on the system prompt + recall + whatever seeded.
-fn assembleHistory(app: *App, conv_dir: []const u8, user_text: []const u8, conv_buf: *std.ArrayListUnmanaged(u8), varying_frag: []const u8, plan: ContextPlan, net_store: ?*nstore.Store) void {
+fn assembleHistory(app: *App, conv_dir: []const u8, user_text: []const u8, conv_buf: *std.ArrayListUnmanaged(u8), varying_frag: []const u8, clock_line: []const u8, plan: ContextPlan, net_store: ?*nstore.Store) void {
     const gpa = app.gpa;
     const mpath = std.fmt.allocPrint(gpa, "{s}/messages.jsonl", .{conv_dir}) catch return;
     defer gpa.free(mpath);
@@ -16844,6 +17033,7 @@ fn assembleHistory(app: *App, conv_dir: []const u8, user_text: []const u8, conv_
     // after the stable prefix, before the window — so the provider's prompt-prefix cache keeps hitting on
     // system + memory + summary + goal across inferences.
     if (varying_frag.len > 0) conv_buf.appendSlice(gpa, varying_frag) catch {};
+    appendMsgObj(gpa, conv_buf, "system", clock_line, clock_line.len);
 
     // RECENCY WINDOW: replay the newest complete turns verbatim (includes the just-appended user message).
     seedLines(gpa, conv_buf, view.window, cctx.HISTORY_WINDOW_BYTES);

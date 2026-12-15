@@ -1217,15 +1217,39 @@ pub fn tabWithTrailingSpace(r: Rect, label: [:0]const u8, active: bool, trailing
     return kb or (hot and rl.isMouseButtonPressed(.left) and !clicks_blocked);
 }
 
-/// A titlebar glyph button (minimize / close). `danger` tints the hover red. Returns true on click.
-pub fn winButton(r: Rect, glyph: [:0]const u8, danger: bool) bool {
-    const hot = mouse.over(r);
-    if (hot) rl.drawRectangleRec(r, if (danger) withAlpha(red, 200) else withAlpha(bg_hl, 220));
-    const c = if (hot) (if (danger) bg_dark else fg) else fg_dim;
-    const tw = measure(glyph, 15);
-    text(glyph, @intFromFloat(r.x + (r.width - @as(f32, @floatFromInt(tw))) / 2), @intFromFloat(r.y + (r.height - textH(15)) / 2), 15, c);
-    if (hot) wantCursor(.pointing_hand);
-    return hot and rl.isMouseButtonPressed(.left);
+/// Window symbols stay on the pixel grid at every text size and font weight.
+pub fn winButton(r: Rect, icon: enum { minimize, maximize, restore, close }, state: enum { idle, hover, pressed }) void {
+    var fill = bg_dark;
+    var ink = fg_dim;
+    if (state != .idle) {
+        const down = state == .pressed;
+        if (icon == .close) {
+            fill = if (down) blend(red, Color.black, 0.28) else red;
+            ink = if (luma(fill) >= 128) Color.black else Color.white;
+        } else {
+            // The shipped themes' bg_hl and bg_dark differ by only two levels.
+            fill = blend(bg_dark, fg, if (down) 0.32 else 0.12);
+            ink = fg;
+        }
+        rl.drawRectangleRec(r, fill);
+        wantCursor(.pointing_hand);
+    }
+
+    const x: i32 = @intFromFloat(r.x + r.width / 2 - 5);
+    const y: i32 = @intFromFloat(r.y + r.height / 2 - 5);
+    switch (icon) {
+        .minimize => hline(x, y + 5, 10, ink),
+        .maximize => rl.drawRectangleLines(x, y, 10, 10, ink),
+        .restore => {
+            rl.drawRectangleLines(x + 2, y, 8, 8, ink);
+            fillRect(x, y + 2, 8, 8, fill);
+            rl.drawRectangleLines(x, y + 2, 8, 8, ink);
+        },
+        .close => {
+            rl.drawLine(x, y, x + 10, y + 10, ink);
+            rl.drawLine(x, y + 10, x + 10, y, ink);
+        },
+    }
 }
 
 /// The nl-veil mark: use assets/icon48x48.png when available; fall back to the procedural bust if loading fails.

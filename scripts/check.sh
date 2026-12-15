@@ -16,20 +16,31 @@ set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
 
-# Windows (Git Bash): the pinned toolchain + the cache outside the repo. Elsewhere: zig from PATH,
-# default cache (no synced-folder staleness to dodge).
+ZIG="${ZIG:-zig}"
+PREFIX="${TMPDIR:-/tmp}/nlveil-check-out"
+NATIVE_TARGET=
 case "$(uname -s)" in
-  MINGW*|MSYS*)
-    ZIG="${ZIG:-$USERPROFILE/zig-0.16.0/zig-x86_64-windows-0.16.0/zig.exe}"
-    CACHE_ARGS="--cache-dir C:/zig-nlveil"
-    PREFIX="C:/zig-nlveil/check-out"
-    ;;
-  *)
-    ZIG="${ZIG:-zig}"
-    CACHE_ARGS=""
-    PREFIX="${TMPDIR:-/tmp}/nlveil-check-out"
+  MINGW*|MSYS*|CYGWIN*)
+    if [ "$ZIG" = zig ] && ! command -v zig >/dev/null 2>&1; then
+      ZIG="$USERPROFILE/zig-0.16.0/zig-x86_64-windows-0.16.0/zig.exe"
+    fi
+    ZIG_CACHE="${ZIG_CACHE:-$LOCALAPPDATA/zig-nlveil}"
+    PREFIX="$ZIG_CACHE/check-out"
+    case "${GARRETT_BUILD_ARCH:-${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}}}" in
+      ARM64|arm64) NATIVE_TARGET=-Dtarget=aarch64-windows ;;
+    esac
     ;;
 esac
+
+# Preserve spaces in custom cache paths. Cross builds specify their own target.
+zig_build() {
+  if [ -n "${ZIG_CACHE:-}" ]; then set -- "$@" --cache-dir "$ZIG_CACHE"; fi
+  "$ZIG" build "$@"
+}
+native_build() {
+  if [ -n "$NATIVE_TARGET" ]; then set -- "$@" "$NATIVE_TARGET"; fi
+  zig_build "$@"
+}
 PY="${PYTHON:-python}"
 command -v "$PY" >/dev/null 2>&1 || PY=python3
 
@@ -142,7 +153,6 @@ if [ "${1:-}" = "--scan" ]; then
   exit 0
 fi
 
-# shellcheck disable=SC2086  # CACHE_ARGS is deliberately word-split
 gate "catalog sync (models.yaml vs web/public/models.json)" "$PY" scripts/gen-models-json.py --check
 # web/public/app.js is @embedFile'd VERBATIM into the binary — nothing compiles or parses it, so a
 # syntax error or a truncated write ships a dead web UI behind a fully green build. That is the
@@ -156,7 +166,9 @@ gate_webjs() {
 }
 gate "web assets parse (node --check app.js)" gate_webjs
 # This gate answers ONE question — does the server still compile without the GUI?
-gate_build "zig build server-only (-Dapp=false)" "$ZIG" build -Dapp=false $CACHE_ARGS --prefix "$PREFIX"
+SERVER_PREFIX="$PREFIX"
+if [ "${1:-}" = "--full" ]; then SERVER_PREFIX="$PREFIX/server"; fi
+gate_build "zig build server-only (-Dapp=false)" native_build -Dapp=false --prefix "$SERVER_PREFIX"
 # `zig build test`, and the one failure that is rerun standalone (twin of Invoke-ZigTests in check.ps1).
 # The EXIT CODE is the verdict: in Zig 0.16 a test run step succeeds only once its test process has
 # reported every test over the IPC channel and exited 0 (Step/Run.zig evalZigTest), so a gate that
@@ -206,28 +218,13 @@ $(printf '%s\n' "$exes" | sort -u)
 EOF
   return 0
 }
-gate "zig build test (src suite)" zig_tests "$ZIG" build test $CACHE_ARGS
-# CROSS-COMPILE THE TESTS FOR LINUX. The local gate is ONE OS; CI is Linux; and a platform-conditional
-# construct that compiles here can fail there. That is not hypothetical — `.{ .block = .global }` exists only
-# in Environ's Windows branch (GlobalBlock has it, PosixBlock does not), so a fully green Windows run pushed a
-# red CI, and the failure was in a TEST block, which an ordinary cross-compiled BUILD would never have caught.
-# The run steps legitimately fail here (a Linux binary will not exec on Windows) and are ignored; a real
-# `file.zig:LINE:COL: error:` is the thing this hunts.
-gate_xtests() {
-  out=$("$ZIG" build test -Dtarget=x86_64-linux $CACHE_ARGS 2>&1)
-  if echo "$out" | grep -qE '\.zig:[0-9]+:[0-9]+: error:'; then
-    echo "$out" | grep -E '\.zig:[0-9]+:[0-9]+: error:' | head -8
-    echo "   the test graph does not COMPILE for linux — CI will fail on exactly this"
-    return 1
-  fi
-  echo "compiles for x86_64-linux (run steps skipped: foreign target)"
-}
-gate "tests cross-compile (linux)" gate_xtests
+gate "zig build test (src suite)" zig_tests native_build test -Dapp=false
+gate_build "tests cross-compile (linux)" zig_build test-compile -Dapp=false -Dtarget=x86_64-linux
 [ -d desk ] || { echo "no desk/ package"; exit 1; }
-gate_desk() { ( cd desk && zig_tests "$ZIG" build test $CACHE_ARGS ); }
+gate_desk() { ( cd desk && zig_tests native_build test ); }
 gate "zig build test (desk suite)" gate_desk
 if [ "${1:-}" = "--full" ]; then
-  gate_build "zig build default (GUI merged in)" "$ZIG" build $CACHE_ARGS --prefix "$PREFIX"
+  gate_build "zig build default (GUI merged in)" native_build --prefix "$PREFIX"
 fi
 
 echo

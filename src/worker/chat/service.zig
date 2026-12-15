@@ -265,18 +265,44 @@ pub fn deleteConv(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const seg = safeSeg(id);
     if (seg.len == 0) return notFound(res);
     const dir = try std.fmt.allocPrint(res.arena, "{s}/u{d}/_chat/convs/{s}", .{ app.data, u.id, seg });
-    std.Io.Dir.cwd().access(app.io, dir, .{}) catch return notFound(res);
-    std.Io.Dir.cwd().deleteTree(app.io, dir) catch {};
-    // Deleting a PRIMARY chat cascades to its sub-chats ("<id>__s1..5") — a branch without its primary
-    // is an orphan no UI can reach (tabs live under the primary). Bounded, best-effort.
-    if (cpaths.branchParts(seg) == null) {
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(app.io, dir, .{}) catch |err| {
+        if (err == error.FileNotFound) return notFound(res);
+        return removalBlocked(res);
+    };
+    // Check the whole family before deleting anything. Preserve user work and
+    // shared memory. The result describes conversation history only.
+    const primary = cpaths.branchParts(seg) == null;
+    if (chat_engine.isTurnLiveFor(app.io, seg, u.id)) return removalBlocked(res);
+    if (primary) {
         var n: u8 = 1;
         while (n <= cpaths.MAX_BRANCHES) : (n += 1) {
-            const bd = std.fmt.allocPrint(res.arena, "{s}/u{d}/_chat/convs/{s}__s{d}", .{ app.data, u.id, seg, n }) catch break;
-            std.Io.Dir.cwd().deleteTree(app.io, bd) catch {};
+            const child = try std.fmt.allocPrint(res.arena, "{s}__s{d}", .{ seg, n });
+            if (chat_engine.isTurnLiveFor(app.io, child, u.id)) return removalBlocked(res);
         }
     }
-    try res.json(.{ .ok = true }, .{});
+    if (garrett_chats.webChat(seg)) |remote| garrett_chats.suppressMirror(app, u.id, remote) catch return removalBlocked(res);
+    if (primary) {
+        var n: u8 = 1;
+        while (n <= cpaths.MAX_BRANCHES) : (n += 1) {
+            const bd = try std.fmt.allocPrint(res.arena, "{s}__s{d}", .{ dir, n });
+            if (!removeHistory(app.io, bd)) return removalBlocked(res);
+        }
+    }
+    if (!removeHistory(app.io, dir)) return removalBlocked(res);
+    try res.json(.{ .ok = true, .scope = "local_conversation_history", .workspace_removed = false, .remote_removed = false }, .{});
+}
+
+fn removeHistory(io: std.Io, path: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, path) catch return false;
+    cwd.access(io, path, .{}) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
+fn removalBlocked(res: *httpz.Response) !void {
+    res.status = 409;
+    try res.json(.{ .ok = false, .err = "Could not finish removing local history. Stop active turns and retry." }, .{});
 }
 
 /// GET /api/v1/chat/convs/:id/events?from=N — verbatim twin of tail_fanout.swarmEvents over the conv's
@@ -389,7 +415,9 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return res.json(.{ .ok = false, .err = "chat backend disabled" }, .{});
     }
 
-    const u = requireUser(app, req, res) orelse return;
+    const identity = http.requireIdentity(app, req, res) orelse return;
+    const u = identity.user;
+    const browser = identity.source == .session;
     // OPEN TO EVERY AUTHED USER. This used to 403 non-admins, because runTurn handed the model the full
     // tool surface and tools.execute did not gate by role — the whole turn was blocked as the blunt way
     // to avoid that. The gate now exists: engine's ToolCtx carries `caps`, and a non-admin turn runs
@@ -466,7 +494,10 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // handler and httpz rendered it as a 500 — telling the caller the server broke when their request was
     // simply wrong, and putting their typo into this server's error rate. chat/tools.zig already had this
     // shape; every req.json site in the tree now does.
-    const b = (req.json(Body) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
+    const input = (req.json(Body) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
+    // A browser can still have an older client cached. Accept only chat content
+    // from the session, never stale provider keys, endpoints or loop settings.
+    const b: Body = if (browser) .{ .text = input.text, .image_b64 = input.image_b64 } else input;
     const text = std.mem.trim(u8, b.text, " \r\n\t");
     if (text.len == 0) return badReq(res, "text is required");
     const loop_mode: u8 = switch (b.loop) {
@@ -474,6 +505,17 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         else => 0,
     }; // only the known tiers; garbage → OFF (never the most-expensive afk tier)
 
+    var model_uid = u.id;
+    if (garrett_chats.webChat(seg)) |remote| {
+        if (garrett_chats.removed(app, u.id, remote)) return notFound(res);
+    } else if (browser and app.membership_gate) {
+        // Resolve billing before claiming a turn or creating a conversation.
+        // The viewer still owns the turn, its tools and all persisted files.
+        model_uid = garrett_model.chatHost(app) orelse {
+            res.status = 503;
+            return res.json(.{ .ok = false, .err = "Chat is unavailable. Ask the host to sign in to Agent Garrett in Desk." }, .{});
+        };
+    }
     // ONE in-flight turn per conversation. A turn does an unlocked read-modify-write of messages.jsonl / context.json
     // on a detached thread, so a second concurrent turn for the same conv would lost-update the durable log. Reject
     // the racing request with 409 (the desk cleanly falls back to its local engine on a non-2xx; a raw API client
@@ -534,7 +576,11 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const tr = roleDefault(b.think_model, b.think_base_url, sd.think_model, sd.think_base_url);
     const pr = roleDefault(b.prompt_model, b.prompt_base_url, sd.prompt_model, sd.prompt_base_url);
     // The Agent Garrett app runs every turn on the account's hosted model, whatever the client named.
-    const gm = garrett_model.resolve(app, u.id, res.arena);
+    const gm = garrett_model.resolve(app, model_uid, res.arena);
+    if (browser and app.membership_gate and gm == null) {
+        chat_engine.endTurn(app.io, seg);
+        return http.serverErr(res, "The chat host is unavailable. Please try again.");
+    }
     const c_model = if (gm) |g| g.model else cr.model;
     const c_base = if (gm) |g| g.base else cr.base_url;
     const t_model = tr.model;

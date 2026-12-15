@@ -15,22 +15,45 @@ const nap = @import("nap.zig");
 
 pub const Resp = httpc.Resp;
 
+pub const WebChange = enum { create, moderate, registration };
+
+pub fn webChange(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, change: WebChange, body: []const u8) ?Resp {
+    const path: []const u8 = switch (change) {
+        .create => "/api/v1/admin/users",
+        .moderate => "/api/v1/admin/users/moderate",
+        .registration => "/api/v1/admin/web/registration",
+    };
+    return httpReq(io, gpa, "POST", port, path, token, body, 12);
+}
+
+pub fn webLogins(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, page: usize, size: usize) ?Resp {
+    var buf: [96]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/api/v1/admin/web?page={d}&size={d}", .{ page, size }) catch return null;
+    return httpReq(io, gpa, "GET", port, path, token, null, 5);
+}
+
 // A momentarily starved server pool (a stranded keep-alive/SSE thread freeing within tens of ms) accepts the
 // TCP connection but closes without a full reply. That's transient, not "server down", so retry it a couple
 // times for IDEMPOTENT requests before giving up.
 const MAX_ATTEMPTS = 3;
 
-// The host every request in this module dials — the desk targets ONE veil at a time, so this lives here
-// instead of threading a host parameter through every caller. Empty = the local loopback default. The
-// poller re-copies it from Settings each tick (the steady writer; the Settings Apply button writes the
-// same settings-sourced value), so a torn read can at worst fail one request and heal on the next tick.
-var host_buf: [64]u8 = [_]u8{0} ** 64;
-var host_len: u8 = 0;
+// Never pass a stored bearer to a remote plaintext HTTP endpoint. Old remote
+// settings are blocked, not silently redirected to a different server.
+var local_target = std.atomic.Value(bool).init(true);
+
+pub fn localHost(host: []const u8) bool {
+    return host.len == 0 or std.mem.eql(u8, host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "localhost");
+}
 
 pub fn setHost(h: []const u8) void {
-    const n = @min(h.len, host_buf.len);
-    @memcpy(host_buf[0..n], h[0..n]);
-    host_len = @intCast(n);
+    local_target.store(localHost(h), .release);
+}
+
+test "privacy: only loopback can receive desktop credentials" {
+    try std.testing.expect(localHost("127.0.0.1"));
+    try std.testing.expect(localHost("localhost"));
+    try std.testing.expect(!localHost("192.0.2.15"));
+    try std.testing.expect(!localHost("example.org"));
 }
 
 /// One HTTP round-trip to the local veil server. `timeout_s` is a hard ceiling on the whole round trip:
@@ -65,9 +88,10 @@ fn httpReqTries(io: Io, gpa: std.mem.Allocator, method: []const u8, port: u16, p
         // `Connection: close` (inside httpc): the poller opens a fresh connection every few seconds, so we
         // want the server to CLOSE each one right after replying rather than hold it half-open (keep-alive ->
         // CLOSE_WAIT pile-up that exhausts a small local server).
+        if (!local_target.load(.acquire)) return null;
         switch (httpc.request(io, gpa, .{
             .method = method,
-            .host = host_buf[0..host_len],
+            .host = "", // literal loopback on every platform
             .port = port,
             .path = path,
             .bearer = token,
@@ -333,6 +357,10 @@ pub fn garrettStatus(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u
 pub fn garrettLoginStart(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8) ?Resp {
     log.trace("netcli.garrettLoginStart port={d}", .{port});
     return httpReq(io, gpa, "POST", port, "/api/v1/oauth/garrett/start", token, "{}", 40);
+}
+
+pub fn garrettWebSync(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, on: bool) ?Resp {
+    return httpReq(io, gpa, "POST", port, "/api/v1/garrett/chats/sync", token, if (on) "{\"enabled\":true}" else "{\"enabled\":false}", 20);
 }
 
 /// POST /api/v1/garrett/chats: start a new chat on the Agent Garrett account (answers {"conv":"web-..."}).

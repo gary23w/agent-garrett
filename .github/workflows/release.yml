@@ -15,12 +15,22 @@ permissions:
   contents: write
 
 jobs:
-  # fast signal on every main push: does the server still build?
+  # Run both suites on the actual OS and CPU, including the native storage engine.
   check:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025,    name: windows-x86_64 }
+          - { os: windows-11-arm,  name: windows-arm64 }
+          - { os: ubuntu-24.04,    name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+          - { os: macos-15,        name: macos-arm64 }
+          - { os: macos-15-intel,  name: macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       # Admin startup must prove its password was stored in neuron-db before the listener opens.
@@ -34,35 +44,70 @@ jobs:
         working-directory: neuron-db/rust/neuron-core
         run: cargo build --release --features "sqlite secure server trust semantic semantic-db fisher topics"
       - name: Install the Neuron test executable
+        shell: bash
         run: |
+          ext=
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
           mkdir -p bin
-          install -m 0755 neuron-db/rust/neuron-core/target/release/neuron bin/neuron
-      # v2 resolves releases through ziglang.org's download index; the old @v1 hand-built the
-      # pre-0.16 tarball name (zig-linux-x86_64-…) and 404'd on every mirror after 0.16.0
-      # switched to arch-first naming (zig-x86_64-linux-…). This is what broke every main-push check.
-      - uses: mlugg/setup-zig@v2
-        with: { version: 0.16.0 }
-      # GUI deps first: scripts/check.sh --full ends with the DEFAULT build (raylib merged into `veil`),
-      # which needs GL/X11 present. Every gate before it is server-side and never links raylib.
-      - name: Linux desktop deps (raylib GL/X11/wayland)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev \
-            libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
-      # ONE definition of done. These gates used to be re-spelled in YAML, which let CI and the local
-      # oracle drift apart silently — exactly what scripts/check.sh and scripts/check.ps1 exist to
-      # prevent. --full runs everything the YAML did, in the same spirit: the model-catalog sync check
-      # (models.yaml is embedded at comptime and mirrored into web/public/models.json for the browser;
-      # the two drifted badly once), the server-only build, the full server suite via src/tests.zig,
-      # the desk suite, and the default GUI build that actually ships.
-      #
-      # Local equivalents: `sh scripts/check.sh --full`, or on Windows `.\scripts\check.ps1 -Full`.
-      - name: acceptance gates (scripts/check.sh --full)
+          cp "neuron-db/rust/neuron-core/target/release/neuron$ext" "bin/neuron$ext"
+          chmod +x "bin/neuron$ext"
+      - uses: ./.github/actions/setup-desktop
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Check the release verification tools
+        if: matrix.name == 'linux-x86_64'
+        run: python scripts/test_release_content.py
+      - name: Test and build on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GARRETT_BUILD_ARCH: ${{ matrix.name == 'windows-arm64' && 'arm64' || 'x86_64' }}
+        run: ./scripts/check.ps1 -Full
+      - name: Test and build on Linux and macOS
+        if: runner.os != 'Windows'
         run: sh scripts/check.sh --full
-      # The default build --full just made, the one every bundle ships, must run on any x86-64 CPU. v1.1.26
-      # and v1.1.27 were compiled for the runner's own AVX-512 CPU and crashed on every machine without it.
+      - name: Exercise both native builds in disposable profiles
+        shell: bash
+        run: |
+          version=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' src/main.zig)
+          prefix="${TMPDIR:-/tmp}/nlveil-check-out"
+          exe=garrett
+          if [ "$RUNNER_OS" = Windows ]; then
+            prefix="$LOCALAPPDATA/zig-nlveil/check-out"
+            exe=garrett.exe
+          fi
+          args=(--target "${{ matrix.name }}" --version "$version")
+          python scripts/smoke-release.py --server "$prefix/server/bin/$exe" "${args[@]}" --output .release-smoke/server
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a python scripts/smoke-release.py --app "$prefix/bin/$exe" --desktop "${args[@]}" --output .release-smoke/desktop
+          else
+            python scripts/smoke-release.py --app "$prefix/bin/$exe" "${args[@]}" --output .release-smoke/desktop
+          fi
       - name: CPU level of the default build
+        if: matrix.name == 'linux-x86_64'
         run: python3 scripts/check-cpu-level.py --level baseline "${TMPDIR:-/tmp}/nlveil-check-out/bin/garrett"
+      - uses: actions/setup-node@v4
+        if: matrix.name == 'windows-x86_64'
+        with: { node-version: '24' }
+      - name: Test console workflows in Chrome, Edge, Firefox and WebKit
+        if: matrix.name == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'console-tests'
+          npm.cmd install --prefix $tools --ignore-scripts --no-save --no-fund --no-audit playwright-core@1.62.1
+          if ($LASTEXITCODE) { throw 'Could not install Playwright' }
+          $env:NODE_PATH = Join-Path $tools 'node_modules'
+          node "$env:NODE_PATH/playwright-core/cli.js" install firefox webkit
+          if ($LASTEXITCODE) { throw 'Could not install test browsers' }
+          $env:GARRETT_TEST_EXE = Join-Path $env:LOCALAPPDATA 'zig-nlveil/check-out/server/bin/garrett.exe'
+          $failed = @()
+          foreach ($channel in 'chrome','msedge','firefox','webkit') {
+            Write-Host "Testing $channel"
+            $env:GARRETT_TEST_BROWSER = $channel
+            node --test scripts/test-workflows.cjs
+            if ($LASTEXITCODE) { $failed += $channel }
+          }
+          if ($failed.Count) { throw "Console tests failed in $($failed -join ', ')" }
 
   # full bundles: only on a tag or a manual dispatch
   bundle:
@@ -75,8 +120,10 @@ jobs:
           # Each runner contributes the FULL native bundle for its own OS — the only way to ship veil-desk
           # (raylib links the platform GUI stack) and neuron (Rust) per platform. `xc: yes` additionally
           # cross-compiles the standalone SERVER for every target; one runner doing that is enough.
-          - { os: windows-latest,  name: windows-x86_64, xc: 'no'  }
+          - { os: windows-2025,    name: windows-x86_64, xc: 'no'  }
+          - { os: windows-11-arm,  name: windows-arm64,  xc: 'no', arch: arm64 }
           - { os: ubuntu-24.04,    name: linux-x86_64,   xc: 'yes' }
+          - { os: ubuntu-22.04-arm, name: linux-arm64,   xc: 'no', arch: arm64, glibc: '2.35' }
           # macos-15, NOT macos-14. GitHub retires the macOS 14 runners on 2026-11-02 and fails every job
           # on them during its scheduled brownouts before that; the v1.1.28 tag run lost this bundle to one.
           - { os: macos-15,        name: macos-arm64,    xc: 'no'  }
@@ -104,29 +151,7 @@ jobs:
           # ("is not under"), which is exactly how the first v1.0.0-alpha.1 run died in 7s.
           path: neuron-db
 
-      - name: Linux desktop deps (raylib GL/X11/wayland)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev \
-            libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
-
-      - name: Install Zig 0.16
-        uses: mlugg/setup-zig@v2
-        with: { version: 0.16.0 }
-
-      # raylib's macOS build lazily fetches xcode_frameworks from pkg.machengine.org, which redirects to
-      # pkg.hexops.org; when that host is down every macOS bundle dies on TlsInitializationFailed. Seed Zig's
-      # package cache with the same commit from a GitHub copy first. Zig keys the package by its content hash
-      # (raylib's build.zig.zon pins N-V-__8AALShqgXkvqYU6f__FrA22SMWmi2TXCJjNTO1m8XJ), so only identical bytes
-      # are accepted; if this copy is ever gone the step fails soft and the build fetches as before.
-      - name: Seed xcode_frameworks (macOS)
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        run: |
-          got=$(zig fetch https://github.com/Corendos/xcode-frameworks/archive/8a1cfb373587ea4c9bb1468b7c986462d8d4e10e.tar.gz)
-          echo "seeded $got"
-          [ "$got" = "N-V-__8AALShqgXkvqYU6f__FrA22SMWmi2TXCJjNTO1m8XJ" ]
+      - uses: ./.github/actions/setup-desktop
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -149,6 +174,8 @@ jobs:
         env:
           NO_BOOTSTRAP: '1'
           CPU_VARIANT: ${{ matrix.variant }}
+          GARRETT_BUILD_ARCH: ${{ matrix.arch }}
+          GARRETT_GLIBC: ${{ matrix.glibc }}
         run: |
           EXT=""
           [ "$RUNNER_OS" = "Windows" ] && EXT=".exe"
@@ -170,7 +197,7 @@ jobs:
       # runner built them, use nothing beyond their CPU level. The runner's GNU objdump cannot read the
       # macOS server; the macOS Intel bundle is checked on its own runner. Apple silicon has no such split.
       - name: Check the CPU instruction level
-        if: matrix.name != 'macos-arm64'
+        if: contains(matrix.name, 'x86_64')
         shell: bash
         run: |
           VERSION=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' src/main.zig | head -1)
@@ -203,7 +230,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' src/main.zig | head -1)
           BUNDLE="bin/agent-garrett-v$VERSION-${{ matrix.name }}"
-          python scripts/check-linux-glibc.py "$BUNDLE/garrett" "$BUNDLE/bin/neuron"
+          python scripts/check-linux-glibc.py --max "${{ matrix.glibc || '2.39' }}" "$BUNDLE/garrett" "$BUNDLE/bin/neuron"
 
       - name: Exercise packaged app and Cloudflare transports
         shell: bash
@@ -215,7 +242,7 @@ jobs:
           [ -f "$BUNDLE" ] || BUNDLE="bin/agent-garrett-v$VERSION-${{ matrix.name }}.tar.gz"
           python scripts/test_release_content.py
           python scripts/verify-release-content.py "$BUNDLE"
-          python scripts/smoke-release.py --bundle "$BUNDLE" --version "$VERSION" --cloudflare --output .release-smoke/native
+          python scripts/smoke-release.py --bundle "$BUNDLE" --target "${{ matrix.name }}" --version "$VERSION" --cloudflare --output .release-smoke/native
 
       - name: Upload release diagnostics
         if: always()
@@ -301,13 +328,13 @@ jobs:
             RELEASE_TAG="v$VERSION"
           fi
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > assets.txt
-          for PLATFORM in windows-x86_64 linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64-avx2 linux-x86_64-avx2; do
+          for PLATFORM in windows-x86_64 windows-arm64 linux-x86_64 linux-arm64 macos-arm64 macos-x86_64 windows-x86_64-avx2 linux-x86_64-avx2; do
             grep -Fx "agent-garrett-$RELEASE_TAG-$PLATFORM.zip" assets.txt
             grep -Fx "agent-garrett-update-$RELEASE_TAG-$PLATFORM-app" assets.txt
             grep -Fx "agent-garrett-update-$RELEASE_TAG-$PLATFORM-neuron" assets.txt
             grep -Fx "SHA256SUMS-$PLATFORM.txt" assets.txt
           done
-          for TARGET in windows-x86_64.exe linux-x86_64 linux-arm64 macos-arm64 macos-x86_64; do
+          for TARGET in windows-x86_64.exe windows-arm64.exe linux-x86_64 linux-arm64 macos-arm64 macos-x86_64; do
             grep -Fx "agent-garrett-server-$RELEASE_TAG-$TARGET" assets.txt
           done
           # The installers (scripts/install.ps1, scripts/install.sh) are read from the release itself, so the

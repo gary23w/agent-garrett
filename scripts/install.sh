@@ -226,7 +226,6 @@ fi
 EXE="$(app_exe "$DIR")"
 [ "$(basename "$EXE")" = garrett ] && rm -f "$DIR/agent-garrett"
 chmod +x "$EXE" "$DIR/bin/neuron" "$DIR/start" 2>/dev/null || true
-VERSION="$("$EXE" --version 2>/dev/null | head -n 1 || true)"
 
 if [ "$INTEGRATE" = 1 ]; then
   mkdir -p "$BIN"
@@ -257,7 +256,7 @@ PLIST
 fi
 
 echo ""
-echo "Installed ${VERSION:-Agent Garrett $TAG} in $DIR"
+echo "Installed Agent Garrett $reported in $DIR"
 if [ "$INTEGRATE" = 1 ]; then
   if [ "$OS" = linux ]; then echo "Open it from your applications menu (Agent Garrett), or run: garrett"
   else echo "Open it from ~/Applications (Agent Garrett), or run: garrett"; fi

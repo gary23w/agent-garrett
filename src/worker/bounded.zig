@@ -388,16 +388,20 @@ test "a child silent on its pipes is cut at the bound with everything it started
     f.init(gpa, root);
     defer f.deinit(root);
     const io = f.threaded.io();
-    // The measured failure: nothing reaches the pipes (ping's output goes to a file, the loop's to a heartbeat), and
-    // the real work runs a level below the shell. end.txt is written only by a natural end, ~30 s out, so finding it
-    // means the run was waited out rather than cut.
+    // The real work runs a level below the shell and never writes to either pipe.
+    // On Windows taskkill can stop ping before cmd. An unconditional '&' lets
+    // cmd write a false completion marker even when ping returned an error.
     const script = if (win)
-        "ping -n 30 127.0.0.1 >" ++ root ++ "\\held.txt 2>&1 & echo natural>" ++ root ++ "\\end.txt"
+        "ping -n 30 127.0.0.1 >" ++ root ++ "\\held.txt 2>&1 && echo natural>" ++ root ++ "\\end.txt"
     else
         "sh -c 'i=0; while [ $i -lt 300 ]; do echo x >> " ++ root ++ "/held.txt; i=$((i+1)); sleep 0.1; done'; echo natural > " ++ root ++ "/end.txt";
     const argv = shell(script);
+    const start = std.Io.Timestamp.now(io, .awake);
     var r = run(gpa, io, .{ .argv = &argv, .bound_ms = 1000, .stdout_limit = 4096, .stderr_limit = 4096 });
     defer r.deinit(gpa);
+    // Check elapsed time independently of the marker, allowing for the 10 s
+    // tree cleanup guard while still catching a wait for the full 30 s child.
+    try std.testing.expect(start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 15_000);
     try std.testing.expectEqual(End.killed, r.end);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, root ++ "/end.txt", .{}));
     try expectTreeGone(io, root ++ "/held.txt");

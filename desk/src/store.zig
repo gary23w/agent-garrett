@@ -22,9 +22,10 @@ const SpinLock = struct {
     }
 };
 
+const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, dataset_start, dataset_stop, cf_tunnel_on, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_account, garrett_setting, garrett_new_chat, garrett_billing, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_new_chat, garrett_billing, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -232,6 +233,29 @@ test "a delete's mark and its command enter the Store together, or neither does"
     try std.testing.expectEqual(@as(usize, 1), s.deleting.n);
 }
 
+test "Web App queues one local request without copying credentials into commands" {
+    const a = std.testing.allocator;
+    const s = try a.create(Store);
+    defer a.destroy(s);
+    s.* = .{};
+    s.settings.pinTarget(8787, "example.invalid");
+    try std.testing.expect(!s.pushWeb(.read, 0, 6, "", ""));
+    s.settings.pinTarget(8787, "127.0.0.1");
+    try std.testing.expect(!s.pushWeb(.allow, 0, 6, "", ""));
+    s.web = .{ .ready = true, .port = 8787 };
+    try std.testing.expect(s.pushWeb(.create, 0, 6, "user@example.invalid", "secret text"));
+    try std.testing.expect(!s.pushWeb(.create, 0, 6, "user@example.invalid", "another secret"));
+    const cmd = s.popCmd().?;
+    try std.testing.expect(cmd.kind == .web_app and cmd.id_len == 0 and cmd.text_len == 0);
+    try std.testing.expect(std.mem.indexOf(u8, s.web_request.buf[0..s.web_request.len], "secret text") != null);
+    s.web_request.wipe();
+    s.web.busy = false;
+    for (0..CMD_RING - 1) |_| s.pushCmd(mkCmd(.refresh_now, "", ""));
+    try std.testing.expect(!s.pushWeb(.create, 0, 6, "user@example.invalid", "secret text"));
+    try std.testing.expect(!s.web.busy);
+    for (s.web_request.buf) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
 test "a Garrett key is not dropped silently and its queued copy is cleared after delivery" {
     const a = std.testing.allocator;
     const s = try a.create(Store);
@@ -314,7 +338,7 @@ pub const Settings = struct {
     token: [128]u8 = [_]u8{0} ** 128,
     token_len: u8 = 0,
     token_manual: bool = false, // user pasted+saved a token → don't auto-sync over it
-    notify: bool = true,
+    notify: bool = false,
     theme: u8 = 1, // LEGACY 0 dark / 1 light / 2 matrix — kept only to migrate a pre-workspace settings file
     // The active theme's id (e.g. "dark", "matrix", or a user theme's slug). This SUPERSEDES `theme`: the
     // desk now cycles the whole theme workspace (builtins + user-authored <data>/themes/*.lua), so a fixed
@@ -1102,6 +1126,8 @@ pub const Store = struct {
 
     // --- server / fleet (poller writes) ---
     server_online: bool = false,
+    web: webapp.State = .{},
+    web_request: webapp.Request = undefined,
     // True once the chat thread finished loadSettings (whether or not a settings file existed) — the
     // Settings tab seeds its editable host/port fields from persisted values exactly once, gated on this
     // so a first render can't capture pre-load defaults.
@@ -1326,6 +1352,7 @@ pub const Store = struct {
     // tot and swarm deploy forms and the chat composer read): deployed or not, its address, a deploy or removal in
     // flight, and the last refusal in the server's words.
     garrett_managed: bool = false,
+    garrett_web_sync: bool = false,
     garrett_login_pending: bool = false, // a browser sign-in was opened and has not landed yet
     garrett_acct: garrett_account.Account = .{}, // the signed-in account, as last read (poller.refreshAccount)
     garrett_sentinel: garrett_account.Sentinel = .{}, // Sentinel for that account, as last read (poller.refreshSentinel)
@@ -1458,6 +1485,27 @@ pub const Store = struct {
         s.lock();
         defer s.unlock();
         return s.pushCmdLocked(mkCmd(.garrett_connect, "", key));
+    }
+
+    /// Only one Web App request can be pending. A busy or full queue leaves
+    /// the form editable and never retains an unsubmitted password.
+    pub fn pushWeb(s: *Store, action: webapp.Action, page: usize, size: usize, email: []const u8, password: []const u8) bool {
+        s.lock();
+        defer s.unlock();
+        if (s.web.busy or !@import("netcli.zig").localHost(s.settings.hostStr())) return false;
+        if (action != .read and (!s.web.ready or s.web.port != s.settings.port)) return false;
+        s.web_request = .{ .port = s.settings.port, .page = page, .size = size, .action = action };
+        s.web_request.prepare(email, password) catch {
+            s.web_request.wipe();
+            return false;
+        };
+        if (!s.pushCmdLocked(mkCmd(.web_app, "", ""))) {
+            s.web_request.wipe();
+            return false;
+        }
+        if (action == .read) s.web = .{ .port = s.settings.port };
+        s.web.busy = true;
+        return true;
     }
 
     pub fn popCmd(s: *Store) ?Command {

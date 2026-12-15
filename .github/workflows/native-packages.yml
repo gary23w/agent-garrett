@@ -27,35 +27,8 @@ jobs:
           ref: ce24f9686c7b749d42b75bfdc63b02521ae12238
           path: neuron-db
           persist-credentials: false
-      - uses: mlugg/setup-zig@v2
-        if: runner.os != 'Windows'
-        with:
-          version: 0.16.0
-      # Native Zig 0.16 crashes before it processes build.zig on Windows ARM.
-      # Run the x64 compiler through Windows emulation, targeting aarch64-windows.
-      - name: Prepare the pinned x64 Zig compiler
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
-          $file = 'zig-x86_64-windows-0.16.0.zip'
-          $expected = '68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e'
-          foreach ($base in 'https://ziglang.org/download/0.16.0', 'https://pkg.hexops.org/zig') {
-            Write-Host "Downloading $file from $base"
-            curl.exe --fail --silent --show-error --location --proto '=https' --connect-timeout 15 --max-time 120 --output $zip "$base/$file"
-            if ($LASTEXITCODE -eq 0) { break }
-          }
-          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Zig compiler' }
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Zig checksum mismatch' }
-          tar -xf $zip -C $env:RUNNER_TEMP
-          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Zig compiler' }
-          Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.16.0' >> $env:GITHUB_PATH
+      - uses: ./.github/actions/setup-desktop
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install desktop libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev
       - name: Build Neuron
         working-directory: neuron-db/rust/neuron-core
         run: cargo build --release --features "sqlite secure server trust semantic semantic-db fisher topics"
@@ -75,15 +48,12 @@ jobs:
         run: |
           version=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' src/main.zig | head -1)
           bundle="bin/agent-garrett-v$version-${{ matrix.platform }}-${{ matrix.arch }}"
-          if [ "$RUNNER_OS" = Windows ]; then
-            python -c 'import pathlib,struct,sys; b=[p.read_bytes() for p in pathlib.Path(sys.argv[1]).glob("**/*.exe")]; assert len(b)==2 and all(struct.unpack_from("<H",x,struct.unpack_from("<I",x,60)[0]+4)[0]==0xaa64 for x in b)' "$bundle"
-          else
-            file "$bundle/garrett" "$bundle/bin/neuron"
-            python3 scripts/check-linux-glibc.py "$bundle/garrett" "$bundle/bin/neuron"
+          if [ "$RUNNER_OS" = Linux ]; then
+            python3 scripts/check-linux-glibc.py --max 2.35 "$bundle/garrett" "$bundle/bin/neuron"
           fi
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" scripts/smoke-release.py --bundle "$bundle.zip" --version "$version" --output .release-smoke/native
+          "$py" scripts/smoke-release.py --bundle "$bundle.zip" --target "${{ matrix.platform }}-${{ matrix.arch }}" --version "$version" --output .release-smoke/native
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}-${{ matrix.arch }}

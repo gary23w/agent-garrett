@@ -1,0 +1,43 @@
+name: Set up the desktop build
+description: Install Zig 0.16.0 and platform dependencies for the desktop and server tests.
+runs:
+  using: composite
+  steps:
+    - uses: mlugg/setup-zig@v2
+      if: runner.os != 'Windows' || runner.arch != 'ARM64'
+      with:
+        version: 0.16.0
+    # Native Zig 0.16 crashes before it processes build.zig on Windows ARM.
+    # Run the x64 compiler through Windows emulation, targeting aarch64-windows.
+    - name: Prepare the pinned x64 Zig compiler
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      run: |
+        $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
+        $file = 'zig-x86_64-windows-0.16.0.zip'
+        $expected = '68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e'
+        foreach ($base in 'https://ziglang.org/download/0.16.0', 'https://pkg.hexops.org/zig') {
+          Write-Host "Downloading $file from $base"
+          curl.exe --fail --silent --show-error --location --proto '=https' --connect-timeout 15 --max-time 120 --output $zip "$base/$file"
+          if ($LASTEXITCODE -eq 0) { break }
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download the Zig compiler' }
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Zig checksum mismatch' }
+        tar -xf $zip -C $env:RUNNER_TEMP
+        if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Zig compiler' }
+        Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.16.0' >> $env:GITHUB_PATH
+    - name: Install desktop libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+          libwayland-dev libxkbcommon-dev xvfb xauth x11-utils libgl1-mesa-dri
+    # Seed the pinned framework dependency if its primary mirror is unavailable.
+    - name: Cache the macOS frameworks
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        if got=$(zig fetch https://github.com/Corendos/xcode-frameworks/archive/8a1cfb373587ea4c9bb1468b7c986462d8d4e10e.tar.gz); then
+          test "$got" = "N-V-__8AALShqgXkvqYU6f__FrA22SMWmi2TXCJjNTO1m8XJ"
+        fi

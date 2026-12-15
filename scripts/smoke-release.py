@@ -3,6 +3,7 @@
 
 Python is a maintainer/CI dependency only. The shipped updater is compiled Zig.
 --release downloads a published, digest-verified bundle; --bundle tests a local archive.
+--app and --server test a local build with the native engine in the repo's bin/.
 --cloudflare checks HTTPS and runs a real quick tunnel exposing ONLY a random test marker.
 """
 import argparse
@@ -17,6 +18,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -64,15 +66,40 @@ def download(asset, destination):
 
 def host():
     system = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[platform.system()]
-    arch = {"AMD64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
+    arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine().lower()]
     return system, arch
 
 
-def extract(archive, target):
+def binary_target(path):
+    """Read the executable header. An emulated x64 binary can start on ARM64."""
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if len(header) == 64 and header[:2] == b"MZ":
+            stream.seek(struct.unpack_from("<I", header, 60)[0])
+            pe = stream.read(6)
+            if len(pe) == 6 and pe[:4] == b"PE\0\0":
+                return {0x8664: "windows-x86_64", 0xAA64: "windows-arm64"}.get(struct.unpack_from("<H", pe, 4)[0])
+        if len(header) == 64 and header[:6] == b"\x7fELF\x02\x01":
+            return {62: "linux-x86_64", 183: "linux-arm64"}.get(struct.unpack_from("<H", header, 18)[0])
+        if len(header) == 64 and header[:4] == b"\xcf\xfa\xed\xfe":
+            return {0x01000007: "macos-x86_64", 0x0100000C: "macos-arm64"}.get(struct.unpack_from("<I", header, 4)[0])
+    return None
+
+
+def check_target(path, target):
+    expected = target.removesuffix("-avx2")
+    actual = binary_target(path)
+    if actual != expected:
+        raise RuntimeError(f"{path.name} is {actual or 'unrecognized'}, expected {expected}")
+
+
+def extract(archive, target, *, bundle=False):
     def checked(name):
         path = PurePosixPath(name)
         if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name:
             raise RuntimeError(f"Unsafe archive member: {name}")
+        if bundle and any(p in {"data", ".desktop_key", ".server.key"} or ".sqlite" in p for p in map(str.lower, path.parts)):
+            raise RuntimeError(f"Runtime state shipped in release: {name}")
         return target.joinpath(*path.parts)
 
     if zipfile.is_zipfile(archive):
@@ -124,10 +151,10 @@ def stop(process):
             process.wait(timeout=10)
 
 
-def smoke_bundle(archive, work, version, legacy):
+def smoke_bundle(archive, work, version, legacy, target=None):
     install = work / "install with spaces"
     install.mkdir()
-    extract(archive, install)
+    extract(archive, install, bundle=True)
     apps = list(install.glob("*/garrett.exe" if WINDOWS else "*/garrett"))
     if len(apps) != 1:
         raise RuntimeError("Bundle must contain exactly one app")
@@ -137,33 +164,86 @@ def smoke_bundle(archive, work, version, legacy):
         raise RuntimeError("Memory engine missing from bundle")
     if not (app.parent / "LICENSE").is_file():
         raise RuntimeError("App license missing from bundle")
-    for p in install.rglob("*"):
-        if p.name in {"data", ".desktop_key", ".server.key"} or ".sqlite" in p.name:
-            raise RuntimeError(f"Runtime state shipped in release: {p.name}")
     if not legacy and (app.parent / "veil-install.txt").read_text().strip() != "veil-bundle-v1":
         raise RuntimeError("Update install marker missing")
+    smoke_install(app, engine, work, version, legacy, target)
+    if not legacy:
+        smoke_updater(app, engine, work, version)
+
+
+def smoke_app(source, work, version, target, desktop, server_only):
+    install = work / "Garrett test – café"
+    (install / "bin").mkdir(parents=True)
+    suffix = ".exe" if WINDOWS else ""
+    app = install / ("garrett" + suffix)
+    engine = install / "bin" / ("neuron" + suffix)
+    shutil.copy2(source, app)
+    shutil.copy2(Path(__file__).resolve().parents[1] / "bin" / engine.name, engine)
+    smoke_install(app, engine, work, version, False, target, desktop, server_only)
+
+
+def check_console(client, origin, env):
+    with client.open(origin + "/", timeout=10) as response:
+        page = response.read(2 << 20)
+    for asset in ("/app.js", "/styles.css"):
+        with client.open(origin + asset, timeout=10) as response:
+            if asset.encode() not in page or not response.read(1):
+                raise RuntimeError(f"Missing console asset {asset}")
+    credentials = {"email": env["NL_ADMIN_EMAIL"], "password": env["NL_ADMIN_PASSWORD"]}
+    login = urllib.request.Request(origin + "/api/v1/auth/login", json.dumps(credentials).encode(),
+                                   {"Content-Type": "application/json", "Origin": origin})
+    with client.open(login, timeout=15) as response:
+        if json.load(response).get("ok") is not True:
+            raise RuntimeError("Local test account could not sign in")
+    with client.open(origin + "/api/v1/auth/me", timeout=15) as response:
+        user = json.load(response)
+    if user.get("authed") is not True or user.get("email") != credentials["email"]:
+        raise RuntimeError("Local session did not persist")
+    print("PASS console assets and local sign-in", flush=True)
+
+
+def check_metadata(app, flag, expected):
+    result = subprocess.run([str(app), flag], capture_output=True, text=True, timeout=20)
+    if result.returncode or result.stdout.strip() != expected or "error(DebugAllocator)" in result.stderr:
+        raise RuntimeError(f"{flag} expected {expected}, got {result.stdout.strip()!r} "
+                           f"(exit {result.returncode}) {result.stderr[:500]}")
+
+
+def smoke_install(app, engine, work, version, legacy, target, desktop=False, server_only=False):
+    if target:
+        for path in (app, engine):
+            check_target(path, target)
     app.chmod(0o700)
     engine.chmod(0o700)
     if not legacy:
-        result = subprocess.run([str(app), "--build-version"], capture_output=True, text=True, timeout=20)
-        if result.returncode or result.stdout.strip() != version:
-            raise RuntimeError("Packaged binary version does not match release")
+        check_metadata(app, "--build-version", version)
+        if target:
+            check_metadata(app, "--package-support", "server-only" if server_only else "veil-msix-v1")
     # Reserve an ephemeral port, then hand it to the app. A bind race causes failure, never reuse of 8787.
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    env = os.environ.copy()
-    env.update(NL_PORT=str(port), NL_BIND="127.0.0.1", NL_TUNNEL="0",
-               NEURON_LOOPS_DATA=str(work / "runtime"), NL_MODELS_DIR=str(work / "models"))
+    origin = f"http://127.0.0.1:{port}"
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor())
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NL_", "GARRETT_", "NEURON_"))}
+    env.update(NL_PORT=str(port), NL_BIND="127.0.0.1", NL_TUNNEL="0", NL_NO_OLLAMA_TUNE="1",
+               NL_ADMIN_EMAIL="native-test@example.invalid", NL_ADMIN_PASSWORD=uuid.uuid4().hex,
+               HOME=str(work), USERPROFILE=str(work), LOCALAPPDATA=str(work), APPDATA=str(work),
+               NEURON_LOOPS_DATA=str(work / "test profile"), NL_MODELS_DIR=str(work / "models"))
+    if desktop:
+        # Keep GLFW on the temporary X display even on a Wayland host.
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(XDG_SESSION_TYPE="x11", XDG_CONFIG_HOME=str(work / "config"), XDG_DATA_HOME=str(work / "data"))
     with (work / "server.log").open("wb") as log:
-        process = spawn([str(app), "--server-only"], cwd=app.parent, env=env, stdout=log, stderr=log)
+        process = spawn([str(app), "--desk" if desktop else "--server-only"], cwd=work, env=env, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 75
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise RuntimeError(f"Packaged app exited: {process.returncode}")
                 try:
-                    reply = json.loads(fetch(f"http://127.0.0.1:{port}/api/v1/health"))
+                    with client.open(origin + "/api/v1/health", timeout=3) as response:
+                        reply = json.load(response)
                     if reply.get("ok") is True and reply.get("version") == version:
                         break
                 except (OSError, ValueError):
@@ -171,11 +251,21 @@ def smoke_bundle(archive, work, version, legacy):
                 time.sleep(0.5)
             else:
                 raise RuntimeError("Packaged app did not serve matching health/version within 75s")
-            print(f"PASS native bundle: {version}, memory engine present, isolated server healthy", flush=True)
+            print(f"PASS isolated server {version}", flush=True)
+            if target:
+                check_console(client, origin, env)
+            if desktop:
+                # A graphics failure falls back to a healthy headless server.
+                while time.monotonic() < deadline and process.poll() is None:
+                    window = subprocess.run(["xwininfo", "-name", "Agent Garrett"], capture_output=True, timeout=5)
+                    if window.returncode == 0 and b"IsViewable" in window.stdout:
+                        print("PASS visible desktop window", flush=True)
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise RuntimeError("Desktop did not open a visible window")
         finally:
             stop(process)
-    if not legacy:
-        smoke_updater(app, engine, work, version)
 
 
 def smoke_updater(app, engine, work, version):
@@ -191,9 +281,7 @@ def smoke_updater(app, engine, work, version):
     def asset(path):
         return dict(name=path.name, browser_download_url="", size=path.stat().st_size,
                     digest="sha256:" + hashlib.sha256(path.read_bytes()).hexdigest())
-    version_probe = subprocess.run([str(staged_app), "--build-version"], capture_output=True, text=True, timeout=15)
-    if version_probe.returncode or version_probe.stdout.strip() != version:
-        raise RuntimeError("Staged update cannot execute its version probe")
+    check_metadata(staged_app, "--build-version", version)
     plan = dict(app=asset(staged_app), engine=asset(stage / "neuron"),
                 args=["--build-version"], cwd=str(app.parent))
     (stage / "plan.json").write_text(json.dumps(plan))
@@ -242,7 +330,8 @@ def smoke_cloudflare(work):
     system, arch = host()
     os_name = {"windows": "windows", "macos": "darwin", "linux": "linux"}[system]
     suffix = ".exe" if WINDOWS else ".tgz" if system == "macos" else ""
-    asset_name = f"cloudflared-{os_name}-{'amd64' if arch == 'x86_64' else 'arm64'}{suffix}"
+    connector_arch = "amd64" if arch == "x86_64" else "386" if WINDOWS else "arm64"
+    asset_name = f"cloudflared-{os_name}-{connector_arch}{suffix}"
     rel = json.loads(fetch("https://api.github.com/repos/cloudflare/cloudflared/releases/latest"))
     asset = next(a for a in rel["assets"] if a["name"] == asset_name)
     connector = work / ("cloudflared.exe" if WINDOWS else "cloudflared")
@@ -312,13 +401,21 @@ def smoke_cloudflare(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--app", type=Path)
+    source.add_argument("--server", type=Path)
     source.add_argument("--bundle", type=Path)
     source.add_argument("--release", help="GitHub tag, or latest")
-    parser.add_argument("--version", help="Expected local bundle version")
+    parser.add_argument("--version", help="Expected local app or bundle version")
+    parser.add_argument("--target", help="Verify both native executables and exercise local sign-in")
+    parser.add_argument("--desktop", action="store_true", help="Exercise the app window under Xvfb on Linux")
     parser.add_argument("--legacy", action="store_true", help="Older release without the updater/build-version flag")
     parser.add_argument("--cloudflare", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="New directory for isolated artifacts and diagnostic logs")
     args = parser.parse_args()
+    if args.desktop and (not args.app or platform.system() != "Linux" or not os.environ.get("DISPLAY")):
+        parser.error("--desktop requires --app on Linux with an isolated display")
+    if (args.app or args.server) and (not args.target or args.legacy):
+        parser.error("--app and --server require --target and a current build")
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
     archive = args.bundle.resolve() if args.bundle else None
@@ -334,8 +431,11 @@ def main():
         download(asset, archive)
         print(f"PASS GitHub asset digest: {asset['name']}", flush=True)
     if not version:
-        parser.error("--version is required with --bundle")
-    smoke_bundle(archive, work, version, args.legacy)
+        parser.error("--version is required for a local build")
+    if args.app or args.server:
+        smoke_app(args.app or args.server, work, version, args.target, args.desktop, bool(args.server))
+    else:
+        smoke_bundle(archive, work, version, args.legacy, args.target)
     if args.cloudflare:
         # The tunnel probe exercises Cloudflare's network from this runner, not the bundle: quick tunnels are
         # refused or dropped on shared runner addresses. It is reported, and it does not fail the bundle.

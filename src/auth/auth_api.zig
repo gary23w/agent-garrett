@@ -23,9 +23,9 @@ pub fn register(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         res.status = 403;
         return res.json(.{ .ok = false, .err = "registration is not available through a tunnel or proxy" }, .{});
     }
-    if (!app.open_registration) {
+    if (!http.registrationOpen(app, req)) {
         res.status = 403;
-        return res.json(.{ .ok = false, .err = "registration is closed — neuron-loops is in private beta" }, .{});
+        return res.json(.{ .ok = false, .err = "Registration is closed. Ask the administrator to create a login in Desk." }, .{});
     }
     const body = (req.json(Creds) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "missing email/password");
     app.auth.register(body.email, body.password) catch |e| return switch (e) {
@@ -56,6 +56,12 @@ pub fn login(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 }
 
 pub fn logout(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    // A stale tab must not clear a newer account's cookie or end its session.
+    if (req.header("x-garrett-workspace") != null) {
+        if (sessionToken(req)) |tok| if (app.auth.whoami(tok)) |user| {
+            if (!http.matchesWorkspace(req, res, user.id)) return;
+        };
+    }
     res.header("Set-Cookie", COOKIE ++ "=; HttpOnly; Path=/; Max-Age=0");
     if (sessionToken(req)) |tok| app.auth.logoutChecked(tok) catch return http.serverErr(res, "could not persist logout");
     try res.json(.{ .ok = true }, .{});
@@ -67,11 +73,15 @@ pub fn me(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     if (u == null) if (app.keys) |ks| if (http.apiKeyFromReq(req)) |k| if (ks.verify(k)) |uid| {
         u = app.auth.userById(uid);
     };
-    const user = u orelse return res.json(.{ .authed = false, .open_registration = app.open_registration, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
+    const registration = http.registrationOpen(app, req);
+    const user = u orelse return res.json(.{ .authed = false, .open_registration = registration, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
     const admin = app.auth.isAdmin(user);
     const e = ent.entitlements(user.plan, admin);
     const ns: neurons.Status = if (app.ledger) |l| l.status(user.id, user.plan) catch return http.serverErr(res, "neuron ledger unavailable") else .{ .granted = 0, .used = 0, .balance = 0, .period_start = 0 };
-    try res.json(.{ .authed = true, .email = user.email, .plan = @tagName(user.plan), .id = user.id, .admin = admin, .open_registration = app.open_registration, .workers_ai_available = (app.cf_account_id.len > 0 and app.workers_ai_token.len > 0), .entitlements = .{ .max_swarms = e.max_swarms, .max_minds = e.max_minds, .per_swarm_minds = e.per_swarm_minds, .workers_ai = e.workers_ai, .cloudflare_deploy = e.cloudflare_deploy, .encrypted = e.encrypted }, .neurons = .{ .metered = http.metered(app, user), .granted = ns.granted, .used = ns.used, .balance = ns.balance }, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
+    // Chat resolves the hosted model ahead of any provider or per-user defaults.
+    // Tell the console which model is in use without exposing the relay credentials.
+    const hosted: []const u8 = if (app.membership_gate and app.serve_port != 0) @import("../config/garrett_model.zig").MODEL else "";
+    try res.json(.{ .authed = true, .email = user.email, .plan = @tagName(user.plan), .id = user.id, .admin = admin, .open_registration = registration, .workers_ai_available = (app.cf_account_id.len > 0 and app.workers_ai_token.len > 0), .entitlements = .{ .max_swarms = e.max_swarms, .max_minds = e.max_minds, .per_swarm_minds = e.per_swarm_minds, .workers_ai = e.workers_ai, .cloudflare_deploy = e.cloudflare_deploy, .encrypted = e.encrypted }, .neurons = .{ .metered = http.metered(app, user), .granted = ns.granted, .used = ns.used, .balance = ns.balance }, .hosted_model = hosted, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
 }
 
 fn keyNameFromBody(req: *httpz.Request) []const u8 {
@@ -267,10 +277,26 @@ test "logout confirms stored revocation before success and rejects a failed dele
     }
     const cookie = try std.fmt.allocPrint(gpa, http.COOKIE ++ "={s}", .{token});
     defer gpa.free(cookie);
+    // The cookie is valid, but another tab still displays the previous user.
+    for ([_]bool{ false, true }) |leaving| {
+        var stale = httpz.testing.init(.{});
+        defer stale.deinit();
+        stale.header("cookie", cookie);
+        stale.header("x-garrett-workspace", "98765");
+        if (leaving) {
+            try logout(&ta.app, stale.req, stale.res);
+        } else {
+            try std.testing.expect(http.requireUser(&ta.app, stale.req, stale.res) == null);
+        }
+        try stale.expectStatus(409);
+        try std.testing.expect(ta.auth.whoami(token) != null);
+    }
     {
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.header("cookie", cookie);
+        var buf: [20]u8 = undefined;
+        web.header("x-garrett-workspace", try std.fmt.bufPrint(&buf, "{d}", .{ta.auth.whoami(token).?.id}));
         try logout(&ta.app, web.req, web.res);
         try web.expectStatus(200);
     }

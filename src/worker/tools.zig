@@ -499,9 +499,7 @@ pub const ToolCtx = struct {
     // does globalize is provenance-tagged with source+date instead of "[chat r0]". Swarm workers keep this OFF:
     // their db is per-swarm, where cross-mind file facts are the whole point of the hive.
     hive_guard: bool = false,
-    // Path to the user's durable memory store ({data}/.veil-desk/memories.jsonl) for get_credential — set ONLY
-    // by the CHAT surfaces (the veil acting as the user). Empty everywhere else: a swarm mind structurally
-    // cannot fetch user credentials, matching the no-creds-in-hive egress design.
+    // The chat user's durable store, read only for filtered recall.
     durable_path: []const u8 = "",
     // GRANTED RECIPES (I3): the per-turn resolved list of recipe tools THIS caller may run — for a sandboxed
     // caller the registry ∩ the user's tool_grants, for an admin the whole registry (resolved ONCE per turn in
@@ -750,12 +748,24 @@ pub fn maskSecretTokens(gpa: std.mem.Allocator, text: []const u8) []u8 {
     return out.toOwnedSlice(gpa) catch &[_]u8{};
 }
 
-/// A durable entry whose VALUE must stay out of broadcast prompts: category "key", or any text carrying a
-/// secret-shaped token (a miscategorized credential). Workflow facts that merely TALK about auth ("requires
-/// Api-Key headers") carry no value and keep riding the prompt.
+/// Never try to preserve a "label" from a secret: free-form text can put
+/// the secret before the colon, have no colon, or contain a short one-time code.
 pub fn secretiveDurable(cat: []const u8, text: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, cat, " \r\n\t"), "key")) return true;
+    const category = std.mem.trim(u8, cat, " \r\n\t[]");
+    for ([_][]const u8{ "key", "claim", "login", "password", "credential", "credentials", "token", "secret", "otp", "code", "auth" }) |name| {
+        if (std.ascii.eqlIgnoreCase(category, name)) return true;
+    }
+    for ([_][]const u8{ "verification_code", "verification code", "claim_url", "claim_link", "reset_token", "reset link", "one-time code", "password:", "password=", "api_key=", "api_key:", "api key:", "access_token", "authorization:", "bearer " }) |label| {
+        if (std.ascii.findIgnoreCase(text, label) != null) return true;
+    }
     return hasSecretToken(text);
+}
+
+test "privacy: short codes and unlabelled credentials cannot be durable prompt facts" {
+    try std.testing.expect(secretiveDurable("claim", "402193"));
+    try std.testing.expect(secretiveDurable(" Key ", "abc"));
+    try std.testing.expect(secretiveDurable("fact", "verification code 402193"));
+    try std.testing.expect(!secretiveDurable("preference", "short answers"));
 }
 
 test "secretiveDurable + maskSecretTokens withhold key values, pass workflow facts" {
@@ -772,10 +782,7 @@ test "secretiveDurable + maskSecretTokens withhold key values, pass workflow fac
     try std.testing.expect(std.mem.indexOf(u8, clear, "[withheld]") == null);
 }
 
-/// Render the wall-clock date as "yyyy-mm-dd" — the provenance stamp for facts a conversation globalizes.
-/// pub: the chat engine grounds every turn's system prompt in it — a local model has no idea what day it is
-/// and confidently invents one (observed: a 12B date-qualifying news searches with three different wrong
-/// years in one turn), which poisons every time-sensitive query it writes.
+/// UTC date for facts a conversation globalizes. Chat turns use the host clock.
 pub fn dateStamp(io: std.Io, buf: []u8) []const u8 {
     const secs = std.Io.Timestamp.now(io, .real).toSeconds();
     if (secs <= 0) return "undated";
@@ -806,27 +813,6 @@ fn hiveStore(ctx: *ToolCtx, fact: []const u8) bool {
     return true;
 }
 
-/// On-demand durable-credential fetch (CHAT surfaces only — ctx.durable_path is empty everywhere a swarm
-/// mind runs). Stored credential VALUES are withheld from every broadcast prompt (the desk/engine mask them
-/// in the YOUR MEMORY block); this tool is the single retrieval path, so a value enters model context only
-/// in the turn that actually uses it — instead of riding to the provider on every call of every chat.
-fn getCredential(ctx: *ToolCtx, args_json: []const u8) []u8 {
-    const gpa = ctx.gpa;
-    if (ctx.durable_path.len == 0) return dupe(gpa, "no durable credential store on this executor — get_credential runs on the veil server (and swarm minds never hold user credentials)");
-    const A = struct { query: []const u8 = "" };
-    const p = std.json.parseFromSlice(A, gpa, args_json, .{ .ignore_unknown_fields = true }) catch return dupe(gpa, "bad args");
-    defer p.deinit();
-    const q = std.mem.trim(u8, p.value.query, " \r\n\t");
-    if (q.len < 3) return dupe(gpa, "name the credential: pass a few identifying words (the service, domain, or masked label from YOUR MEMORY)");
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, ctx.durable_path, gpa, .limited(256 << 10)) catch return dupe(gpa, "no durable memory store found");
-    defer gpa.free(data);
-    if (credentialLookup(gpa, data, q)) |b| {
-        defer gpa.free(b);
-        return std.fmt.allocPrint(gpa, "{s}\n(handle with care: use it directly in the call that needs it; NEVER echo it into replies, observe/share notes, REMEMBER lines, or files beyond the immediate use)", .{b}) catch dupe(gpa, "(credential found but could not be rendered)");
-    }
-    return dupe(gpa, "no stored credential matches that description — check YOUR MEMORY's withheld entries or ask the user");
-}
-
 const UTF8_BOM = "\xEF\xBB\xBF";
 
 /// One line of the durable store (memories.jsonl), trimmed — and freed of a UTF-8 byte-order mark. A BOM'd first
@@ -839,54 +825,6 @@ pub fn durableLine(raw: []const u8) []const u8 {
     const ln = std.mem.trim(u8, raw, " \r\t");
     if (std.mem.startsWith(u8, ln, UTF8_BOM)) return std.mem.trimStart(u8, ln[UTF8_BOM.len..], " \r\t");
     return ln;
-}
-
-/// Best-matching secretive entry from raw memories.jsonl bytes for a word query (gpa-owned; null = no match).
-/// Score = number of 3+ char query words found in the entry text (case-insensitive); newest wins ties.
-pub fn credentialLookup(gpa: std.mem.Allocator, data: []const u8, q: []const u8) ?[]u8 {
-    const M = struct { cat: []const u8 = "", text: []const u8 = "" };
-    var best: ?[]u8 = null;
-    var best_score: usize = 0;
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |raw| {
-        const ln = durableLine(raw);
-        if (ln.len == 0 or ln[0] != '{') continue;
-        const e = std.json.parseFromSlice(M, gpa, ln, .{ .ignore_unknown_fields = true }) catch continue;
-        defer e.deinit();
-        const tx = std.mem.trim(u8, e.value.text, " \r\n\t");
-        if (tx.len == 0 or !secretiveDurable(e.value.cat, tx)) continue;
-        var score: usize = 0;
-        var wit = std.mem.tokenizeAny(u8, q, " \t,.:;\"'");
-        while (wit.next()) |w| {
-            if (w.len < 3) continue;
-            if (std.ascii.findIgnoreCase(tx, w) != null) score += 1;
-        }
-        if (score == 0) continue;
-        if (score >= best_score) { // >= so the NEWEST of tied entries wins (file order = oldest first)
-            if (best) |b| gpa.free(b);
-            best = gpa.dupe(u8, tx) catch null;
-            best_score = score;
-        }
-    }
-    return best;
-}
-
-test "credentialLookup finds the right secretive entry by words" {
-    const gpa = std.testing.allocator;
-    const data =
-        \\{"cat":"key","text":"Discourse API key for home.renovation.reviews: aaaa1111bbbb2222cccc3333"}
-        \\{"cat":"fact","text":"Discourse API requires Api-Key/Api-Username headers"}
-        \\{"cat":"key","text":"GitHub personal access token: ghp_abc123abc123abc123abc123abc123"}
-        \\
-    ;
-    const hit = credentialLookup(gpa, data, "Discourse API key for home.renovation.reviews") orelse return error.TestExpectedResult;
-    defer gpa.free(hit);
-    try std.testing.expect(std.mem.indexOf(u8, hit, "aaaa1111bbbb2222cccc3333") != null);
-    // the workflow [fact] is not secretive, so a query matching it best still returns a KEY entry or nothing
-    const gh = credentialLookup(gpa, data, "github token") orelse return error.TestExpectedResult;
-    defer gpa.free(gh);
-    try std.testing.expect(std.mem.indexOf(u8, gh, "ghp_") != null);
-    try std.testing.expect(credentialLookup(gpa, data, "stripe billing") == null);
 }
 
 /// The DURABLE half of `recall`. The user's cross-conversation facts live in memories.jsonl — a store the
@@ -923,15 +861,7 @@ pub fn durableRecall(gpa: std.mem.Allocator, data: []const u8, q: []const u8) []
             if (wordStartMatch(tx, w)) score += 1;
         }
         if (score == 0) continue;
-        // Same masking rule as the prompt block — the value never rides a tool result.
-        const shown: []u8 = if (secretiveDurable(e.value.cat, tx)) blk: {
-            const masked = maskSecretTokens(gpa, tx);
-            if (!std.mem.eql(u8, masked, tx)) break :blk masked;
-            if (masked.len > 0) gpa.free(masked);
-            const cut = std.mem.indexOfScalar(u8, tx, ':') orelse @min(tx.len, 40);
-            break :blk std.fmt.allocPrint(gpa, "{s}: [withheld]", .{tx[0..cut]}) catch continue;
-        } else gpa.dupe(u8, tx) catch continue;
-        defer gpa.free(shown);
+        const shown = if (secretiveDurable(e.value.cat, tx)) "[withheld]" else tx;
         const line = (if (e.value.cat.len > 0)
             std.fmt.allocPrint(gpa, "- [{s}] {s}", .{ e.value.cat, shown })
         else
@@ -1023,14 +953,14 @@ test "durableRecall answers the questions the associative store cannot" {
     try std.testing.expect(std.mem.indexOf(u8, old, "33 years old") != null);
     const mail = durableRecall(gpa, data, "what is my email address");
     defer if (mail.len > 0) gpa.free(mail);
-    try std.testing.expect(std.mem.indexOf(u8, mail, "someone@example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mail, "someone@example.com") == null);
     // the answer must RANK, not merely appear: a tie against the long notes has to resolve toward the fact
-    try std.testing.expect(std.mem.indexOf(u8, mail, "someone@example.com").? <
+    try std.testing.expect(std.mem.indexOf(u8, mail, "[withheld]").? <
         (std.mem.indexOf(u8, mail, "FormSubmit") orelse mail.len));
     // a credential match confirms the entry EXISTS but never carries the value
     const key = durableRecall(gpa, data, "discourse api key");
     defer if (key.len > 0) gpa.free(key);
-    try std.testing.expect(std.mem.indexOf(u8, key, "Discourse API key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, key, "[withheld]") != null);
     try std.testing.expect(std.mem.indexOf(u8, key, "aaaa1111bbbb2222cccc3333") == null);
     // no match stays no match — recall must not start answering everything
     const miss = durableRecall(gpa, data, "kubernetes cluster topology");
@@ -1042,21 +972,16 @@ test "durableRecall answers the questions the associative store cannot" {
     try std.testing.expectEqual(@as(usize, 0), stop.len);
 }
 
-test "get_credential and recall read a byte-order-marked store: the mark hides the oldest memory from neither tool" {
+test "recall reads a byte-order-marked store without revealing credentials" {
     const gpa = std.testing.allocator;
     // the live shape: an editor's BOM (and CRLF) ahead of the OLDEST line, which here is the credential
     const data = "\xEF\xBB\xBF{\"cat\":\"key\",\"text\":\"GitHub personal access token: ghp_abc123abc123abc123abc123abc123\"}\r\n" ++
         "{\"cat\":\"fact\",\"text\":\"User is 29 years old\"}\r\n";
     try std.testing.expectEqualStrings("{\"cat\":\"key\",\"text\":\"GitHub personal access token: ghp_abc123abc123abc123abc123abc123\"}", durableLine(data[0..std.mem.indexOfScalar(u8, data, '\n').?]));
     try std.testing.expectEqualStrings("", durableLine("\xEF\xBB\xBF \r"));
-    // get_credential finds the value behind the mark
-    const cred = credentialLookup(gpa, data, "github token") orelse return error.TestExpectedResult;
-    defer gpa.free(cred);
-    try std.testing.expect(std.mem.indexOf(u8, cred, "ghp_abc123abc123abc123abc123abc123") != null);
-    // recall confirms the same entry exists, masked as ever, beside the unmarked line
     const rec = durableRecall(gpa, data, "github token");
     defer if (rec.len > 0) gpa.free(rec);
-    try std.testing.expect(std.mem.indexOf(u8, rec, "- [key] GitHub personal access token: [withheld]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec, "- [key] [withheld]") != null);
     try std.testing.expect(std.mem.indexOf(u8, rec, "ghp_") == null);
     const age = durableRecall(gpa, data, "user age");
     defer if (age.len > 0) gpa.free(age);
@@ -1364,8 +1289,7 @@ pub const CHAT_SCHEMA =
     \\{"type":"function","function":{"name":"recall","description":"Recall facts from your memory relevant to a query.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
     \\{"type":"function","function":{"name":"recall_hive","description":"Think WITH the whole hive: spreading-activation recall across the shared collective memory AND every stored document (absorbed books/docs are searched automatically). Unlike recall (your own facts), this surfaces the CHAINED neighborhood of related facts reached by following shared entities. Use it for targeted questions. For WHOLE-document work use read_doc instead — fragments are not a summary.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
     \\{"type":"function","function":{"name":"read_doc","description":"Read a stored document from long-term memory IN ORDER, one page at a time — the ONLY correct path for whole-document work (summarize, outline, review, translate). recall/recall_hive return scattered fragments; this returns the document itself. Call with NO args to list the stored documents; then pass scope (absorb's result names it) and page with from until END. [section] lines are chapter markers.","parameters":{"type":"object","properties":{"scope":{"type":"string","description":"the document scope, e.g. knowledge__doc-mybook"},"name":{"type":"string","description":"alternative: the document's label, resolved to its scope"},"from":{"type":"integer","description":"start fact index (default 0)"},"limit":{"type":"integer","description":"facts per page (default 120, max 400)"}},"required":[]}}},
-    \\{"type":"function","function":{"name":"poll","description":"WATCH something to completion instead of guessing or checking once: a bounded observe loop that samples every interval_s until done or timeout_s, returning the observation log + a verdict (matched/up/open/running/gone/quiet/done/failing/timeout). kinds: file (a log/output file — reports growth and the new tail; done when `until` text appears, or after quiet_s with no growth), url (probe an http(s) endpoint until it answers), port (until a local tcp port accepts), process (until a process is running — or exited, with until:'gone'), command (re-run a probe command until exit 0 or output contains `until`; each sample shows its exit code, stdout and stderr; a probe still running when timeout_s ends is killed; one that fails the same way WITH an error message from its first samples ends the call as 'failing' — to wait out a not-ready state that prints an error, silence it: 2>/dev/null, test -f, grep -q, curl -sf), swarm (until this conversation's cast finishes). Use it to wait on builds, servers coming up, downloads, logs, casts. On 'timeout' you may poll again — a long wait is a CHAIN of bounded polls, never one blind sleep — but STOP after 2-3 timeouts with zero progress: the thing may never arrive; act on what you have or tell the user.","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["file","url","port","process","command","swarm"]},"target":{"type":"string","description":"path / url / port number / process name / probe command (kind swarm needs none)"},"until":{"type":"string","description":"text meaning DONE (file/command), an http status code (url), or 'gone' (process)"},"quiet_s":{"type":"integer","description":"file: also done after this many seconds of no growth"},"interval_s":{"type":"integer","description":"seconds between samples (default 3, max 30)"},"timeout_s":{"type":"integer","description":"this call's budget in seconds (default 60, max 180)"}},"required":["kind"]}}},
-    \\{"type":"function","function":{"name":"get_credential","description":"Fetch ONE stored credential VALUE from the user's durable memory (the YOUR MEMORY entries shown masked as '[withheld]'). Values never ride in prompts by default — call this in the turn that actually needs one, then use it directly in that call. NEVER echo a fetched credential into replies, observe/share notes, REMEMBER lines, or files beyond the immediate use.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"a few identifying words — the service or domain from the masked entry"}},"required":["query"]}}}
+    \\{"type":"function","function":{"name":"poll","description":"WATCH something to completion instead of guessing or checking once: a bounded observe loop that samples every interval_s until done or timeout_s, returning the observation log + a verdict (matched/up/open/running/gone/quiet/done/failing/timeout). kinds: file (a log/output file — reports growth and the new tail; done when `until` text appears, or after quiet_s with no growth), url (probe an http(s) endpoint until it answers), port (until a local tcp port accepts), process (until a process is running — or exited, with until:'gone'), command (re-run a probe command until exit 0 or output contains `until`; each sample shows its exit code, stdout and stderr; a probe still running when timeout_s ends is killed; one that fails the same way WITH an error message from its first samples ends the call as 'failing' — to wait out a not-ready state that prints an error, silence it: 2>/dev/null, test -f, grep -q, curl -sf), swarm (until this conversation's cast finishes). Use it to wait on builds, servers coming up, downloads, logs, casts. On 'timeout' you may poll again — a long wait is a CHAIN of bounded polls, never one blind sleep — but STOP after 2-3 timeouts with zero progress: the thing may never arrive; act on what you have or tell the user.","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["file","url","port","process","command","swarm"]},"target":{"type":"string","description":"path / url / port number / process name / probe command (kind swarm needs none)"},"until":{"type":"string","description":"text meaning DONE (file/command), an http status code (url), or 'gone' (process)"},"quiet_s":{"type":"integer","description":"file: also done after this many seconds of no growth"},"interval_s":{"type":"integer","description":"seconds between samples (default 3, max 30)"},"timeout_s":{"type":"integer","description":"this call's budget in seconds (default 60, max 180)"}},"required":["kind"]}}}
 ;
 
 /// CHAT_SCHEMA defs that deliberately DIFFER from their SCHEMA twin, each with the reason. The chat veil runs
@@ -1382,7 +1306,6 @@ const CHAT_ADAPTED_DEFS = [_][]const u8{
 /// Defs that exist ONLY in CHAT_SCHEMA -- chat-surface tools with no swarm-mind equivalent in SCHEMA.
 const CHAT_ONLY_DEFS = [_][]const u8{
     "stage_file", // copies a file off the user's machine INTO the workdir so a cast hive can see it
-    "get_credential", // reads the user's durable memory; a swarm mind has no such store
 };
 
 fn defNameOf(def: []const u8) ?[]const u8 {
@@ -1642,7 +1565,8 @@ fn executeInner(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 {
     }
     if (std.mem.eql(u8, name, "propose_change")) return proposeChange(ctx, args_json);
     if (std.mem.eql(u8, name, "simulate_change")) return simulateChange(ctx, args_json);
-    if (std.mem.eql(u8, name, "get_credential")) return getCredential(ctx, args_json);
+    // Retired name stays reserved so old calls and recipes cannot read saved secrets.
+    if (std.mem.eql(u8, name, "get_credential")) return dupe(gpa, "Credential retrieval is disabled. Use an authorized integration. Never ask for a secret in chat.");
     if (std.mem.eql(u8, name, "observe")) {
         const A = struct { fact: []const u8 = "" };
         const p = std.json.parseFromSlice(A, gpa, args_json, .{ .ignore_unknown_fields = true }) catch return dupe(gpa, "bad args");
@@ -5224,10 +5148,11 @@ fn expandPercentVars(gpa: std.mem.Allocator, text: []const u8, env: *const std.p
 /// like one still waiting, sample after sample.
 fn probeLine(buf: []u8, p: *const CmdProbe, bound_ms: u64) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
+    const tenths = (bound_ms + 50) / 100;
     switch (p.end) {
         .exited => w.print("exit {d}", .{p.code}) catch {},
         .signal => w.writeAll("ended by a signal") catch {},
-        .killed => w.print("killed after {d}.{d}s, still running when this call's timeout_s ran out (a probe must return on its own: no tail -f, no prompts)", .{ bound_ms / 1000, bound_ms % 1000 / 100 }) catch {},
+        .killed => w.print("killed after {d}.{d}s, still running when this call's timeout_s ran out (a probe must return on its own: no tail -f, no prompts)", .{ tenths / 10, tenths % 10 }) catch {},
         .overflow => w.print("stopped: printed over {d} KB, narrow the probe (e.g. tail -n 20)", .{PROBE_STDOUT_MAX >> 10}) catch {},
         .unread => w.print("its output could not be read ({s})", .{p.why()}) catch {},
         .unstarted => w.print("could not start the probe shell ({s})", .{p.why()}) catch {},
@@ -5339,7 +5264,7 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
     if (k == .url and !ctx.internet and std.mem.indexOf(u8, target, "localhost") == null and std.mem.indexOf(u8, target, "127.0.0.1") == null)
         return dupe(gpa, "web disabled: this is an OFFLINE run — poll may only watch localhost urls, files, ports, or processes");
 
-    const t0: i64 = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+    const t0 = std.Io.Timestamp.now(ctx.io, .awake);
     var log: std.ArrayListUnmanaged(u8) = .empty;
     defer log.deinit(gpa);
     var verdict: []const u8 = "timeout";
@@ -5377,7 +5302,8 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                 break;
             },
         };
-        const elapsed: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io, .real).toSeconds() - t0));
+        const elapsed_ms: u64 = @intCast(@max(0, t0.untilNow(ctx.io, .awake).toMilliseconds()));
+        const elapsed = elapsed_ms / 1000;
         switch (k) {
             .file => {
                 const roamed: ?[]u8 = if (!safeRel(target)) roamPath(ctx, target) else null;
@@ -5478,7 +5404,8 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                 // thread forever; now it is killed when the call would have ended. Not a shorter fixed cap: a slow
                 // but finite probe (a 40 s `pytest | tail -3`, a `kubectl wait`) that matched inside the call before
                 // must still match, and only a probe that would outlive the call is cut.
-                const bound_ms: u64 = @max(1, timeout -| elapsed) * 1000;
+                const bound_ms = timeout * 1000 -| elapsed_ms;
+                if (bound_ms == 0) break;
                 if (builtin.is_test) probe_seam.last_bound_ms = bound_ms;
                 var pr = runProbe(ctx, target, bound_ms);
                 defer pr.deinit(gpa);
@@ -5490,7 +5417,7 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                 if (pw.repeatOf(seen, elapsed)) |first| {
                     var sb: [40]u8 = undefined;
                     obs.line(gpa, &log, elapsed, std.fmt.bufPrint(&sb, "(same as t+{d}s)", .{first}) catch "(same as before)");
-                } else obs.lineCap(gpa, &log, elapsed, seen, lb.len, done or errored);
+                } else obs.lineCap(gpa, &log, elapsed, seen, lb.len, done or errored or pr.end == .killed);
                 if (errored) {
                     verdict = "error";
                     break;
@@ -5499,6 +5426,9 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                     verdict = "matched";
                     break;
                 }
+                // The subprocess deadline consumed the whole remaining budget. A
+                // timer can fire a fraction early, but must never trigger a retry.
+                if (pr.end == .killed) break;
                 if (pw.failFast(&pr)) {
                     verdict = "failing";
                     break;
@@ -5524,7 +5454,7 @@ fn pollTool(ctx: *ToolCtx, args_json: []const u8) []u8 {
                 obs.line(gpa, &log, elapsed, "swarm still working");
             },
         }
-        const now: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io, .real).toSeconds() - t0));
+        const now: u64 = @intCast(@max(0, t0.untilNow(ctx.io, .awake).toSeconds()));
         if (now + interval > timeout) break;
         pollSleepMs(ctx.io, interval * 1000);
     }
@@ -9827,6 +9757,22 @@ test "poll command: a failing probe's observation carries its exit code and its 
     const out = pollTool(&ctx, args);
     defer gpa.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "t+0s: exit 3, no stdout | stderr: boom-on-stderr") != null);
+}
+
+test "poll command does not retry a timed-out probe even if the timer fires early" {
+    const gpa = std.testing.allocator;
+    var f: PollFixture = undefined;
+    try f.init(gpa);
+    defer f.deinit();
+    var ctx = f.ctx(gpa);
+    const old_cap = bounded.seam.cap_ms;
+    defer bounded.seam.cap_ms = old_cap;
+    bounded.seam.cap_ms = 200;
+    const target = if (builtin.os.tag == .windows) "ping -n 10 127.0.0.1 >NUL" else "sleep 10";
+    const out = pollTool(&ctx, "{\"kind\":\"command\",\"target\":\"" ++ target ++ "\",\"timeout_s\":4,\"interval_s\":1}");
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "poll command -> timeout"));
+    try std.testing.expectEqual(@as(u32, 1), probe_seam.spawns);
 }
 
 test "poll command: a probe that would outlive the call is killed, with everything it started, when timeout_s runs out (real shell)" {

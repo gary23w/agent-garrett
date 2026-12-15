@@ -27,7 +27,6 @@ $dir = [IO.Path]::GetFullPath($dir).TrimEnd('\')
 if ($dir -eq $env:USERPROFILE -or $dir -eq $env:LOCALAPPDATA -or $dir.Length -lt 4) { throw 'Choose a dedicated program directory.' }
 $integrate = $env:GARRETT_NO_INTEGRATION -ne '1'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Garrett'
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Agent Garrett.lnk'
 # What a release bundle puts in the program folder. `agent-garrett.exe` is the binary's name through v1.1.50.
 $programFiles = @('garrett.exe', 'agent-garrett.exe', 'start', 'start.cmd', 'veil-install.txt', 'LICENSE', 'README.txt', 'uninstall.ps1')
 
@@ -69,6 +68,9 @@ if (!$owned) {
     }
 }
 if ($integrate) {
+    $programs = [Environment]::GetFolderPath('Programs')
+    if (!$programs) { throw 'The Start Menu is unavailable for this account. Set GARRETT_NO_INTEGRATION=1 to install files only.' }
+    $shortcut = Join-Path $programs 'Agent Garrett.lnk'
     if ((Test-Path -LiteralPath $uninstallKey) -and (Get-ItemProperty -LiteralPath $uninstallKey).InstallLocation -ne $dir) {
         throw 'A different installation owns the Windows Apps entry. Use GARRETT_NO_INTEGRATION=1 for a second copy.'
     }
@@ -151,7 +153,6 @@ try {
     Set-Content -LiteralPath $marker -Value 'agent-garrett-script-v1' -Encoding Ascii
     $exe = Get-AppExe $dir
     if ((Split-Path -Leaf $exe) -eq 'garrett.exe') { Remove-Item -LiteralPath (Join-Path $dir 'agent-garrett.exe') -Force -ErrorAction SilentlyContinue }
-    $version = (& $exe --version | Select-Object -First 1)
 
     $self = Join-Path $dir 'uninstall.ps1'
     if ($PSCommandPath -and (Split-Path -Leaf $PSCommandPath) -in @('install.ps1','install-user.ps1')) {
@@ -186,7 +187,7 @@ try {
     }
 
     Write-Host ''
-    Write-Host "Installed $version in $dir"
+    Write-Host "Installed Agent Garrett $reported in $dir"
     if ($integrate) {
         Write-Host 'Open it from the Start Menu (Agent Garrett), or type `garrett` in a new terminal.'
     } else {

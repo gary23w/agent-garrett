@@ -128,16 +128,32 @@ fn stable(tag: []const u8) !std.SemanticVersion {
 const avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 
 fn platform() ![]const u8 {
-    return switch (builtin.os.tag) {
-        .windows => if (builtin.cpu.arch == .x86_64) (if (avx2) "windows-x86_64-avx2" else "windows-x86_64") else error.UnsupportedPlatform,
-        .macos => switch (builtin.cpu.arch) {
-            .aarch64 => "macos-arm64",
-            .x86_64 => "macos-x86_64",
+    return updatePlatform(builtin.os.tag, builtin.cpu.arch, avx2);
+}
+
+fn updatePlatform(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, use_avx2: bool) ![]const u8 {
+    return switch (os) {
+        inline .windows, .linux, .macos => |tag| switch (arch) {
+            .aarch64 => @tagName(tag) ++ "-arm64",
+            .x86_64 => if (tag != .macos and use_avx2) @tagName(tag) ++ "-x86_64-avx2" else @tagName(tag) ++ "-x86_64",
             else => error.UnsupportedPlatform,
         },
-        .linux => if (builtin.cpu.arch == .x86_64) (if (avx2) "linux-x86_64-avx2" else "linux-x86_64") else error.UnsupportedPlatform,
         else => error.UnsupportedPlatform,
     };
+}
+
+test "the updater stays on its native architecture and CPU variant" {
+    const expect = std.testing.expectEqualStrings;
+    try expect("windows-arm64", try updatePlatform(.windows, .aarch64, false));
+    try expect("linux-arm64", try updatePlatform(.linux, .aarch64, false));
+    try expect("macos-arm64", try updatePlatform(.macos, .aarch64, false));
+    try expect("windows-x86_64", try updatePlatform(.windows, .x86_64, false));
+    try expect("linux-x86_64", try updatePlatform(.linux, .x86_64, false));
+    try expect("macos-x86_64", try updatePlatform(.macos, .x86_64, true));
+    try expect("windows-x86_64-avx2", try updatePlatform(.windows, .x86_64, true));
+    try expect("linux-x86_64-avx2", try updatePlatform(.linux, .x86_64, true));
+    try std.testing.expectError(error.UnsupportedPlatform, updatePlatform(.windows, .x86, false));
+    try std.testing.expectError(error.UnsupportedPlatform, updatePlatform(.freebsd, .x86_64, false));
 }
 
 fn select(a: std.mem.Allocator, rel: Release, component: []const u8) !Asset {

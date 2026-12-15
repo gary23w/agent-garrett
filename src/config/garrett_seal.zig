@@ -48,7 +48,7 @@ const HEADER = MAGIC.len + WRAPPED + 16 + 8;
 
 /// A pass at most this often, unless the signed-in account changed.
 const EVERY_S: i64 = 60;
-/// A file written to in the last IDLE_S is left for a later pass: something may still be writing it.
+/// Always protect recently edited workspace files. Inactive transcripts can seal at sign-out.
 const IDLE_S: i64 = 120;
 
 const LEDGER_DIR = ".veil-desk/chats";
@@ -255,23 +255,23 @@ fn wants(mode: Mode, name: []const u8) bool {
     return if (mode == .open) sealed else !sealed;
 }
 
-fn oneFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: Mode, now_s: i64, tally: *Tally) void {
+fn oneFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: Mode, now_s: ?i64, tally: *Tally) void {
     switch (mode) {
         .seal => |public| {
             const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
-            if (now_s - @as(i64, @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s))) < IDLE_S) {
+            if (now_s != null and now_s.? - @as(i64, @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s))) < IDLE_S) {
                 tally.left += 1;
                 return;
             }
             sealFile(io, gpa, path, public) catch |e| {
                 tally.left += 1;
-                if (e == error.Exists) log.warn("left unsealed, a sealed copy is already beside it: {s}", .{path}) else log.warn("could not seal ({t}): {s}", .{ e, path });
+                if (e == error.Exists) log.warn("left unsealed, a sealed copy is already present", .{}) else log.warn("could not seal ({t})", .{e});
                 return;
             };
         },
         .open => |kp| openFile(io, gpa, path, kp) catch |e| {
             tally.left += 1;
-            if (e == error.Exists) log.warn("left sealed, the file it opens to is already there: {s}", .{path}) else log.warn("could not open ({t}): {s}", .{ e, path });
+            if (e == error.Exists) log.warn("left sealed, plaintext already present", .{}) else log.warn("could not open ({t})", .{e});
             return;
         },
     }
@@ -279,7 +279,7 @@ fn oneFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: Mode, now
 }
 
 /// Every file under `root` (a folder; a missing one is nothing to do) that is this mode's.
-fn tree(io: std.Io, gpa: std.mem.Allocator, root: []const u8, mode: Mode, now_s: i64, tally: *Tally) void {
+fn tree(io: std.Io, gpa: std.mem.Allocator, root: []const u8, mode: Mode, now_s: ?i64, tally: *Tally) void {
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return;
     defer dir.close(io);
     // The names are gathered first: sealing renames and removes files in the folders being walked.
@@ -304,16 +304,16 @@ fn tree(io: std.Io, gpa: std.mem.Allocator, root: []const u8, mode: Mode, now_s:
 }
 
 /// The files of chat `id` under the data folder `data`, for local user `uid`.
-fn chat(io: std.Io, gpa: std.mem.Allocator, data: []const u8, uid: u64, id: []const u8, mode: Mode, now_s: i64, tally: *Tally) void {
+fn chat(io: std.Io, gpa: std.mem.Allocator, data: []const u8, uid: u64, id: []const u8, mode: Mode, now_s: i64, signed_out: bool, tally: *Tally) void {
     for ([_][]const u8{ ".jsonl", ".hist" }) |ext| {
         const path = std.fmt.allocPrint(gpa, "{s}/{s}/{s}{s}{s}", .{ data, LEDGER_DIR, id, ext, if (mode == .open) SUFFIX else "" }) catch return;
         defer gpa.free(path);
-        if (exists(io, path)) oneFile(io, gpa, path, mode, now_s, tally);
+        if (exists(io, path)) oneFile(io, gpa, path, mode, if (signed_out) null else now_s, tally);
     }
     for ([_][]const u8{ "convs", "builds" }) |kind| {
         const root = std.fmt.allocPrint(gpa, "{s}/u{d}/_chat/{s}/{s}", .{ data, uid, kind, id }) catch return;
         defer gpa.free(root);
-        tree(io, gpa, root, mode, now_s, tally);
+        tree(io, gpa, root, mode, if (signed_out and std.mem.eql(u8, kind, "convs")) null else now_s, tally);
     }
 }
 
@@ -338,6 +338,13 @@ fn readSmall(io: std.Io, gpa: std.mem.Allocator, data: []const u8, name: []const
     const path = std.fmt.allocPrint(gpa, "{s}/{s}/{s}", .{ data, LEDGER_DIR, name }) catch return null;
     defer gpa.free(path);
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(8 << 20)) catch null;
+}
+
+/// Uses a caller-owned arena, including the slices referenced by the map.
+/// Match the desk's first-owner rule. Missing ownership never permits an upload.
+pub fn backupOwners(io: std.Io, arena: std.mem.Allocator, data: []const u8) ?std.StringHashMapUnmanaged([]const u8) {
+    const rows = readSmall(io, arena, data, OWNERS_FILE) orelse return null;
+    return parseLines(arena, rows, true);
 }
 
 fn publicOf(hex: []const u8) ?[32]u8 {
@@ -394,9 +401,9 @@ pub fn sweep(io: std.Io, gpa: std.mem.Allocator, data: []const u8, uid: u64, me:
         if (!safeId(id) or owner.len != @sizeOf(OwnerKey)) continue;
         if (live(io, id)) continue;
         if (me != null and std.mem.eql(u8, owner, &me.?.owner)) {
-            if (me.?.kp) |kp| chat(io, gpa, data, uid, id, .{ .open = kp }, now_s, &opened);
+            if (me.?.kp) |kp| chat(io, gpa, data, uid, id, .{ .open = kp }, now_s, false, &opened);
         } else if (publicOf(keys.get(owner) orelse "")) |public| {
-            chat(io, gpa, data, uid, id, .{ .seal = public }, now_s, &sealed);
+            chat(io, gpa, data, uid, id, .{ .seal = public }, now_s, me == null, &sealed);
         }
     }
     return .{ .sealed = sealed, .opened = opened };
@@ -404,7 +411,14 @@ pub fn sweep(io: std.Io, gpa: std.mem.Allocator, data: []const u8, uid: u64, me:
 
 // ------------------------------------------------------------------------------ the key, and the thread
 
-var running: std.atomic.Value(bool) = .init(false);
+// Serialize sweeps, remembering the latest account change even if a key fetch is in flight.
+var running = false;
+var pending: ?Job = null;
+var epoch: std.atomic.Value(u64) = .init(0);
+
+pub fn generation() u64 {
+    return epoch.load(.acquire);
+}
 var last_s: std.atomic.Value(i64) = .init(0);
 var mtx: std.Io.Mutex = .init;
 /// The signed-in account's secret half, in memory only, with the account it is for.
@@ -421,6 +435,9 @@ fn nowS(io: std.Io) i64 {
 pub fn forget(io: std.Io) void {
     mtx.lockUncancelable(io);
     defer mtx.unlock(io);
+    _ = epoch.fetchAdd(1, .acq_rel);
+    pending = null;
+    last_s.store(0, .monotonic);
     std.crypto.secureZero(u8, &held_seed);
     held_owner = null;
 }
@@ -439,10 +456,11 @@ fn seedOf(raw: []const u8, a: std.mem.Allocator) ?[32]u8 {
     return publicOf(key.string); // the same shape: 64 hex digits to 32 bytes
 }
 
-fn keyFor(app: *App, uid: u64, owner: OwnerKey) ?X25519.KeyPair {
+fn keyFor(app: *App, uid: u64, owner: OwnerKey, gen: u64) ?X25519.KeyPair {
     {
         mtx.lockUncancelable(app.io);
         defer mtx.unlock(app.io);
+        if (gen != generation()) return null;
         if (held_owner) |h| if (std.mem.eql(u8, &h, &owner)) return X25519.KeyPair.generateDeterministic(held_seed) catch null;
     }
     var arena = std.heap.ArenaAllocator.init(app.gpa);
@@ -460,48 +478,71 @@ fn keyFor(app: *App, uid: u64, owner: OwnerKey) ?X25519.KeyPair {
     const kp = X25519.KeyPair.generateDeterministic(seed) catch return null;
     mtx.lockUncancelable(app.io);
     defer mtx.unlock(app.io);
+    if (gen != generation()) return null;
     held_seed = seed;
     held_owner = owner;
     return kp;
 }
 
-const Job = struct { app: *App, uid: u64, owner: ?OwnerKey };
+const Job = struct { app: *App, uid: u64, owner: ?OwnerKey, gen: u64 };
 
 /// Start a pass in the background. `email` is the signed-in account's address as the service just
 /// answered it; null means nobody is signed in (the caller has checked the sign-in itself, not the network).
 /// At most one pass runs, and one starts at most every EVERY_S unless the account changed.
 pub fn kick(app: *App, uid: u64, email: ?[]const u8) void {
+    kickFor(app, uid, email, generation());
+}
+
+pub fn kickFor(app: *App, uid: u64, email: ?[]const u8, gen: u64) void {
     const owner: ?OwnerKey = if (email) |e| (ownerKey(e) orelse return) else null;
+    if (owner == null) {
+        var buf: [1024]u8 = undefined;
+        const ledger = std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ app.data, LEDGER_DIR, OWNERS_FILE }) catch return;
+        if (!exists(app.io, ledger)) return;
+    }
     const now = nowS(app.io);
-    const changed = blk: {
-        mtx.lockUncancelable(app.io);
-        defer mtx.unlock(app.io);
-        const as: OwnerKey = owner orelse @splat(0);
-        break :blk !std.mem.eql(u8, &as, &last_owner);
-    };
-    if (!changed and now - last_s.load(.monotonic) < EVERY_S) return;
-    if (running.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
-    last_s.store(now, .monotonic);
-    const job = app.gpa.create(Job) catch {
-        running.store(false, .release);
+    mtx.lockUncancelable(app.io);
+    defer mtx.unlock(app.io);
+    if (gen != generation()) return;
+    const next: OwnerKey = owner orelse @splat(0);
+    if (std.mem.eql(u8, &next, &last_owner) and now - last_s.load(.monotonic) < EVERY_S) return;
+    const job: Job = .{ .app = app, .uid = uid, .owner = owner, .gen = gen };
+    if (running) {
+        pending = job;
         return;
-    };
-    job.* = .{ .app = app, .uid = uid, .owner = owner };
-    if (vthread.spawn("garrett-seal", thread, .{job})) |th| th.detach() else |_| {
-        app.gpa.destroy(job);
-        running.store(false, .release);
+    }
+    running = true;
+    if (vthread.spawn("garrett-seal", thread, .{job})) |th| {
+        th.detach();
+    } else |_| {
+        running = false;
     }
 }
 
-fn thread(job: *Job) void {
-    defer running.store(false, .release);
+fn thread(first: Job) void {
+    var job = first;
+    while (true) {
+        runSweep(job);
+        const io = job.app.io;
+        mtx.lockUncancelable(io);
+        defer mtx.unlock(io);
+        job = pending orelse {
+            running = false;
+            return;
+        };
+        pending = null;
+    }
+}
+
+fn runSweep(job: Job) void {
     const app = job.app;
     const uid = job.uid;
     const owner = job.owner;
-    app.gpa.destroy(job);
     {
         mtx.lockUncancelable(app.io);
         defer mtx.unlock(app.io);
+        if (job.gen != generation()) return;
+        last_s.store(nowS(app.io), .monotonic);
         last_owner = owner orelse @splat(0);
         // The key in hand is another account's: it goes before anything else happens.
         if (held_owner) |h| if (owner == null or !std.mem.eql(u8, &h, &owner.?)) {
@@ -509,7 +550,8 @@ fn thread(job: *Job) void {
             held_owner = null;
         };
     }
-    const me: ?Me = if (owner) |o| .{ .owner = o, .kp = keyFor(app, uid, o) } else null;
+    const me: ?Me = if (owner) |o| .{ .owner = o, .kp = keyFor(app, uid, o, job.gen) } else null;
+    if (job.gen != generation()) return;
     const got = sweep(app.io, app.gpa, app.data, uid, me, nowS(app.io), chat_engine.isTurnLive);
     if (got.sealed.done + got.sealed.left + got.opened.done + got.opened.left > 0)
         log.info("sealed {d} file(s) of other accounts ({d} left), opened {d} of this account's ({d} left)", .{ got.sealed.done, got.sealed.left, got.opened.done, got.opened.left });
@@ -669,7 +711,7 @@ test "a pass seals the other account's chat and workspace, leaves this account's
     try tt.expectEqual(@as(u32, 1), got.sealed.left);
 
     // nobody signed in: every owned chat with a known key is sealed, bob's included
-    got = sweep(io, a, data, 1, null, later, neverLive);
+    got = sweep(io, a, data, 1, null, nowS(io), neverLive);
     try tt.expectEqual(@as(u32, 3), got.sealed.done);
     try tt.expect(!T.has(io, "/.veil-desk/chats/c2.jsonl"));
 

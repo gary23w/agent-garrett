@@ -153,7 +153,9 @@ pub fn stop() void {
 }
 
 fn nowMs(io: Io) i64 {
-    return @intCast(@divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
+    // Measure time spent awake. A wall-clock correction must neither hide a
+    // frozen window nor turn an otherwise healthy frame into a stall.
+    return Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 /// Windows' own verdict on the window: TRUE once the owning thread has gone ~5 s without a credited read of
@@ -251,6 +253,27 @@ test "stallReport: quiet under a healthy frame rate, fires once per stall, repea
     // having just reported, stay quiet until REPEAT_MS has passed (no log spam during a long freeze)
     try std.testing.expect(stallReport(20_000, 11_000, 19_000) == null);
     try std.testing.expectEqual(@as(?i64, 9_000), stallReport(20_000, 11_000, 20_000 - REPEAT_MS));
+}
+
+test "a clock correction during a frozen frame cannot hide the stall" {
+    const Sample = struct {
+        wall_ms: i64,
+        awake_ms: i64,
+
+        fn now(ptr: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const ms = if (clock == .real) self.wall_ms else self.awake_ms;
+            return .{ .nanoseconds = @as(i96, ms) * std.time.ns_per_ms };
+        }
+    };
+    var sample: Sample = .{ .wall_ms = 100_000, .awake_ms = 10_000 };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Sample.now;
+    const io: Io = .{ .vtable = &vtable, .userdata = &sample };
+    const last = nowMs(io);
+    sample.awake_ms += 5_500;
+    sample.wall_ms += 5_500 - 1_750;
+    try std.testing.expectEqual(@as(?i64, 5_500), stallReport(nowMs(io), last, 0));
 }
 
 test "Phase.name: every phase is describable, and the driver one is distinguishable" {

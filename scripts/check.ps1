@@ -17,10 +17,19 @@ param(
 )
 
 $repo  = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$zig   = "$env:USERPROFILE\zig-0.16.0\zig-x86_64-windows-0.16.0\zig.exe"
-# Dedicated cache OUTSIDE the repo -- a repo-local .zig-cache in a cloud-synced folder goes stale and
-# "successful" builds install yesterday's exe. Same cache dev.ps1 uses.
-$cache  = "C:\zig-nlveil"
+$zig = $env:ZIG
+if (-not $zig) {
+    $zig = (Get-Command zig.exe -ErrorAction SilentlyContinue).Source
+    if (-not $zig) { $zig = "$env:USERPROFILE\zig-0.16.0\zig-x86_64-windows-0.16.0\zig.exe" }
+}
+# Keep artifacts outside synced source folders and writable by a standard user.
+$cache = $env:ZIG_CACHE
+if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA 'zig-nlveil' }
+$nativeArgs = @()
+# The x64 Zig compiler runs under emulation on Windows on ARM.
+if ($env:GARRETT_BUILD_ARCH -eq 'arm64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
+    $nativeArgs = @('-Dtarget=aarch64-windows')
+}
 $prefix = Join-Path $cache "check-out"
 $logs   = Join-Path $cache "check-logs"
 New-Item -ItemType Directory -Force $logs | Out-Null
@@ -28,28 +37,35 @@ Set-Location $repo
 
 # ---------------------------------------------------------------- gate runner
 $script:results = @()
-function Invoke-Gate([string]$name, [string]$exe, [string[]]$argv, [string]$workdir, [int]$timeout, [string]$onTimeout) {
+function Invoke-Gate([string]$name, [string]$exe, [string[]]$argv, [string]$workdir, [int]$timeout, [string]$onTimeout, [switch]$StrictBuild) {
     Write-Host ">> $name" -ForegroundColor Cyan
     $slug = (($name -replace '[^a-zA-Z0-9]+', '-') -replace '(^-+|-+$)', '').ToLower()
     $out  = Join-Path $logs "$slug.log"
     $err  = Join-Path $logs "$slug.err.log"
-    $sp = @{ FilePath = $exe; WorkingDirectory = $workdir; NoNewWindow = $true; PassThru = $true;
+    $sp = @{ FilePath = $exe; WorkingDirectory = $workdir; WindowStyle = 'Hidden'; PassThru = $true;
              RedirectStandardOutput = $out; RedirectStandardError = $err }
-    if ($argv -and $argv.Count -gt 0) { $sp.ArgumentList = $argv }
-    $p = Start-Process @sp
+    # Start-Process joins arguments with spaces, including cache paths under a user's profile.
+    if ($argv) { $sp.ArgumentList = @($argv | ForEach-Object { if ($_ -match '\s') { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' } else { $_ } }) }
+    $p = Start-Process @sp -ErrorAction Stop
     # PS 5.1: without touching .Handle before exit, .ExitCode never populates and every gate
     # misreports as FAIL (null -ne 0).
     $null = $p.Handle
     if (-not $p.WaitForExit($timeout * 1000)) {
-        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+        if (-not $p.WaitForExit(10000)) { throw "Could not stop $name after timeout" }
         $script:results += [pscustomobject]@{ gate = $name; status = "TIMEOUT ${timeout}s"; log = $out; errlog = $err }
         Write-Host "   TIMEOUT after ${timeout}s   (log: $out)" -ForegroundColor Yellow
         if ($onTimeout) { Write-Host "   $onTimeout" -ForegroundColor Yellow }
         return $false
     }
-    if ($p.ExitCode -ne 0) {
-        $script:results += [pscustomobject]@{ gate = $name; status = "FAIL ($($p.ExitCode))"; log = $err; errlog = $err }
-        Write-Host "   FAIL exit=$($p.ExitCode)" -ForegroundColor Red
+    $p.WaitForExit()
+    # A build can report linker errors with exit 0. Successful test runs can also
+    # print "failed command", so only use this extra check on compile-only steps.
+    $failedStep = $StrictBuild -and (Select-String -LiteralPath $out,$err -Quiet -Pattern '^failed command:|^error: ')
+    if ($p.ExitCode -ne 0 -or $failedStep) {
+        $reason = if ($p.ExitCode -ne 0) { "exit $($p.ExitCode)" } else { 'build error in log' }
+        $script:results += [pscustomobject]@{ gate = $name; status = "FAIL ($reason)"; log = $out; errlog = $err }
+        Write-Host "   FAIL ($reason)" -ForegroundColor Red
         # WHAT ACTUALLY BROKE, first. A failing desk run buries its one real assertion under dozens
         # of CONNECTION_REFUSED stack dumps from tests that hit a dead port ON PURPOSE (std prints a
         # trace for every unexpectedStatus in Debug), and a compile error can sit above a page of
@@ -91,7 +107,9 @@ function Invoke-Gate([string]$name, [string]$exe, [string[]]$argv, [string]$work
 # logged errors, crashed, timed out); a compile error's failed command names zig.exe, and rerunning a
 # cached test.exe would test yesterday's tree.
 function Invoke-ZigTests([string]$label, [string]$workdir, [int]$timeout, [string]$note) {
-    $ok = Invoke-Gate "zig build test ($label)" $zig @("build", "test", "--cache-dir", $cache) $workdir $timeout $note
+    $testArgs = @("build", "test", "--cache-dir", $cache) + $nativeArgs
+    if ($workdir -eq $repo) { $testArgs += "-Dapp=false" }
+    $ok = Invoke-Gate "zig build test ($label)" $zig $testArgs $workdir $timeout $note
     if ($ok) { return $true }
     $row = $script:results[-1]
     if ($row.status -notlike "FAIL*") { return $false }
@@ -539,8 +557,10 @@ if ($Scan) {
 }
 
 # ---------------------------------------------------------------- gates (mirror of CI `check`)
-$python = "python"
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) { $python = "py" }
+$python = $env:PYTHON
+if (-not $python) {
+    $python = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "py" }
+}
 
 # Verdict guard (ledger H13): one live run summarized NOT GREEN while every effective gate row was
 # PASS -- something in the flake path emitted extra pipeline values. A PS function's return is
@@ -576,39 +596,19 @@ if ($node) {
 }
 # This gate answers ONE question -- does the server still compile without the GUI? (twin of scripts/check.sh)
 # These two scripts are twins on purpose — one definition of done — so they change together.
-$ok = (Confirm-Gate (Invoke-Gate "zig build server-only (-Dapp=false)" $zig @("build", "-Dapp=false", "--cache-dir", $cache, "--prefix", $prefix) $repo $TimeoutSec "")) -and $ok
+$buildArgs = @("build", "--cache-dir", $cache) + $nativeArgs
+$serverPrefix = if ($Full) { Join-Path $prefix "server" } else { $prefix }
+$ok = (Confirm-Gate (Invoke-Gate "zig build server-only (-Dapp=false)" $zig ($buildArgs + @("-Dapp=false", "--prefix", $serverPrefix)) $repo $TimeoutSec "" -StrictBuild)) -and $ok
 $ok = (Confirm-Gate (Invoke-ZigTests "src suite" $repo $TimeoutSec "")) -and $ok
-# CROSS-COMPILE THE TESTS FOR LINUX (twin of the same gate in check.sh). The local gate is ONE OS; CI is
-# Linux; a platform-conditional construct that compiles here can fail there. Not hypothetical:
-# `.{ .block = .global }` exists only in Environ's Windows branch, so a fully green Windows run pushed a red
-# CI — and the break was inside a TEST block, which a cross-compiled BUILD would never have caught. The run
-# steps legitimately fail here (foreign binary); only a real `file.zig:LINE:COL: error:` is a failure.
-function Invoke-XTests([string]$label) {
-    # Bool out, row appended, header printed -- the SAME contract as every other gate. The first
-    # version returned a @{name;ok;detail} hashtable nothing rendered: Confirm-Gate saw zero
-    # booleans, judged the gate failed, and -Full said NOT GREEN while every printed row was PASS
-    # -- the exact H13 symptom, produced by the gate that shipped alongside the H13 guard.
-    Write-Host ">> $label"
-    $out = & $zig build test -Dtarget=x86_64-linux --cache-dir $cache 2>&1 | Out-String
-    $errs = [regex]::Matches($out, '(?m)^.*\.zig:\d+:\d+: error:.*$')
-    if ($errs.Count -gt 0) {
-        Write-Host "   FAIL -- the test graph does not COMPILE for linux; CI will fail on exactly this" -ForegroundColor Red
-        $errs | Select-Object -First 8 | ForEach-Object { Write-Host ("   > " + $_.Value.Trim()) -ForegroundColor Red }
-        $script:results += [pscustomobject]@{ gate = $label; status = "FAIL"; log = ""; errlog = "" }
-        return $false
-    }
-    Write-Host "   PASS (compiles for x86_64-linux; run steps skipped: foreign target)" -ForegroundColor Green
-    $script:results += [pscustomobject]@{ gate = $label; status = "PASS"; log = ""; errlog = "" }
-    return $true
-}
-$ok = (Confirm-Gate (Invoke-XTests "tests cross-compile (linux)")) -and $ok
+$crossArgs = @("build", "test-compile", "-Dapp=false", "-Dtarget=x86_64-linux", "--cache-dir", $cache)
+$ok = (Confirm-Gate (Invoke-Gate "tests cross-compile (linux)" $zig $crossArgs $repo $TimeoutSec "" -StrictBuild)) -and $ok
 # The note here used to say the desk suite's net test "needs a live server on :8787" and to "treat
 # the earlier tests as the verdict" -- citing an item ledger 0006 had already CLOSED. 0062 corrected
 # that in the working notes and MISSED this copy, which is the worse of the two: it prints at the exact
 # moment the desk gate is red, when someone is deciding whether a hang is expected. It is not.
 $ok = (Confirm-Gate (Invoke-ZigTests "desk suite" (Join-Path $repo "desk") 300 "The desk suite is HERMETIC (ledger 0006): netcli early-returns without ../data/.desktop_key and every call is timeout-bounded, so a hang here is a REAL failure, not the known one. If a server happens to be running, that test casts a 1-minute mock swarm at it.")) -and $ok
 if ($Full) {
-    $ok = (Confirm-Gate (Invoke-Gate "zig build default (GUI merged in)" $zig @("build", "--cache-dir", $cache, "--prefix", $prefix) $repo $TimeoutSec "")) -and $ok
+    $ok = (Confirm-Gate (Invoke-Gate "zig build default (GUI merged in)" $zig ($buildArgs + @("--prefix", $prefix)) $repo $TimeoutSec "" -StrictBuild)) -and $ok
 }
 
 Write-Host ""

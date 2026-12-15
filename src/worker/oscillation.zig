@@ -1207,7 +1207,10 @@ test "a neuron-db answer past 1 MiB reads as none instead of hanging the hive's 
     // Two stand-ins for the binary, batch files that ignore their arguments. The small one is the control: a run that
     // could not start reads as none too, and must not pass for the cut.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/small.cmd", .data = "@echo off\r\necho fact one\r\n" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/big.cmd", .data = "@echo off\r\nfor /L %%i in (1,1,300000) do echo 0123456789abcdef\r\n" });
+    // Write the same 5 MiB in 4 KiB lines. With tiny writes a busy Windows
+    // host can hit the process deadline before even reaching the 1 MiB cap.
+    const big = "@echo off\r\nfor /L %%i in (1,1,1280) do echo " ++ ("0123456789abcdef" ** 256) ++ "\r\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/big.cmd", .data = big });
     {
         const o = Mem.init(gpa, io, root ++ "\\small.cmd", root ++ "/n.db").run(&.{ "export", "s" }) orelse return error.StandInDidNotRun;
         defer gpa.free(o);
@@ -1215,7 +1218,10 @@ test "a neuron-db answer past 1 MiB reads as none instead of hanging the hive's 
     }
     // ~5 MB on stdout and nothing on stderr: std.process.run returned StreamTooLong past 1 MiB, then waited in the
     // reader's deinit for stderr, while the batch sat blocked writing to a pipe nobody read
-    try std.testing.expect(Mem.init(gpa, io, root ++ "\\big.cmd", root ++ "/n.db").run(&.{ "export", "s" }) == null);
+    const result = Mem.init(gpa, io, root ++ "\\big.cmd", root ++ "/n.db").run2(&.{ "export", "s" });
+    defer if (result.out) |out| gpa.free(out);
+    try std.testing.expect(result.out == null);
+    try std.testing.expectEqual(Fail.other, result.fail); // overflow, never a timeout
 }
 
 test "observeBatch stores N facts in ONE spawn; the loop it replaced costs N" {

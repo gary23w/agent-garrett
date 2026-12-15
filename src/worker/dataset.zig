@@ -80,10 +80,10 @@ fn nowS() i64 {
     return @intCast(std.Io.Timestamp.now(st.io, .real).toSeconds());
 }
 
-/// Resolve the sets root and adopt any recording already in progress (a server restart mid-capture
-/// keeps appending to the same set). `data` is the server data root; NL_SETS_DIR overrides, and is
-/// what the supervisor injects into worker processes so a swarm mind records into the same set.
-pub fn configure(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, data: []const u8) void {
+/// Legacy recorder tests only. No production entry point may arm this shared recorder,
+/// even if an earlier install left a marker or an inherited NL_SETS_DIR.
+fn configure(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, data: []const u8) void {
+    if (!@import("builtin").is_test) @compileError("Dataset capture requires per-session consent");
     st.io = io;
     lock();
     defer unlock();
@@ -209,7 +209,7 @@ fn mintId(buf: []u8) []const u8 {
 
 /// Begin recording. Creates the set directory, writes meta.json + README.md, then raises the marker
 /// (last, so no process can see a set id whose directory is not there yet). Returns the set id.
-pub fn start(label: []const u8) ![]const u8 {
+fn start(label: []const u8) ![]const u8 {
     if (!st.configured) return error.NotConfigured;
     lock();
     defer unlock();
@@ -249,7 +249,7 @@ pub fn start(label: []const u8) ![]const u8 {
 
 /// Stop recording and finalize the set: drop the marker first (so no further call is captured mid
 /// finalize), then rewrite meta.json with the observed counts.
-pub fn stop() !void {
+fn stop() !void {
     if (!st.configured) return error.NotConfigured;
     lock();
     defer unlock();

@@ -8,6 +8,7 @@ test {
     // assets in. Its tests were silently not running. Textual reachability is not collection.
     _ = @import("assets.zig");
     _ = @import("garrett.zig");
+    _ = @import("webapp.zig");
     _ = @import("catalog.zig");
     _ = @import("chat.zig");
     _ = @import("gitvc.zig");

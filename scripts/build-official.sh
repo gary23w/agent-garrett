@@ -19,7 +19,7 @@
 #     error: unable to find dynamic system library 'GL' ... 'X11' ... 'Xcursor'
 #   because Zig ships no foreign GUI libs and macOS needs the Apple SDK. The
 #   Rust memory engine (neuron) likewise wants a per-target toolchain.
-#   The SERVER has no such deps and cross-compiles cleanly to all 5 targets.
+#   The server cross-compiles to x86-64 and ARM64 on all three operating systems.
 #
 #   So: run this script ON each OS — or just push a v* tag and let
 #   .github/workflows/release.yml's windows/ubuntu/macos matrix run it — and
@@ -285,6 +285,7 @@ say "bundle scrubbed (no data/, no keys)"
 # named for what they are makes that a deliberate choice instead of an accident.
 XOUT="$OUT/server-only"
 SERVER_TARGETS="x86_64-windows:windows:x86_64:.exe
+aarch64-windows:windows:arm64:.exe
 x86_64-linux-gnu:linux:x86_64:
 aarch64-linux-gnu:linux:arm64:
 x86_64-macos:macos:x86_64:
@@ -299,20 +300,18 @@ if [ "${1:-}" != "--host-only" ] && [ -z "$VARIANT" ]; then
   mkdir -p "$XOUT"
   # Loose copies from before the server-only/ move — sweep them so bin/ has exactly one home for these.
   rm -f "$OUT"/agent-garrett-server-v*-* 2>/dev/null || true
-  echo "$SERVER_TARGETS" | while IFS= read -r row; do
+  while IFS= read -r row; do
     [ -n "$row" ] || continue
     ztarget=${row%%:*}; rest=${row#*:}; xos=${rest%%:*}; rest=${rest#*:}; xarch=${rest%%:*}; xexe=${rest#*:}
     printf '    %-18s ' "$xos/$xarch"
-    # -Dapp=false: these are SERVER-ONLY binaries, so build without the GUI. Since the desktop was merged
-    # into `veil` (-Dapp defaults true), omitting this cross-compiled raylib for each target — which only
-    # links for Windows (zig ships its stubs) and silently FAILED for every Linux/macOS target, so those
-    # server binaries never shipped. Server-only also cross-compiles cleanly (no GL/X11/framework deps).
-    if ( cd "$ROOT" && "$ZIG" build --release=fast -Dapp=false -Dtarget="$ztarget" --cache-dir "$CACHE" --prefix "$STAGE/xc/$ztarget" ) >/dev/null 2>&1; then
-      cp "$STAGE/xc/$ztarget/bin/garrett$xexe" "$XOUT/agent-garrett-server-v$VERSION-$xos-$xarch$xexe" 2>/dev/null && echo "ok" || echo "copy failed"
-    else
-      echo "FAILED"
-    fi
-  done
+    # Build and link the test graph too, without trying to run foreign binaries.
+    # A failed build or copy must stop the release before checksums are generated.
+    ( cd "$ROOT" && "$ZIG" build install test-compile --release=fast -Dapp=false -Dtarget="$ztarget" --cache-dir "$CACHE" --prefix "$STAGE/xc/$ztarget" )
+    cp "$STAGE/xc/$ztarget/bin/garrett$xexe" "$XOUT/agent-garrett-server-v$VERSION-$xos-$xarch$xexe"
+    echo "ok"
+  done <<EOF
+$SERVER_TARGETS
+EOF
 fi
 rm -rf "$STAGE"
 

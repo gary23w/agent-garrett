@@ -149,41 +149,11 @@ fn threadSleepMs(io: std.Io, ms: u64) void {
     }
 }
 
-// Native Win32 for the two OS facts this module needs (no subprocess, same rationale as supervisor.winproc):
-// a raw-thread sleep, and the machine's UTC-offset so "daily at HH:MM" means the USER's wall clock, not UTC.
 const wintz = if (builtin.os.tag == .windows) struct {
-    const SYSTEMTIME = extern struct { wYear: u16, wMonth: u16, wDayOfWeek: u16, wDay: u16, wHour: u16, wMinute: u16, wSecond: u16, wMilliseconds: u16 };
-    const TIME_ZONE_INFORMATION = extern struct {
-        Bias: i32,
-        StandardName: [32]u16,
-        StandardDate: SYSTEMTIME,
-        StandardBias: i32,
-        DaylightName: [32]u16,
-        DaylightDate: SYSTEMTIME,
-        DaylightBias: i32,
-    };
-    extern "kernel32" fn GetTimeZoneInformation(tzi: *TIME_ZONE_INFORMATION) callconv(.c) u32;
     extern "kernel32" fn Sleep(ms: u32) callconv(.c) void;
 } else struct {};
 
-/// The local clock's offset from UTC in seconds (local = UTC + offset), asked of the OS on every call so a DST
-/// flip mid-uptime is picked up naturally. Non-Windows (and any query failure) degrades to UTC — a daily task
-/// still fires exactly once a day, just anchored to UTC wall time instead of local. Pub: the chat veil's
-/// schedule_task tool converts "at 18:30" the same way the tick loop does.
-pub fn localOffsetSecs() i64 {
-    if (builtin.os.tag != .windows) return 0;
-    var tzi: wintz.TIME_ZONE_INFORMATION = undefined;
-    const r = wintz.GetTimeZoneInformation(&tzi);
-    // Bias is in minutes with UTC = local + Bias, so the local offset is its NEGATION; the active standard/
-    // daylight adjustment rides on top. An invalid answer (0xFFFFFFFF) degrades to UTC rather than guessing.
-    const bias_min: i64 = switch (r) {
-        0 => @as(i64, tzi.Bias), // TIME_ZONE_ID_UNKNOWN — no DST info; the base bias is all there is
-        1 => @as(i64, tzi.Bias) + @as(i64, tzi.StandardBias),
-        2 => @as(i64, tzi.Bias) + @as(i64, tzi.DaylightBias),
-        else => return 0,
-    };
-    return -bias_min * 60;
-}
+pub const localOffsetSecs = @import("host_clock").localOffsetSecs;
 
 // ---- pure calendar/schedule math (std-only, unit-tested below) ----------------------------------------------
 

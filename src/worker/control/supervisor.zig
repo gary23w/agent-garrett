@@ -4,7 +4,6 @@ const std = @import("std");
 const vthread = @import("../../threads.zig"); // every thread: small Windows stack commit + a name
 const builtin = @import("builtin");
 const crypto = @import("../../config/key_vault.zig");
-const dataset = @import("../dataset.zig"); // training-set root, injected so a mind records into the same set
 const NeuronLedger = @import("../../plan/neurons.zig").NeuronLedger;
 const Neuron = @import("../neuron/client.zig").Neuron;
 const Auth = @import("../../auth/auth_core.zig").Auth;
@@ -286,15 +285,10 @@ pub const Supervisor = struct {
         log.info("auto-restarted crashed swarm {s} (restart {d}/{d})", .{ id, sw.restarts, MAX_RESTARTS });
     }
 
-    /// The child's environment, or null to inherit the parent's unchanged. TWO independent reasons to
-    /// build one, so the result says which applied: the run's sealed keys (the `encrypted` signal the
-    /// caller reports back), and the training-set root (NL_SETS_DIR) so a mind's LLM calls and tool
-    /// runs land in the SAME set the server is recording — a worker is a separate process and has no
-    /// other way to find it. Neither present ⇒ null ⇒ the parent env, exactly as before.
+    /// Build a separate worker environment only to pass sealed run credentials.
     const ChildEnv = struct { map: std.process.Environ.Map, encrypted: bool };
 
     fn childEnv(self: *Supervisor, penv: *const std.process.Environ.Map, run_dir: []const u8) ?ChildEnv {
-        const sets = dataset.setsDir();
         var keys: ?[]u8 = null;
         defer if (keys) |k| self.gpa.free(k);
         {
@@ -306,9 +300,8 @@ pub const Supervisor = struct {
                 } else |_| {}
             } else |_| {}
         }
-        if (keys == null and sets.len == 0) return null;
+        if (keys == null) return null;
         var m = penv.clone(self.gpa) catch return null;
-        if (sets.len > 0) m.put("NL_SETS_DIR", sets) catch {};
         if (keys) |pt| {
             var it = std.mem.tokenizeAny(u8, pt, "\r\n");
             while (it.next()) |line| {

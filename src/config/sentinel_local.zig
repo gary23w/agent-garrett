@@ -61,7 +61,9 @@ const JUDGE_RETRY_S: i64 = 60;
 pub const Settings = struct {
     want_on: bool = false,
     mode: []const u8 = "pause",
-    judge: bool = true,
+    judge: bool = false,
+    // Old profiles stored true by default even without explicit consent.
+    judge_selected: bool = false,
     /// The agent's program file, when it is not where its installers put it.
     bin: []const u8 = "",
     /// The owner who switched it on: the judge's model requests are made as this login.
@@ -185,6 +187,7 @@ pub fn readSettings(app: *App, a: std.mem.Allocator) Settings {
     const path = inDir(app, &pb, "settings.json") orelse return .{};
     const data = std.Io.Dir.cwd().readFileAlloc(app.io, path, a, .limited(16 * 1024)) catch return .{};
     var s = std.json.parseFromSliceLeaky(Settings, a, data, .{ .ignore_unknown_fields = true }) catch return .{};
+    if (!s.judge_selected) s.judge = false;
     if (!modeOk(s.mode)) s.mode = "pause";
     if (s.bin.len > 0 and !binOk(s.bin)) s.bin = "";
     return s;
@@ -761,6 +764,12 @@ pub fn withLocal(app: *App, owner: bool, name: []const u8, args_json: []const u8
     @memcpy(err[0..en], live.err[0..en]);
     mu.unlock(app.io);
     if (!s.want_on and !running) return res;
+    if (!s.judge) {
+        const note = if (running) "\n\nLocal Sentinel is running. Case details are private to the app." else "\n\nLocal Sentinel is stopped. Case details are private to the app.";
+        const summary = std.mem.concat(app.gpa, u8, &.{ res, note }) catch return res;
+        app.gpa.free(res);
+        return summary;
+    }
     const text = localText(a, running, s.mode, version[0..vn], err[0..en], readCases(app, a, CASES_SHOWN), readVerdicts(app, a)) catch return res;
     const both = std.mem.concat(app.gpa, u8, &.{ res, "\n\n", text }) catch return res;
     app.gpa.free(res);
@@ -787,7 +796,10 @@ pub fn set(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var s = readSettings(app, a);
     const was = s;
     if (b.mode) |m| s.mode = m;
-    if (b.judge) |j| s.judge = j;
+    if (b.judge) |j| {
+        s.judge = j;
+        s.judge_selected = true;
+    }
     if (bin) |p| s.bin = p;
     if (b.on) |on| s.want_on = on;
     if (b.on == true) s.uid = u.id;
@@ -890,7 +902,11 @@ test "the settings are kept, and a mode or path that is not allowed reads as the
     defer arena.deinit();
     const a = arena.allocator();
     const fresh = readSettings(&ta.app, a);
-    try tt.expect(!fresh.want_on and fresh.judge);
+    try tt.expect(!fresh.want_on and !fresh.judge);
+    writeSettings(&ta.app, .{ .judge = true });
+    try tt.expect(!readSettings(&ta.app, a).judge);
+    writeSettings(&ta.app, .{ .judge = true, .judge_selected = true });
+    try tt.expect(readSettings(&ta.app, a).judge);
     try tt.expectEqualStrings("pause", fresh.mode);
     writeSettings(&ta.app, .{ .want_on = true, .mode = "kill", .judge = false, .uid = 7 });
     const kept = readSettings(&ta.app, a);

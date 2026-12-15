@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     // it runs on (minos in LC_BUILD_VERSION), so the v1.1.28 Mac apps asked for 15.8.2 and 15.7.9. Built on
     // a Mac, the default target asks for macOS 13.0 instead: Zig 0.16's own default floor, the minimum the
     // Mac servers cross-compiled on Linux already carry. libc still comes from the build machine's SDK; its
-    // framework folder has to be added by hand (see the macOS note at the raylib link below).
+    // framework folder has to be added by hand (see linkRaylib in desk/build.zig).
     const mac_floor: ?std.Target.Query.OsVersion = if (builtin.os.tag == .macos) .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } } else null;
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline, .os_version_min = mac_floor } });
     // ReleaseFast by DEFAULT — and this time the code actually does it. `standardOptimizeOption` with a
@@ -64,6 +64,12 @@ pub fn build(b: *std.Build) void {
     });
     modelcfg.addAnonymousImport("models.yaml", .{ .root_source_file = b.path("scripts/models.yaml") });
 
+    const host_clock = b.createModule(.{
+        .root_source_file = b.path("src/host_clock.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe = b.addExecutable(.{
         .name = "garrett",
         .root_module = b.createModule(.{
@@ -80,10 +86,12 @@ pub fn build(b: *std.Build) void {
     exe.link_gc_sections = true;
     exe.root_module.addImport("httpz", httpz.module("httpz"));
     exe.root_module.addAnonymousImport("index.html", .{ .root_source_file = b.path("web/public/index.html") });
+    exe.root_module.addAnonymousImport("garrett-mark.png", .{ .root_source_file = b.path("desk/assets/icon16x16.png") });
     exe.root_module.addAnonymousImport("app.js", .{ .root_source_file = b.path("web/public/app.js") });
     exe.root_module.addAnonymousImport("styles.css", .{ .root_source_file = b.path("web/public/styles.css") });
     addChatWorkspace(b, exe.root_module);
     exe.root_module.addAnonymousImport("models.json", .{ .root_source_file = b.path("web/public/models.json") });
+    exe.root_module.addImport("host_clock", host_clock);
     exe.root_module.addImport("modelcfg", modelcfg);
     // The Windows FILE icon (Explorer, shortcuts, pinned taskbar entries). setWindowIcon only dresses a
     // running window, so without this resource the shipped veil.exe sat on disk wearing the generic
@@ -124,6 +132,7 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         });
         desk_mod.addImport("raylib", raylib.module("raylib"));
+        desk_mod.addImport("host_clock", host_clock);
         desk_mod.addImport("modelcfg", modelcfg);
         addDeskAssets(b, desk_mod);
 
@@ -131,35 +140,10 @@ pub fn build(b: *std.Build) void {
         const raylib_lib = raylib.artifact("raylib");
         if (target.result.os.tag == .windows)
             @import("desk/build.zig").guardWindowsGlfw(b, raylib_lib, "desk/src/veil_glfw_focus.h");
-        exe.root_module.linkLibrary(raylib_lib);
+        @import("desk/build.zig").linkRaylib(b, exe, raylib_lib);
         // desk/src/main.zig runs on std.heap.c_allocator, and raylib is a C library: the merged binary links
         // libc. (The server-only build does not.)
         exe.root_module.link_libc = true;
-
-        // LINUX: hand the final link to the SYSTEM linker instead of LLD.
-        //
-        // raylib does the right thing — it calls linkSystemLibrary("GL"/"X11"/"Xrandr"/…) — but Zig 0.16
-        // resolves those to absolute paths and archives them INTO libraylib.a, so the static library ends up
-        // carrying `/usr/lib/x86_64-linux-gnu/libGL.so` as an archive MEMBER. LLD only warns about that
-        // ("neither ET_REL nor LLVM bitcode") and links fine, but Zig promotes any unexpected LLD stderr to
-        // a hard error, so `zig build` printed a compile failure while still exiting 0. That took down the
-        // linux-x86_64 release bundle as well as the --full acceptance gate; it was invisible for a while
-        // because check.sh read the zero exit as success (fixed separately).
-        //
-        // The system linker accepts a .so sitting in an archive without editorialising, which is all that is
-        // needed here. Scoped as tightly as it can be: Linux only, GUI build only. Windows and macOS keep
-        // LLD, and -Dapp=false never reaches this block because it links no raylib at all. ubuntu-latest
-        // ships cc, and the workflow already installs the GL/X11 dev packages this needs.
-        if (target.result.os.tag == .linux) exe.use_lld = false;
-
-        // MACOS: the final link needs the SDK's framework folder. raylib names AppKit, IOKit and the rest, and
-        // Zig adds that folder by itself only for a build it considers native; one that sets an OS version
-        // (mac_floor above) is not, and its link failed with "unable to find framework 'Foundation'".
-        if (builtin.os.tag == .macos and target.result.os.tag == .macos) {
-            if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |sdk| {
-                exe.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
-            }
-        }
     }
     // DELIBERATELY NOT `exe.subsystem = .Windows`, even though desk/build.zig sets it for veil-desk. `veil`
     // is also the CLI: a GUI-subsystem binary makes cmd.exe/PowerShell stop waiting for it and throws away
@@ -202,6 +186,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     tests.root_module.addImport("httpz", httpz.module("httpz"));
+    tests.root_module.addImport("host_clock", host_clock);
     tests.root_module.addImport("modelcfg", modelcfg); // the catalog module carries its own models.yaml embed
     // The SAME web assets the exe embeds (above). Without these the test module cannot even name
     // ASSET_HTML/ASSET_JS — `@embedFile("index.html")` fails to resolve — so no test could assert
@@ -212,6 +197,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{ "index.html", "app.js", "styles.css", "models.json" }) |asset| {
         tests.root_module.addAnonymousImport(asset, .{ .root_source_file = b.path("web/public/" ++ asset) });
     }
+    tests.root_module.addAnonymousImport("garrett-mark.png", .{ .root_source_file = b.path("desk/assets/icon16x16.png") });
     addChatWorkspace(b, tests.root_module);
     addLua(b, tests.root_module); // src/plug/* tests bind the embedded Lua
     // The suite is server-side only and never links raylib, so it always sees gui=false — a test module that
@@ -230,18 +216,27 @@ pub fn build(b: *std.Build) void {
     // A module needs its own test artifact; this is that artifact.
     const modelcfg_tests = b.addTest(.{ .root_module = modelcfg });
     test_step.dependOn(&b.addRunArtifact(modelcfg_tests).step);
+    const clock_tests = b.addTest(.{ .root_module = host_clock });
+    test_step.dependOn(&b.addRunArtifact(clock_tests).step);
+
+    // Cross builds must link the test binaries without trying to execute foreign code.
+    // In particular, a linker failure must reach the caller as a nonzero exit.
+    const compile_tests = b.step("test-compile", "Build the server, catalog and clock tests without running them");
+    compile_tests.dependOn(&tests.step);
+    compile_tests.dependOn(&modelcfg_tests.step);
+    compile_tests.dependOn(&clock_tests.step);
 }
 
-/// Compile the vendored Lua 5.4 core into `mod` and make its headers reachable. The plugin/theme
-/// runtime (src/plug/lua.zig) declares the C API as externs, so no translate-c step is needed — just
-/// the objects + libc. UBSan is disabled for these files: Lua's GC and VM do intentional
-/// aliasing/overflow the standard C sanitizer flags, and they are not our bugs to trap.
 fn addChatWorkspace(b: *std.Build, mod: *std.Build.Module) void {
     inline for (.{ "workspace.js", "workspace.css" }) |asset| {
         mod.addAnonymousImport(asset, .{ .root_source_file = b.path("docs/chat/" ++ asset) });
     }
 }
 
+/// Compile the vendored Lua 5.4 core into `mod` and make its headers reachable. The plugin/theme
+/// runtime (src/plug/lua.zig) declares the C API as externs, so no translate-c step is needed — just
+/// the objects + libc. UBSan is disabled for these files: Lua's GC and VM do intentional
+/// aliasing/overflow the standard C sanitizer flags, and they are not our bugs to trap.
 fn addLua(b: *std.Build, mod: *std.Build.Module) void {
     const lua_sources = [_][]const u8{
         "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
@@ -258,6 +253,18 @@ fn addLua(b: *std.Build, mod: *std.Build.Module) void {
     });
     mod.addIncludePath(b.path("vendor/lua"));
     mod.link_libc = true;
+
+    // Debian multilib installations can expose sys/ in /usr/include while keeping
+    // asm/ only in the architecture directory. Zig then misses asm/errno.h.
+    // Keep host headers out of cross builds and custom libc configurations.
+    const target = mod.resolved_target.?;
+    if (builtin.os.tag == .linux and target.query.cpu_arch == null and target.query.isNativeOs() and
+        target.query.isNativeAbi() and target.result.abi == .gnu and b.sysroot == null and b.libc_file == null)
+    {
+        const headers = "/usr/include/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu";
+        std.Io.Dir.cwd().access(b.graph.io, headers ++ "/asm/errno.h", .{}) catch return;
+        mod.addAfterIncludePath(.{ .cwd_relative = headers });
+    }
 }
 
 /// Register the desk's bundled art + type as anonymous imports so desk/src/assets.zig can @embedFile them.

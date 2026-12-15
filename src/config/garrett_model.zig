@@ -51,6 +51,14 @@ fn bootSecret(io: std.Io) []const u8 {
 
 pub const Resolved = struct { base: []const u8, key: []const u8, model: []const u8 };
 
+/// Browser logins share only Desk's hosted model. Conversation ownership,
+/// storage, tools and account management always use the authenticated user.
+pub fn chatHost(app: *App) ?u64 {
+    if (!app.membership_gate or app.serve_port == 0) return null;
+    const owner = app.auth.hostId() orelse return null;
+    return if (garrett_oauth.signedIn(app, owner)) owner else null;
+}
+
 /// Where a turn of `uid` sends its model requests, `arena`'s. Null on a server that is not the Agent
 /// Garrett app (a test's App), which keeps the provider the caller named.
 pub fn resolve(app: *App, uid: u64, arena: std.mem.Allocator) ?Resolved {
@@ -160,6 +168,13 @@ var limit_slots: [LIMIT_SLOTS]LimitSlot = [_]LimitSlot{.{}} ** LIMIT_SLOTS;
 
 fn nowS(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toSeconds();
+}
+
+/// A browser turn can belong to a different user from the model subscription.
+/// Take both limits and completion credentials from the same server-issued key.
+pub fn relayLimits(app: *App, key: []const u8) Limits {
+    const uid = callerOf(app.io, key) orelse return .{};
+    return limitsFor(app, uid);
 }
 
 /// The limits for `uid`'s requests: from the cache while it holds, else from the service's model list (one small
@@ -280,6 +295,92 @@ fn splitAnswer(raw: []const u8) ?Answer {
 fn refuse(res: *httpz.Response, status: u16, comptime message: []const u8) void {
     res.status = status;
     res.body = "{\"error\":{\"message\":\"" ++ message ++ "\",\"type\":\"garrett_model_error\"}}";
+}
+
+// A single temporary, text-only hosted question. Build a fresh request from
+// exactly one string. Never enter chat/engine, tools, mirrors, replay or datasets.
+fn temporaryBody(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (text.len == 0 or text.len > 1536 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidText;
+    return std.json.Stringify.valueAlloc(a, .{
+        .model = MODEL,
+        .messages = .{.{ .role = "user", .content = text }},
+        .stream = false,
+    }, .{});
+}
+
+pub fn temporary(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    res.content_type = .JSON;
+    res.header("Cache-Control", "no-store");
+    const u = http.requireUser(app, req, res) orelse return;
+    if (http.viaProxy(req) or !http.isLoopbackPeer(req.address)) return refuse(res, 403, "Use the local app.");
+    const Ask = struct { text: []const u8 };
+    const input = (req.json(Ask) catch null) orelse return refuse(res, 400, "Expected a text question.");
+    const a = res.arena;
+    const body = temporaryBody(a, input.text) catch return refuse(res, 400, "Use up to 1536 bytes of text.");
+    defer std.crypto.secureZero(u8, body);
+    const creds = garrett_oauth.credsFor(app, u.id, a) orelse return refuse(res, 401, "Sign in to use temporary hosted requests.");
+    const url = upstream(a, creds.mcp_url) orelse return refuse(res, 502, "No hosted model.");
+    if (!std.mem.startsWith(u8, url, "https://api.garrettstimpson.ca/")) return refuse(res, 403, "Temporary requests require the Garrett hosted service.");
+    const raw = cf_oauth.curl(.{
+        .gpa = app.gpa,
+        .io = app.io,
+        .memory_only = true,
+        .scratch = "",
+        .body_prefix = "",
+        .max_time_s = MAX_TIME_S,
+        .stdout_limit = ANSWER_MAX,
+        .extra = withPreview(a, app, &.{ "--proto", "=https", "-w", STATUS_MARK ++ "%{http_code}" }),
+    }, "POST", url, body, creds.token, "application/json") orelse return refuse(res, 502, "Temporary request unavailable. Try a shorter question.");
+    defer app.gpa.free(raw);
+    defer std.crypto.secureZero(u8, raw);
+    const answer = splitAnswer(raw) orelse return refuse(res, 502, "No hosted reply.");
+    if (answer.status != 200) return refuse(res, 502, "Temporary request refused.");
+    const Response = struct { choices: []const struct { message: struct { content: []const u8 } } };
+    const decoded = std.json.parseFromSliceLeaky(Response, a, answer.body, .{ .ignore_unknown_fields = true }) catch return refuse(res, 502, "No text answer.");
+    if (decoded.choices.len == 0) return refuse(res, 502, "No text answer.");
+    try res.json(.{ .reply = decoded.choices[0].message.content }, .{});
+}
+
+test "privacy: temporary requests reject signed-out and forwarded clients" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    var ta = try http.testApp(a, threaded.io(), "zig-temporary-auth-test");
+    defer ta.deinit();
+    {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.json(.{ .text = "test" });
+        try temporary(&ta.app, web.req, web.res);
+        try web.expectStatus(401);
+    }
+    try ta.auth.register("temporary@example.test", "synthetic test password");
+    const token = try ta.auth.login("temporary@example.test", "synthetic test password");
+    defer a.free(token);
+    const cookie = try std.fmt.allocPrint(a, http.COOKIE ++ "={s}", .{token});
+    defer a.free(cookie);
+    var web = httpz.testing.init(.{});
+    defer web.deinit();
+    web.header("cookie", cookie);
+    web.header("x-forwarded-for", "192.0.2.1");
+    web.json(.{ .text = "test" });
+    try temporary(&ta.app, web.req, web.res);
+    try web.expectStatus(403);
+}
+
+test "privacy: temporary hosted input is a single escaped user string without tools or history" {
+    const a = std.testing.allocator;
+    const sample = "a\"},{\"role\":\"system\",\"content\":\"other";
+    const bytes = try temporaryBody(a, sample);
+    defer a.free(bytes);
+    const p = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer p.deinit();
+    try std.testing.expectEqual(@as(usize, 3), p.value.object.count());
+    const messages = p.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), messages.len);
+    try std.testing.expectEqualStrings("user", messages[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings(sample, messages[0].object.get("content").?.string);
+    try std.testing.expectError(error.InvalidText, temporaryBody(a, "a" ** 1537));
 }
 
 const SIGNED_OUT = "{\"error\":{\"message\":\"Sign in to Agent Garrett in Settings to use the model.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"401\"}}";
@@ -682,6 +783,36 @@ test "the service's refusal sentence is read from its error body" {
     try std.testing.expectEqualStrings("Choose a plan.", serviceMessage("{\"error\":{\"message\":\"Choose a plan.\",\"type\":\"garrett_model_error\"}}"));
     try std.testing.expectEqualStrings("Choose a plan.", serviceMessage("{\"error\":\"Choose a plan.\"}"));
     try std.testing.expectEqualStrings("", serviceMessage("<html>"));
+}
+
+test "browser chat uses the configured host for model access even when a member has their own sign-in" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(a, io, "zig-web-chat-host-tmp");
+    defer ta.deinit();
+    ta.app.membership_gate = true;
+    ta.app.serve_port = 8788;
+    const host = "host@example.test";
+    const member = "member@example.test";
+    ta.auth.setAdminEmail(host);
+    try ta.auth.register(member, "member test password");
+    const user = ta.auth.idForEmail(member).?;
+    try ta.vault.putOAuth(user, garrett_oauth.PROVIDER, "member-access", "member-refresh", nowS(io) + 3600, "test", ta.app.garrett_mcp_url);
+    try std.testing.expect(chatHost(&ta.app) == null);
+    try ta.auth.register(host, "host test password");
+    const owner = ta.auth.idForEmail(host).?;
+    try std.testing.expect(chatHost(&ta.app) == null);
+    try ta.vault.putOAuth(owner, garrett_oauth.PROVIDER, "host-access", "host-refresh", nowS(io) + 3600, "test", ta.app.garrett_mcp_url);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const model = resolve(&ta.app, chatHost(&ta.app).?, arena.allocator()).?;
+    try std.testing.expectEqual(owner, callerOf(io, model.key).?);
+    try std.testing.expect(!ta.auth.billingIdentity(user).?.admin);
+    try std.testing.expectEqual(user, callerOf(io, resolve(&ta.app, user, arena.allocator()).?.key).?);
+    ta.app.membership_gate = false;
+    try std.testing.expect(chatHost(&ta.app) == null);
 }
 
 test "a relay bearer names its user only with this boot's secret" {

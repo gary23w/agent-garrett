@@ -27,6 +27,12 @@ pub fn build(b: *std.Build) void {
     });
     modelcfg.addAnonymousImport("models.yaml", .{ .root_source_file = b.path("../scripts/models.yaml") });
 
+    const host_clock = b.createModule(.{
+        .root_source_file = b.path("../src/host_clock.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe = b.addExecutable(.{
         .name = "veil-desk",
         .root_module = b.createModule(.{
@@ -36,12 +42,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("raylib", raylib_dep.module("raylib"));
+    exe.root_module.addImport("host_clock", host_clock);
     exe.root_module.addImport("modelcfg", modelcfg);
     addDeskAssets(b, exe.root_module);
     const raylib_lib = raylib_dep.artifact("raylib");
     if (target.result.os.tag == .windows)
         guardWindowsGlfw(b, raylib_lib, "src/veil_glfw_focus.h");
-    exe.root_module.linkLibrary(raylib_lib);
+    linkRaylib(b, exe, raylib_lib);
     // GUI subsystem on Windows release builds: no console window behind the dashboard.
     if (target.result.os.tag == .windows and optimize != .Debug) exe.subsystem = .Windows;
     // The Windows FILE icon — same resource the merged `veil` binary embeds (see the root build.zig), so a
@@ -75,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     tests.root_module.addImport("raylib", raylib_dep.module("raylib"));
+    tests.root_module.addImport("host_clock", host_clock);
     tests.root_module.addImport("modelcfg", modelcfg);
     // The SERVER's conversation -> build-tree mapping (src/worker/chat/paths.zig), wired into the tests ONLY:
     // chat.zig's buildRelFor is its local twin, and a test holds the two to the same answers, so the tree the
@@ -88,10 +96,42 @@ pub fn build(b: *std.Build) void {
     // tests.zig pulls theme.zig, which reaches assets.zig — the test module needs the same embeds or the
     // @embedFile names do not resolve.
     addDeskAssets(b, tests.root_module);
-    tests.root_module.linkLibrary(raylib_lib);
+    linkRaylib(b, tests, raylib_lib);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run veil-desk unit tests");
     test_step.dependOn(&run_tests.step);
+    const compile_tests = b.step("test-compile", "Build the desktop test binary without running it");
+    compile_tests.dependOn(&tests.step);
+}
+
+/// The merged app, standalone desk and desktop tests need the same final link.
+pub fn linkRaylib(b: *std.Build, output: *std.Build.Step.Compile, raylib_lib: *std.Build.Step.Compile) void {
+    const mod = output.root_module;
+    mod.linkLibrary(raylib_lib);
+    const target = mod.resolved_target.?.result;
+    switch (target.os.tag) {
+        // Zig 0.16 archives the resolved GL/X11 .so paths in libraylib.a.
+        // It treats LLD's resulting archive-member warnings as a failed step.
+        .linux => output.use_lld = false,
+        .macos => {
+            // A minimum OS version makes even a local Mac build non-native to Zig.
+            if (@import("builtin").os.tag == .macos) {
+                if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target)) |sdk| {
+                    mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+                    return;
+                }
+            }
+            // Raylib supplies a pinned framework package for cross-compilation.
+            // The static library propagates framework names but loses their paths.
+            for (raylib_lib.root_module.include_dirs.items) |path| switch (path) {
+                .framework_path_system => |dir| mod.addSystemFrameworkPath(dir),
+                .framework_path => |dir| mod.addFrameworkPath(dir),
+                else => {},
+            };
+            for (raylib_lib.root_module.lib_paths.items) |dir| mod.addLibraryPath(dir);
+        },
+        else => {},
+    }
 }
 
 /// Splice the guard into the bundled GLFW translation unit after GLFW has

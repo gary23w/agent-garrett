@@ -165,17 +165,22 @@ pub fn ingest(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"doc_id\":\"{s}\",\"tiles\":{d},\"indexed\":{d},\"chars\":{d},\"note\":\"rendered + indexed; retrieve with pixel_search\"}}", .{ doc_id, tile_count, indexed, total_chars }) catch dupe(gpa, "ingested");
 }
 
-/// BROWSER-FREE image ingest: a dropped/pasted raster image has no DOM, so it can't render into tiles. Instead
-/// OCR it (ocr.extractImageText — the OS OCR engine; vision-as-text, no vision model sees pixels) and feed the
-/// extracted text through the SAME indexOne primitive the browser path uses. The neuron-db fact + .pixelrag
-/// manifest line are written exactly as a rendered tile's would be, so pixel_search retrieves the attachment with
-/// ZERO retrieval-side changes. Returns the extracted text (caller frees; "" when OCR yielded nothing / is
-/// unavailable). The tile PNG is always written to disk, so the image is present as an (image-only) tile even
-/// when it carried no readable text.
-/// Ingest a raster image as a pixel-RAG document, browser-free: OCR its text (OS-native → vision-model fallback),
-/// write the tile PNG, and index it via the SAME indexOne primitive a browser tile uses (so pixel_search finds
-/// it with zero retrieval changes). base_url/key/model are the turn's provider, used ONLY for the vision-model
-/// fallback when the OS has no built-in OCR (pass model="" to disable the fallback). Returns the extracted text.
+fn allowRemoteVision(env: *const std.process.Environ.Map) bool {
+    return std.mem.eql(u8, env.get("GARRETT_ALLOW_REMOTE_VISION") orelse "", "1");
+}
+
+test "privacy: image transcription stays local unless expressly enabled" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!allowRemoteVision(&env));
+    try env.put("GARRETT_ALLOW_REMOTE_VISION", "0");
+    try std.testing.expect(!allowRemoteVision(&env));
+    try env.put("GARRETT_ALLOW_REMOTE_VISION", "1");
+    try std.testing.expect(allowRemoteVision(&env));
+}
+
+/// Save the tile in the ordinary chat workspace. Try OS OCR first. Only an
+/// explicit opt-in allows an empty OCR result to send the full image to a model.
 pub fn ingestImage(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, run_dir: []const u8, mem: Mem, doc_id_in: []const u8, png_bytes: []const u8, base_url: []const u8, key: []const u8, model: []const u8) []u8 {
     // Stable, filesystem-safe doc id derived from the image bytes ("attach-<8hex>") unless the caller named one —
     // re-attaching the same image reuses its doc instead of piling duplicates into the index. resolveDocId
@@ -200,10 +205,7 @@ pub fn ingestImage(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.E
 
     // OS-NATIVE OCR first (Windows.Media.Ocr / macOS Vision — free, offline, private).
     var text: []u8 = ocr.extractImageText(gpa, io, env, run_dir, img_abs);
-    // UNIVERSAL FALLBACK: no built-in OCR (Linux, or a box missing the engine) → ask a vision-capable model to
-    // transcribe the image. Only when the OS path produced nothing AND a provider/model is configured. The image
-    // itself is never persisted to the model — only the returned text grounds the chat, so it stays vision-as-text.
-    if (std.mem.trim(u8, text, " \r\n\t").len == 0 and model.len > 0) {
+    if (std.mem.trim(u8, text, " \r\n\t").len == 0 and model.len > 0 and allowRemoteVision(env)) {
         gpa.free(text);
         const r = llm.visionExtract(gpa, io, run_dir, "vision", base_url, key, model, png_bytes, VISION_PROMPT, 1200);
         text = if (r.ok) r.content else blk: {
@@ -496,9 +498,11 @@ test "resolveDocId keeps a caller's id only while it stays a safe file name" {
 
     var long: [49]u8 = @splat('a');
     const refused = [_][]const u8{
-        "../../etc/passwd", "a/b",   "..",        "a b",    "a.b",
-        "tile\n0",          "héllo", "C:\\evil",  "q?x",    "",
-        "   ",              &long, // 49 chars: one past the 48-byte ceiling
+        "../../etc/passwd", "a/b", "..", "a b", "a.b",
+        "tile\n0",
+        "héllo",
+        "C:\\evil",         "q?x", "",
+        "   ", &long, // 49 chars: one past the 48-byte ceiling
     };
     for (refused) |bad| {
         const got = resolveDocId(gpa, bad, url);

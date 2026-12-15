@@ -62,7 +62,16 @@ const plug_theme = @import("plug/theme.zig");
 pub const HAS_GUI = build_options.gui;
 const desk = if (HAS_GUI) @import("desk") else struct {};
 
-const dataset = @import("worker/dataset.zig");
+// A missing, empty or misspelled environment value must stay local.
+fn listenOnLan(value: ?[]const u8) bool {
+    return std.mem.eql(u8, value orelse "", "0.0.0.0");
+}
+
+test "privacy: LAN listening requires an explicit address" {
+    try std.testing.expect(!listenOnLan(null));
+    for ([_][]const u8{ "", "localhost", "127.0.0.1", "0.0.0", "false", "*" }) |v| try std.testing.expect(!listenOnLan(v));
+    try std.testing.expect(listenOnLan("0.0.0.0"));
+}
 
 // .info, explicitly: the default log_level tracks the optimize mode, and the ReleaseFast default (.err)
 // would silently swallow every operational message below — including the one-shot generated-admin-password
@@ -74,7 +83,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.56";
+const VERSION = "1.1.57";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -358,17 +367,30 @@ pub fn main(init: std.process.Init) !void {
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = environ, .async_limit = .limited(512), .stack_size = vthread.io_stack_size });
     defer threaded.deinit();
     const io = threaded.io();
-    if (HAS_GUI) {
-        var update_args: std.ArrayList([]const u8) = .empty;
-        var update_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
-        defer update_it.deinit();
-        _ = update_it.skip();
-        while (update_it.next()) |arg| try update_args.append(gpa, try gpa.dupe(u8, arg));
-        if (update_args.items.len > 0 and std.mem.eql(u8, update_args.items[0], "--veil-apply-update")) {
-            if (update_args.items.len != 2) return error.InvalidUpdateArguments;
-            return desk.updater.apply(io, gpa, update_args.items[1]);
+    // Local text mode must exit before the updater, account, profile, data paths,
+    // worker startup, server and UI are even initialized.
+    const process_args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (process_args.len > 1) {
+        const sub = process_args[1];
+        if (std.mem.eql(u8, sub, "private") or std.mem.eql(u8, sub, "--private")) {
+            const code = @import("private_chat.zig").run(gpa, io, process_args[2..]);
+            if (code != 0) return std.process.exit(code);
+            return;
         }
-        desk.updater.configure(io, gpa, VERSION, update_args.items);
+        if (cli.unsupportedPrivacyFlag(process_args[1..])) {
+            std.debug.print("Unsupported privacy option. No request was submitted. Use garrett private for local text.\n", .{});
+            return std.process.exit(2);
+        }
+    }
+    if (HAS_GUI) {
+        // The updater retains the original arguments until relaunch. Keep them
+        // in the process arena, including the decoded command line on Windows.
+        const update_args = process_args[@min(1, process_args.len)..];
+        if (update_args.len > 0 and std.mem.eql(u8, update_args[0], "--veil-apply-update")) {
+            if (update_args.len != 2) return error.InvalidUpdateArguments;
+            return desk.updater.apply(io, gpa, update_args[1]);
+        }
+        desk.updater.configure(io, gpa, VERSION, update_args);
     }
     // The offline probe's callers (llm.zig) hold no environment, so hand it NL_NET_PROBE_URL now, before any
     // thread can probe: the server and the `worker` subprocess below both make hosted model calls through it.
@@ -451,17 +473,7 @@ pub fn main(init: std.process.Init) !void {
         (std.fmt.parseInt(u16, std.mem.trim(u8, v, " \r\n\t"), 10) catch DEFAULT_APP_PORT)
     else
         DEFAULT_APP_PORT;
-    // BIND 0.0.0.0 BY DEFAULT. The veil is meant to be reachable from the other machines around it —
-    // a phone on the sofa, a laptop in the next room — and a loopback default meant every one of those
-    // people had to discover NL_BIND before the web UI existed for them at all. `NL_BIND=127.0.0.1`
-    // still pins it to this machine.
-    //
-    // This flag decides only the listen address. A loopback listener can still be exposed by the
-    // Cloudflare tunnel or another proxy, so the admin password must be safe on either bind.
-    const bind_all = if (init.environ_map.get("NL_BIND")) |v|
-        !(std.mem.eql(u8, v, "127.0.0.1") or std.mem.eql(u8, v, "localhost"))
-    else
-        true;
+    const bind_all = listenOnLan(init.environ_map.get("NL_BIND"));
 
     // Single-process exercise of the Feature 2 browser tools (dispatch + gate + persistent session manager);
     // needs the real io + environ, so it short-circuits here like `worker`/`browser-smoke`.
@@ -538,13 +550,13 @@ pub fn main(init: std.process.Init) !void {
         .serve => {},
         .unguarded => |e| log.warn("data dir lock: could not take {s}/{s} ({t}) — serving WITHOUT the one-server guard; a second veil on this dir will not be refused", .{ paths.data, datalock.FILE_NAME, e }),
         .refuse => |h| {
-            log.err("not starting: {s} is already served by veil pid {d} on {s}:{d}. Stop that one first, or give this one its own data dir (NEURON_LOOPS_DATA).", .{ paths.data, h.pid, h.bindStr(), h.port });
+            log.err("not starting: {s} is already served by Garrett pid {d} on {s}:{d}. Stop that one first, or give this one its own data dir (NEURON_LOOPS_DATA).", .{ paths.data, h.pid, h.bindStr(), h.port });
             return std.process.exit(EXIT_DATA_DIR_HELD);
         },
         .attach => |h| {
             // The desk is a client and needs no server of its own: run it against the one already serving this dir
             // and leave when it closes. That server is not ours to stop; nothing here bound a port or wrote the dir.
-            log.info("{s} is already served by veil pid {d} on {s}:{d} — opening the desk as a client of that server", .{ paths.data, h.pid, h.bindStr(), h.port });
+            log.info("{s} is already served by Garrett pid {d} on {s}:{d} — opening the desk as a client of that server", .{ paths.data, h.pid, h.bindStr(), h.port });
             // The desk drives the holder, not whatever port its settings.json names (desk AttachTarget). A record with no
             // port (a holder between its open and its write, a garbled file) pins nothing: the desk falls back to its own.
             if (HAS_GUI) desk.runApp(paths.data, if (h.port != 0) desk.AttachTarget{ .port = h.port } else null) catch |e| {
@@ -567,7 +579,7 @@ pub fn main(init: std.process.Init) !void {
     const serve_port: u16 = if (desktop_mode and HAS_GUI) blk: {
         const pick = pickAppPort(io, gpa, bind_all, cli_port, APP_PORT_SETTLE_MS);
         if (pick != cli_port) {
-            log.warn("port {d} is in use by another program (another veil?) - this veil serves on port {d} instead", .{ cli_port, pick });
+            log.warn("port {d} is in use by another program (another copy of Garrett?) - this copy of Garrett serves on port {d} instead", .{ cli_port, pick });
             if (claim == .serve) claim.serve.rewrite(io, pick, bind_name); // an attaching desk reads its target here
         }
         break :blk pick;
@@ -666,7 +678,7 @@ pub fn main(init: std.process.Init) !void {
     // button that ends on Cloudflare's "invalid redirect_uri" page. An operator redirect (NL_CF_OAUTH_REDIRECT) is
     // theirs and is trusted as it stands.
     const cf_oauth_blocked: []const u8 = if (serve_port != cli_port and init.environ_map.get("NL_CF_OAUTH_REDIRECT") == null)
-        std.fmt.allocPrint(gpa, "Another program on this computer is using port {d} (another veil?), so this veil is running on port {d}. Cloudflare's login returns to port {d}, so it cannot finish here: quit the other one and restart this veil to log in. An API token below works on any port.", .{ cli_port, serve_port, cli_port }) catch "Cloudflare's login cannot finish on this port: quit the other veil and restart this one."
+        std.fmt.allocPrint(gpa, "Another program on this computer is using port {d} (another copy of Garrett?), so this copy of Garrett is running on port {d}. Cloudflare's login returns to port {d}, so it cannot finish here: quit the other one and restart this copy of Garrett to log in. An API token below works on any port.", .{ cli_port, serve_port, cli_port }) catch "Cloudflare's login cannot finish on this port: quit the other veil and restart this one."
     else
         "";
     // Admin-owned runtime settings. The env vars seed it on a fresh install; after that the admin
@@ -694,13 +706,6 @@ pub fn main(init: std.process.Init) !void {
 
     cf_tunnel.configure(init.environ_map, cli_port);
     sentinel_local.configure(init.environ_map);
-
-    // ---- TRAINING-SET CAPTURE ("build dataset") ----
-    // Inert until a set is opened. Configured here so the sets root exists before the first turn,
-    // and so a set left recording across a restart is adopted rather than orphaned. This process
-    // serves the chat surface, so its records are tagged `chat`; a swarm worker tags its own `swarm`.
-    dataset.configure(gpa, io, init.environ_map, paths.data);
-    dataset.setSource(.chat);
 
     var app = App{ .membership_gate = true, .serve_port = serve_port, .gpa = gpa, .io = io, .auth = &auth, .sup = &sup, .audit = &audit, .login_guard = &login_guard, .vault = &vault, .data = paths.data, .server_key = sup.server_key, .open_registration = open_reg, .cf_account_id = cf_account, .workers_ai_token = wai_token, .retention_days = retention_days, .production = production, .recipes = recipe_registry, .plugs = plug_registry, .ledger = &ledger, .keys = &api_keys, .cf_oauth_client_id = init.environ_map.get("NL_CF_OAUTH_CLIENT_ID") orelse cf_oauth.DEFAULT_CLIENT_ID, .cf_oauth_scopes = init.environ_map.get("NL_CF_OAUTH_SCOPES") orelse http.CF_OAUTH_SCOPES_DEFAULT, .cf_oauth_redirect = cf_oauth_redirect, .cf_oauth_blocked = cf_oauth_blocked, .cf_oauth_auth_url = init.environ_map.get("NL_CF_OAUTH_AUTH_URL") orelse "https://dash.cloudflare.com/oauth2/auth", .cf_oauth_token_url = init.environ_map.get("NL_CF_OAUTH_TOKEN_URL") orelse "https://dash.cloudflare.com/oauth2/token", .cf_oauth_accounts_url = init.environ_map.get("NL_CF_OAUTH_ACCOUNTS_URL") orelse "https://api.cloudflare.com/client/v4/accounts", .garrett_oauth_issuer = init.environ_map.get("NL_GARRETT_OAUTH_ISSUER") orelse garrett_oauth.ISSUER, .garrett_mcp_url = init.environ_map.get("NL_GARRETT_MCP_URL") orelse garrett_oauth.RESOURCE, .garrett_plan_preview = init.environ_map.get("NL_GARRETT_PLAN_PREVIEW") orelse "", .garrett_oauth_redirect = (std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/api/v1/oauth/garrett/callback", .{serve_port}) catch "http://127.0.0.1:8787/api/v1/oauth/garrett/callback"), .cfg = &server_cfg };
     // SCHEDULED TASKS run on their own background thread (the second one beside Supervisor.bgLoop, same ~5s
@@ -789,7 +794,7 @@ pub fn main(init: std.process.Init) !void {
         server.deinit();
     }
     // Before any route can be hit: gzip the embedded assets and mint their ETags once. See prepareStatics.
-    prepareStatics(gpa);
+    prepareStatics(gpa, &plug_registry.themes);
     var router = try server.router(.{});
     router.get("/", staticIndex, .{});
     router.get("/app.js", staticJs, .{});
@@ -800,6 +805,8 @@ pub fn main(init: std.process.Init) !void {
     router.get("/manifest.webmanifest", pwaManifest, .{});
     router.get("/sw.js", pwaServiceWorker, .{});
     router.get("/icon.svg", pwaIcon, .{});
+    router.get("/garrett.svg", pwaIcon, .{});
+    router.get("/garrett-mark.png", garrettMark, .{});
     router.get("/icon-maskable.svg", pwaIconMaskable, .{});
     router.get("/api/v1/health", health, .{});
     // What binaries this HOST is missing (python/node/npm/curl/git/browser) and how to fix each — read by
@@ -841,15 +848,16 @@ pub fn main(init: std.process.Init) !void {
     // The BUILT-IN model: one status snapshot (weights store + engine + any transfer in flight),
     // and the verbs that change the store. Same requireUser gate as /models/local — all of it is
     // "what can THIS host serve".
-    // TRAINING SETS ("build dataset"): start/stop recording, and list what has been captured. Authed
-    // like the other host-inspection routes — a set is a verbatim transcript of this user's work.
+    // Older clients can still query the disabled training recorder.
     router.get("/api/v1/dataset", datasetStatus, .{});
     router.post("/api/v1/dataset/start", datasetStart, .{});
     router.post("/api/v1/dataset/stop", datasetStop, .{});
     router.post("/api/v1/oauth/garrett/start", garrett_oauth.start, .{});
     router.get("/api/v1/garrett/account", garrett_account.account, .{});
     router.post("/api/v1/garrett/chats", garrett_chats.create, .{});
+    router.post("/api/v1/garrett/chats/sync", garrett_chats.setSync, .{});
     router.post("/api/v1/garrett/model/v1/chat/completions", garrett_model.relay, .{});
+    router.post("/api/v1/garrett/temporary", garrett_model.temporary, .{});
     router.get("/api/v1/garrett/settings", garrett_account.settings, .{});
     router.post("/api/v1/garrett/settings", garrett_account.settings, .{});
     router.post("/api/v1/garrett/billing", garrett_account.billingLink, .{});
@@ -924,6 +932,8 @@ pub fn main(init: std.process.Init) !void {
     router.delete("/api/v1/swarms/:id", deploy_service.swarmDelete, .{});
     router.post("/api/v1/billing/checkout", billing_seam.billingCheckout, .{});
     router.get("/api/v1/admin/users", admin_service.adminUsers, .{});
+    router.get("/api/v1/admin/web", admin_service.webApp, .{});
+    router.post("/api/v1/admin/web/registration", admin_service.webRegistration, .{});
     router.get("/api/v1/admin/recipes", admin_service.adminRecipes, .{});
     router.post("/api/v1/admin/users/:uid/recipes/:name", admin_service.adminSetRecipeGrant, .{});
     router.post("/api/v1/admin/billing", deploy_service.adminBilling, .{});
@@ -948,9 +958,7 @@ pub fn main(init: std.process.Init) !void {
     // launching their own — they attach to no extension themselves, and this is how they find the one here.
     browser_ext_api.becomeHost(gpa, io, init.environ_map, port);
 
-    // Print what it is ACTUALLY reachable at. The banner used to say 127.0.0.1 unconditionally, which was
-    // merely misleading on a loopback bind and actively wrong now that binding every interface is the
-    // default — the whole point is that somebody on another machine can open it.
+    // The listener is local unless the operator explicitly selected LAN access.
     if (bind_all) {
         // Name the addresses somebody can actually type. A placeholder like "http://<this machine>"
         // is not an address, and the whole point of binding every interface is that a phone in the
@@ -1111,7 +1119,7 @@ fn serveWithoutDesk(io: std.Io, port: u16, data_dir: []const u8) noreturn {
             "The Agent Garrett server IS running. Open this in your browser:\n\n" ++
             "    http://127.0.0.1:{d}\n\n" ++
             "Closing this message leaves the server running. Run \"garrett --server-only\" to skip the desktop next time.", .{port}) catch
-            "The desktop window could not open (no OpenGL 3.3). The veil server is running - open http://127.0.0.1:8787 in your browser.";
+            "The desktop window could not open (no OpenGL 3.3). The Agent Garrett server is running - open http://127.0.0.1:8787 in your browser.";
         _ = winapp.MessageBoxA(null, msg, "Agent Garrett", 0x0000_0030 | 0x0001_0000); // MB_ICONWARNING | MB_SETFOREGROUND
     }
     while (true) threadSleepMs(io, 60_000);
@@ -1129,11 +1137,11 @@ const ServerThread = struct {
             // pickAppPort found this port free a moment ago, so this is rare: another program took it in between,
             // or every port it tried was taken. The log line goes to a console a double-clicked veil does not have,
             // so on Windows the one visible channel says it too: the window would otherwise just sit disconnected.
-            log.err("HTTP server failed to listen on port {d}: {t} — the desktop window will open but has NO backend (is another veil already running?)", .{ self.port, e });
+            log.err("HTTP server failed to listen on port {d}: {t} — the desktop window will open but has NO backend (is another copy of Garrett already running?)", .{ self.port, e });
             if (builtin.os.tag == .windows) {
                 var mb: [512]u8 = undefined;
                 const msg = std.fmt.bufPrintZ(&mb, "Agent Garrett's server could not start on port {d} ({t}).\n\n" ++
-                    "Another program, most likely another veil, is using it. Close the other one, then quit this veil " ++
+                    "Another program, most likely another copy of Garrett, is using it. Close the other one, then quit this copy of Garrett " ++
                     "from its tray icon and start it again.", .{ self.port, e }) catch
                     "Agent Garrett's server could not start: its port is in use. Close the other copy, then quit this one from its tray icon and start it again.";
                 _ = winapp.MessageBoxA(null, msg, "Agent Garrett", 0x0000_0030 | 0x0001_0000); // MB_ICONWARNING | MB_SETFOREGROUND
@@ -1777,66 +1785,21 @@ fn healthDeps(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 
 // ---- TRAINING SETS ("build dataset") --------------------------------------------------------------
 
-/// GET /api/v1/dataset → {recording, id, counts, root, sets:[…]}. One read for the whole panel: is a
-/// set open, what has it captured so far, and what sets already exist (each entry is that set's own
-/// meta.json, so the listing cannot drift from the set).
+// A server-wide marker cannot represent per-account consent. Retain a compatible
+// response without exposing historical set labels, paths or other users' activity.
 fn datasetStatus(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     _ = http.requireUser(app, req, res) orelse return;
-    const s = dataset.status();
-    var sets: std.ArrayListUnmanaged(u8) = .empty;
-    dataset.listInto(res.arena, &sets);
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    try out.print(res.arena, "{{\"ok\":true,\"configured\":{s},\"recording\":{s}", .{
-        if (s.configured) "true" else "false",
-        if (s.recording) "true" else "false",
-    });
-    try out.appendSlice(res.arena, ",\"id\":");
-    try http.jstr(res.arena, &out, s.id);
-    try out.appendSlice(res.arena, ",\"root\":");
-    try http.jstr(res.arena, &out, s.root);
-    try out.print(res.arena, ",\"calls\":{d},\"examples\":{d},\"tool_runs\":{d},\"sets\":[", .{ s.calls, s.examples, s.tools });
-    try out.appendSlice(res.arena, sets.items);
-    try out.appendSlice(res.arena, "]}");
-    res.content_type = .JSON;
-    res.body = out.items;
+    try res.json(.{ .ok = true, .configured = false, .recording = false, .id = "", .root = "", .calls = 0, .examples = 0, .tool_runs = 0, .sets = [_]struct {}{} }, .{});
 }
 
-/// POST /api/v1/dataset/start {label?} → begin capturing every LLM call and tool run, from any
-/// surface, into a new set. 409 when one is already open (two writers into one set interleave).
 fn datasetStart(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     _ = http.requireUser(app, req, res) orelse return;
-    var label: []const u8 = "";
-    if (req.body()) |b| {
-        const parsed = std.json.parseFromSlice(std.json.Value, res.arena, b, .{}) catch null;
-        if (parsed) |p| if (p.value == .object) if (p.value.object.get("label")) |v| if (v == .string) {
-            label = v.string;
-        };
-    }
-    const id = dataset.start(label) catch |e| {
-        res.status = switch (e) {
-            error.AlreadyRecording => 409,
-            error.NotConfigured => 503,
-            else => 500,
-        };
-        try res.json(.{ .ok = false, .@"error" = switch (e) {
-            error.AlreadyRecording => "a dataset is already recording — stop it first",
-            error.NotConfigured => "the recorder is not ready",
-            else => "could not create the set directory",
-        } }, .{});
-        return;
-    };
-    try res.json(.{ .ok = true, .id = id, .recording = true }, .{});
+    res.status = 403;
+    try res.json(.{ .ok = false, .recording = false, .@"error" = "Server-wide dataset recording is disabled for privacy." }, .{});
 }
 
-/// POST /api/v1/dataset/stop → close the set out: drop the marker (every process stops capturing on
-/// its next call) and finalize meta.json with the observed counts.
 fn datasetStop(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     _ = http.requireUser(app, req, res) orelse return;
-    dataset.stop() catch |e| {
-        res.status = if (e == error.NotRecording) 409 else 503;
-        try res.json(.{ .ok = false, .@"error" = if (e == error.NotRecording) "no dataset is recording" else "the recorder is not ready" }, .{});
-        return;
-    };
     try res.json(.{ .ok = true, .recording = false }, .{});
 }
 
@@ -1857,6 +1820,25 @@ fn fleet(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     }, .{});
 }
 
+/// Use the same two startup themes as desk/src/theme.zig. Include their public
+/// palette data in the app bundle so even a slow workspace request can paint
+/// the sign-in screen correctly. The live catalog still supplies custom themes.
+fn webStartupJs(gpa: std.mem.Allocator, themes: *const plug_theme.ThemeSet) ![]const u8 {
+    var pair: plug_theme.ThemeSet = .{};
+    for ([_][]const u8{ "garrett-dark", "garrett-light" }) |id| {
+        const theme = themes.byId(id) orelse return ASSET_JS;
+        pair.items[pair.count] = theme.*;
+        pair.count += 1;
+    }
+    var js: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer js.deinit(gpa);
+    try js.appendSlice(gpa, "'use strict';\nconst GARRETT_STARTUP_THEMES = ");
+    try plug_theme.writeJson(&pair, gpa, &js);
+    try js.appendSlice(gpa, ";\n");
+    try js.appendSlice(gpa, ASSET_JS);
+    return js.toOwnedSlice(gpa);
+}
+
 /// Compress the embedded assets ONCE, at boot, and mint their entity tags. Per-request compression would
 /// redo byte-identical work forever: the bodies are @embedFile'd, so the input provably cannot change while
 /// this process runs. Costs ~60 KiB of resident memory and a few ms of startup to take the cold-load
@@ -1864,7 +1846,8 @@ fn fleet(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
 ///
 /// Must be called before the router is wired. Best-effort throughout: an asset that fails to compress or to
 /// get a tag simply falls back to the old behaviour (full body, no conditional GET), never to a broken one.
-fn prepareStatics(gpa: std.mem.Allocator) void {
+fn prepareStatics(gpa: std.mem.Allocator, themes: *const plug_theme.ThemeSet) void {
+    static_js.body = webStartupJs(gpa, themes) catch ASSET_JS;
     var saved: usize = 0;
     for ([_]*StaticAsset{ &static_html, &static_js, &static_css, &static_models }) |a| {
         // The tag folds a hash of the ACTUAL BYTES in beside VERSION rather than using VERSION alone. Both
@@ -1980,29 +1963,27 @@ fn staticModels(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
 // mis-resolve the way a hand-built absolute URL can when a header lies. The host only ever reaches the
 // human-readable `description`, so a bad Host header costs a cosmetic string, never a broken install.
 //
-// Icons are inline SVG rather than PNG files: Chromium accepts `sizes:"any"` SVG for installability, and
-// keeping them here avoids adding two binaries to web/public (each of which is its own build.zig module).
-const PWA_MARK =
-    \\<path d="M16 1c1.6 8.2 6.8 13.4 15 15-8.2 1.6-13.4 6.8-15 15-1.6-8.2-6.8-13.4-15-15C9.2 14.4 14.4 9.2 16 1z" fill="#fff"/>
-;
-const PWA_ICON_SVG =
-    \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="the veil">
-    \\<rect width="32" height="32" rx="7" fill="#8a3ffc"/>
-    \\<g transform="translate(5 5) scale(.6875)">
-++ PWA_MARK ++
-    \\</g>
-    \\</svg>
-;
-// MASKABLE: full-bleed fill (the OS applies its own mask/rounding) with the mark pulled inside the inner
-// 80% safe circle.
-const PWA_ICON_MASKABLE_SVG =
-    \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="the veil">
-    \\<rect width="32" height="32" fill="#8a3ffc"/>
-    \\<g transform="translate(7 7) scale(.5625)">
-++ PWA_MARK ++
-    \\</g>
-    \\</svg>
-;
+// The browser and the installed web app use the exact artwork Desk tints
+// in its title bar. An SVG favicon must contain its own image data.
+const DESK_MARK = @embedFile("garrett-mark.png");
+
+fn garrettMark(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
+    res.header("Content-Type", "image/png");
+    res.header("Cache-Control", "public, max-age=86400");
+    res.body = DESK_MARK;
+}
+
+fn desktopIcon(res: *httpz.Response, maskable: bool) !void {
+    const enc = std.base64.standard.Encoder;
+    const data = enc.encode(try res.arena.alloc(u8, enc.calcSize(DESK_MARK.len)), DESK_MARK);
+    res.header("Content-Type", "image/svg+xml; charset=utf-8");
+    res.header("Cache-Control", "public, max-age=86400");
+    res.body = try std.fmt.allocPrint(res.arena,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Agent Garrett">
+        \\<rect width="100" height="100"/>
+        \\<image {s} href="data:image/png;base64,{s}"/></svg>
+    , .{ if (maskable) "x=\"12\" y=\"12\" width=\"76\" height=\"76\"" else "width=\"100\" height=\"100\"", data });
+}
 
 /// A Host header is attacker-controlled, and it lands inside a JSON string. Keep only what a hostname can
 /// legally contain and bound it; anything else collapses to a neutral label rather than escaping into the
@@ -2028,7 +2009,7 @@ fn pwaManifest(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
         \\"description":"A hive mind you talk to — chat, swarms, and scheduled tasks. Installed from {s}.",
         \\"start_url":"/","scope":"/","display":"standalone","display_override":["window-controls-overlay","standalone","minimal-ui"],
         \\"orientation":"any","background_color":"#1a1b26","theme_color":"#1a1b26","categories":["productivity","developer"],
-        \\"icons":[{{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}},
+        \\"icons":[{{"src":"/garrett.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}},
         \\{{"src":"/icon-maskable.svg","sizes":"any","type":"image/svg+xml","purpose":"maskable"}}]}}
     , .{host});
 }
@@ -2045,14 +2026,14 @@ fn pwaServiceWorker(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
     // unreachable, which is the honest offline state for a client whose whole job is talking to a server.
     // VERSION rides in the cache name, so a new binary orphans the old cache and activate() sweeps it.
     res.body = try std.fmt.allocPrint(res.arena,
-        \\const CACHE = 'veil-shell-{s}';
-        \\const SHELL = ['/', '/app.js', '/styles.css'];
+        \\const CACHE = 'garrett-shell-{s}';
+        \\const SHELL = ['/', '/app.js', '/styles.css', '/garrett-mark.png', '/garrett.svg'];
         \\self.addEventListener('install', (e) => {{
         \\  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()).catch(() => {{}}));
         \\}});
         \\self.addEventListener('activate', (e) => {{
         \\  e.waitUntil(caches.keys()
-        \\    .then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+        \\    .then((ks) => Promise.all(ks.filter((k) => k !== CACHE && /^(veil|garrett)-shell-/.test(k)).map((k) => caches.delete(k))))
         \\    .then(() => self.clients.claim()).catch(() => {{}}));
         \\}});
         \\self.addEventListener('fetch', (e) => {{
@@ -2073,15 +2054,11 @@ fn pwaServiceWorker(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
 }
 
 fn pwaIcon(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
-    res.header("Content-Type", "image/svg+xml; charset=utf-8");
-    res.header("Cache-Control", "public, max-age=86400");
-    res.body = PWA_ICON_SVG;
+    return desktopIcon(res, false);
 }
 
 fn pwaIconMaskable(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
-    res.header("Content-Type", "image/svg+xml; charset=utf-8");
-    res.header("Cache-Control", "public, max-age=86400");
-    res.body = PWA_ICON_MASKABLE_SVG;
+    return desktopIcon(res, true);
 }
 
 test "safeHost: passes real hostnames, neutralizes anything that could break out of the JSON string" {
@@ -2524,7 +2501,7 @@ test "the desktop key is minted for the admin account whatever its password, and
     try std.testing.expect(keys.persisted(got));
 }
 
-test "a data dir another veil serves is refused to a server-only start and offered to a desk start, naming the holder" {
+test "a data dir another copy of Garrett serves is refused to a server-only start and offered to a desk start, naming the holder" {
     // The measured collision (2026-10-14): a desk start on a dir a server-only veil was serving. The second start
     // must not serve. What it does instead depends on what it is: a desk attaches, a server refuses — and either is
     // told the holder's pid, port and bind, which is the whole content of the message the user gets.

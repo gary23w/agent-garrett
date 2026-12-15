@@ -13,6 +13,7 @@ const rl = @import("raylib");
 extern fn rlDrawRenderBatchActive() callconv(.c) void;
 const t = @import("theme.zig");
 const store_mod = @import("store.zig");
+const webapp = @import("webapp.zig");
 const scan = @import("scan.zig");
 const garrett_setup = @import("garrett.zig");
 const poller_mod = @import("poller.zig");
@@ -107,6 +108,70 @@ fn tbFileRect() t.Rect {
 }
 fn tbThemeRect() t.Rect {
     return .{ .x = 158, .y = 5, .width = 146, .height = TITLE_H - 10 };
+}
+
+const WindowButtons = struct {
+    const Button = enum { minimize, maximize, close };
+    const all = std.enums.values(Button);
+    const width = 46;
+    const total_width = width * all.len;
+
+    hot: ?Button = null,
+    held: ?Button = null,
+
+    fn rect(sw: f32, button: Button) t.Rect {
+        const index: f32 = @floatFromInt(@intFromEnum(button));
+        return .{ .x = sw - total_width + index * width, .y = 0, .width = width, .height = TITLE_H };
+    }
+
+    fn hit(sw: f32, mp: t.Vec2) ?Button {
+        for (all) |button| {
+            if (rl.checkCollisionPointRec(mp, rect(sw, button))) return button;
+        }
+        return null;
+    }
+
+    // Only a release over the original button activates it. Dragging across a
+    // neighbour or out of the window must not light up or fire another action.
+    fn update(self: *WindowButtons, over: ?Button, pressed: bool, down: bool) ?Button {
+        if (pressed) self.held = over;
+        self.hot = if (down and self.held != over) null else over;
+        if (down) return null;
+        defer self.held = null;
+        return if (self.held == over) over else null;
+    }
+};
+
+test "title bar buttons share edges and stay flush with the corner" {
+    for ([_]f32{ 760, 1221, 1920 }) |sw| {
+        const left = sw - WindowButtons.total_width;
+        try std.testing.expect(WindowButtons.hit(sw, .{ .x = left - 1, .y = 0 }) == null);
+        try std.testing.expect(WindowButtons.hit(sw, .{ .x = sw - 1, .y = TITLE_H }) == null);
+        for (WindowButtons.all, 0..) |button, i| {
+            const x = left + @as(f32, @floatFromInt(i * WindowButtons.width));
+            try std.testing.expect(WindowButtons.hit(sw, .{ .x = x, .y = 0 }) == button);
+            try std.testing.expect(WindowButtons.hit(sw, .{ .x = x + WindowButtons.width - 1, .y = TITLE_H - 1 }) == button);
+        }
+    }
+}
+
+test "title bar hover follows the pointer and only a matching release clicks" {
+    var buttons = WindowButtons{};
+    for (WindowButtons.all) |button| {
+        try std.testing.expect(buttons.update(button, false, false) == null);
+        try std.testing.expect(buttons.hot == button and buttons.held == null);
+        try std.testing.expect(buttons.update(button, true, true) == null);
+        try std.testing.expect(buttons.hot == button and buttons.held == button);
+        try std.testing.expect(buttons.update(button, false, false) == button);
+        try std.testing.expect(buttons.update(button, false, false) == null);
+    }
+    _ = buttons.update(.maximize, true, true);
+    try std.testing.expect(buttons.update(.close, false, true) == null);
+    try std.testing.expect(buttons.hot == null);
+    try std.testing.expect(buttons.update(.close, false, false) == null);
+    _ = buttons.update(.close, true, true);
+    try std.testing.expect(buttons.update(null, false, false) == null);
+    try std.testing.expect(buttons.hot == null and buttons.held == null);
 }
 
 const InnerTab = enum { console, details, files };
@@ -214,10 +279,14 @@ const Ui = struct {
     s_url: Field = .{},
     s_ckey: Field = .{},
     s_garrett: Field = .{}, // transient dashboard key, never persisted in desktop settings
+    web_page: enum { logins, registration, connection } = .logins,
+    web_email: Field = .{},
+    web_password: Field = .{},
+    web_confirm: ?webapp.Login = null,
+    web_allow_confirm: bool = false,
+    web_refresh: bool = true,
+    settings_grab: f32 = 0,
     s_cfacct: Field = .{}, // Cloudflare account id (chat BYOK, when the provider needs one)
-    s_tunhost: Field = .{}, // Cloudflare tunnel: the hostname on one of the user's domains ("use my domain")
-    tun_domain: bool = false, // the "use my domain" toggle (seeded once from the server's remembered choice)
-    tun_seeded: bool = false,
     s_tkey: Field = .{}, // MODEL TRIO: thinking-role api key entry (non-unified panel)
     s_pkey: Field = .{}, // MODEL TRIO: prompting-role api key entry (non-unified panel)
     s_seeded: bool = false, // provider fields copied from the store once (after the chat thread loads)
@@ -284,6 +353,7 @@ const Ui = struct {
     // edit mode: non-empty = the builder form is EDITING this existing task (save → POST /sched/:id)
     sc_edit_id: [64]u8 = [_]u8{0} ** 64,
     sc_edit_id_len: u8 = 0,
+    sc_original: SchedTiming = .{},
     // micro-console (below the swarm activity): dual-tab shell
     con_tab: u8 = 0, // 0 = You, 1 = Veil (the AI's tab)
     con_input: Field = .{},
@@ -313,14 +383,11 @@ const Ui = struct {
     // deploy dropdowns
     open_dd: DdKind = .none,
     gm_open: bool = false, // Settings > Models: the model list is open
-    sen_mode: u8 = 0, // Settings > Agent > Sentinel: the chosen garrett_setup.sentinel_modes row (0 = pause)
-    sen_consent: bool = false, // the Sentinel consent box; cleared after each "Protect this computer"
-    sen_gen: u32 = 0, // the last Sentinel outcome this screen has shown
-    sen_seen_at: f64 = 0, // when it first showed it (rl.getTime), for the time the command has left
-    sl_consent: bool = false, // Settings > Agent > the sentinel on this computer: its consent box; cleared on "Turn on"
+    sentinel: SentinelPanel = .{},
     dd_rect: t.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     dd_scroll: f32 = 0, // scroll offset (rows) for a long dropdown list
     // window chrome
+    win_buttons: WindowButtons = .{},
     dragging: bool = false,
     drag_grab_x: f32 = 0, // mouse-in-window offset captured at drag start (absolute-tracking, not delta)
     drag_grab_y: f32 = 0,
@@ -348,7 +415,7 @@ const Ui = struct {
     log_follow: bool = true,
     details_scroll: f32 = 0, // swarm Details tab: the goal + config + blueprint can outgrow the panel
 
-    const Focus = enum { none, chat, d_name, d_key, d_cfacct, d_goal, d_gateway, d_lineage, c_input, c_rename, s_model, s_url, s_ckey, s_garrett, s_cfacct, s_tunhost, s_tkey, s_pkey, s_host, s_port, con_input, sc_name, sc_prompt, sc_details, sc_base, sc_model, sc_key };
+    const Focus = enum { none, chat, d_name, d_key, d_cfacct, d_goal, d_gateway, d_lineage, c_input, c_rename, s_model, s_url, s_ckey, s_garrett, web_email, web_password, s_cfacct, s_tkey, s_pkey, s_host, s_port, con_input, sc_name, sc_prompt, sc_details, sc_base, sc_model, sc_key };
     // Per chat-table horizontal-scroll offset (px), keyed by a content hash so it survives vertical scroll +
     // stream-settle. A tiny FIFO (see tblScrollOff): a new table evicts the oldest.
     const TblHScroll = struct { id: u64 = 0, off: f32 = 0 };
@@ -734,7 +801,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         // With the narrator on, each focus move SPEAKS the control ("dyslexia mode: OFF. button") —
         // the app is operable and audible without sight or mouse.
         {
-            const tab_k = rl.isKeyPressed(.tab) and ui.focus != .con_input; // at the terminal prompt Tab completes a path
+            const tab_k = rl.isKeyPressed(.tab) and ui.focus != .con_input and ui.focus != .web_email and ui.focus != .web_password;
             const kshift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
             const no_field = ui.focus == .none;
             t.kbFrame(tab_k and !kshift, tab_k and kshift, no_field and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter) or rl.isKeyPressed(.space)));
@@ -814,7 +881,10 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
                                 store.chat_loop_afk = false;
                             } else if (std.mem.startsWith(u8, cmd, "tab ")) {
                                 const tn = std.mem.trim(u8, cmd[4..], " \r\n\t");
-                                if (std.mem.eql(u8, tn, "deploy")) {
+                                if (std.mem.eql(u8, tn, "webapp") or std.mem.eql(u8, tn, "app")) {
+                                    setTab(.settings);
+                                    selectSettingsPage(app_page);
+                                } else if (std.mem.eql(u8, tn, "deploy")) {
                                     gotoDeploy(); // deploy is the Swarm tab's inner form now — "tab deploy" still lands there
                                 } else {
                                     const tv: ?Tab =
@@ -845,7 +915,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
                                 setField(&ui.con_input, cmd[8..]);
                             } else if (std.mem.startsWith(u8, cmd, "settings page ")) {
                                 const page = std.fmt.parseInt(usize, cmd[14..], 10) catch 0;
-                                ui.settings_page = @min(page, 4);
+                                selectSettingsPage(@min(page, app_page));
                                 ui.settings_scroll = 0;
                                 ui.settings_h = 0;
                             } else if (std.mem.startsWith(u8, cmd, "right ")) {
@@ -936,16 +1006,24 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         // crashing — it was waiting on a present nobody was going to service. Checked every frame rather
         // than latched on an event, because occlusion and display sleep leave the same state and there is
         // no restore message to hook.
+        // A title bar click can minimize this frame. Check again before drawing.
+        if (!ui.hidden and !rl.isWindowMinimized()) {
+            watchdog.mark(.input);
+            handleWindowChrome();
+        }
         if (ui.hidden or rl.isWindowMinimized()) {
+            ui.win_buttons = .{};
             rl.pollInputEvents();
             watchdog.frameDone();
             nap.ms(HIDDEN_SLEEP_MS); // NOT io.sleep: the UI thread must never park on the runtime (nap.zig)
             continue;
         }
-        watchdog.mark(.input);
-        handleWindowChrome();
         // Locked until the Agent Garrett sign-in: no page is drawn, and the keyboard reaches the sign-in field only.
         const locked = appLocked(&store);
+        if (locked and inAppSettings() and !ui.web_refresh) {
+            resetWebForm();
+            ui.web_refresh = true;
+        }
         if (locked and ui.focus != .s_garrett) ui.focus = .none;
         handleKeys(&store);
         applyCfConnectedDefault(&store);
@@ -1112,12 +1190,25 @@ fn drawLogOverlay() void {
 fn handleWindowChrome() void {
     const mp = rl.getMousePosition();
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
+    const pressed = rl.isMouseButtonPressed(.left);
+    const down = rl.isMouseButtonDown(.left);
+    // The last mouse position can remain inside a button after the cursor leaves the window.
+    const over = if (rl.isCursorOnScreen()) WindowButtons.hit(sw, mp) else null;
+    if (!rl.isWindowFocused()) ui.win_buttons.held = null;
+    if (ui.win_buttons.update(over, pressed, down)) |button| {
+        switch (button) {
+            .minimize => rl.minimizeWindow(),
+            .maximize => toggleMaximize(),
+            .close => ui.hide_req = true, // use the same tray policy as Alt+F4
+        }
+        return;
+    }
     // resize grip (bottom-right 18px)
     const grip = t.Rect{ .x = sw - 18, .y = @as(f32, @floatFromInt(rl.getScreenHeight())) - 18, .width = 18, .height = 18 };
     if (rl.checkCollisionPointRec(mp, grip) or ui.resizing) t.wantCursor(.resize_nwse);
-    if (rl.isMouseButtonPressed(.left) and rl.checkCollisionPointRec(mp, grip)) ui.resizing = true;
+    if (pressed and rl.checkCollisionPointRec(mp, grip)) ui.resizing = true;
     if (ui.resizing) {
-        if (rl.isMouseButtonDown(.left)) {
+        if (down) {
             const d = rl.getMouseDelta();
             const nw = @max(760, rl.getScreenWidth() + @as(i32, @intFromFloat(d.x)));
             const nh = @max(520, rl.getScreenHeight() + @as(i32, @intFromFloat(d.y)));
@@ -1129,8 +1220,8 @@ fn handleWindowChrome() void {
     // rects drawTitlebar renders, so the drag zone stays in sync with the pixels)
     const over_file = rl.checkCollisionPointRec(mp, tbFileRect());
     const over_theme = rl.checkCollisionPointRec(mp, tbThemeRect());
-    const in_title = mp.y >= 0 and mp.y < TITLE_H and mp.x < sw - 142 and !(over_file or over_theme);
-    if (rl.isMouseButtonPressed(.left) and in_title and !ui.resizing) {
+    const in_title = mp.y >= 0 and mp.y < TITLE_H and mp.x < sw - WindowButtons.total_width and !(over_file or over_theme);
+    if (pressed and in_title and !ui.resizing) {
         ui.dragging = true;
         ui.win_max = false; // dragging undocks a fullscreen window
         const g = rl.getMousePosition(); // remember WHERE on the title bar we grabbed
@@ -1138,7 +1229,7 @@ fn handleWindowChrome() void {
         ui.drag_grab_y = g.y;
     }
     if (ui.dragging) {
-        if (rl.isMouseButtonDown(.left)) {
+        if (down) {
             // Absolute tracking: keep the grabbed point under the cursor. getMouseDelta() is window-relative,
             // and moving the window shifts the mouse's window coords, corrupting the delta into a jitter loop.
             // screen_mouse = windowPos + mousePos; new = screen_mouse - grab.
@@ -1174,7 +1265,6 @@ fn toggleMaximize() void {
 fn drawTitlebar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, 0, @intFromFloat(sw), TITLE_H, t.bg_dark);
-    t.hline(0, TITLE_H - 1, @intFromFloat(sw), t.border);
     // mark + wordmark
     t.drawMark(18, TITLE_H / 2, 9, false);
     t.text(t.z("Garrett", .{}), 32, (TITLE_H - 15) / 2, 15, t.fg);
@@ -1202,7 +1292,7 @@ fn drawTitlebar(store: *Store) void {
         store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
     }
 
-    // right: server status + minimize + maximize/restore + close  (3 buttons = 138px flush-right)
+    // right: server status + minimize + maximize/restore + close
     store.lock();
     const online = store.server_online;
     const minds = store.fleet_minds;
@@ -1224,7 +1314,7 @@ fn drawTitlebar(store: *Store) void {
     const label = if (poll_silent) |txt| t.zs(txt) else if (online) t.z("online   {d} minds", .{minds}) else t.z("server down", .{});
     const label_c = if (poll_silent != null) t.orange else if (online) t.green else t.red;
     const lw = t.measure(label, 12);
-    const lx = sw - @as(f32, @floatFromInt(lw)) - 154;
+    const lx = sw - WindowButtons.total_width - t.PAD - @as(f32, @floatFromInt(lw));
     t.statusDot(@intFromFloat(lx - 11), TITLE_H / 2, label_c);
     t.text(label, @intFromFloat(lx), (TITLE_H - 12) / 2, 12, label_c);
     // The Cloudflare mark: an orange dot and who you are, to the left of the server status, while
@@ -1237,15 +1327,16 @@ fn drawTitlebar(store: *Store) void {
         t.textClip(who, @intFromFloat(cx), (TITLE_H - 12) / 2, 12, t.fg_dim, @intFromFloat(max_w));
     }
 
-    const minb = t.Rect{ .x = sw - 138, .y = 0, .width = 46, .height = TITLE_H };
-    const maxb = t.Rect{ .x = sw - 92, .y = 0, .width = 46, .height = TITLE_H };
-    const clsb = t.Rect{ .x = sw - 46, .y = 0, .width = 46, .height = TITLE_H };
-    if (t.winButton(minb, t.z("_", .{}), false)) rl.minimizeWindow();
-    // "[]" = go fullscreen; "><" = shrink back to the previous size (glyphs are ASCII — foldAscii drops Unicode).
-    if (t.winButton(maxb, if (ui.win_max) t.z("><", .{}) else t.z("[]", .{}), false)) toggleMaximize();
-    // The X now HIDES the desk to the tray and leaves the server running; quitting is File>Quit or
-    // tray>Quit. Flag it for the loop head rather than hiding inline — this runs inside beginDrawing.
-    if (t.winButton(clsb, t.z("x", .{}), true)) ui.hide_req = true;
+    for (WindowButtons.all) |button| {
+        const hot = ui.win_buttons.hot == button;
+        t.winButton(WindowButtons.rect(sw, button), switch (button) {
+            .minimize => .minimize,
+            .maximize => if (ui.win_max) .restore else .maximize,
+            .close => .close,
+        }, if (!hot) .idle else if (ui.win_buttons.held == button) .pressed else .hover);
+    }
+    // Keep the divider continuous under the full-height button hit areas.
+    t.hline(0, TITLE_H - 1, @intFromFloat(sw), t.border);
 }
 
 fn drawFileMenu(store: *Store) void {
@@ -1742,8 +1833,7 @@ fn pumpTray(store: *Store, tray: *tray_mod.Tray, gpa: std.mem.Allocator) void {
             .none => break,
             .open_settings => {
                 showDesk();
-                ui.tab = .settings;
-                ui.focus = .none;
+                setTab(.settings);
             },
             .toggle_notifications => {
                 store.lock();
@@ -1761,7 +1851,7 @@ fn pumpTray(store: *Store, tray: *tray_mod.Tray, gpa: std.mem.Allocator) void {
 
     if (!notify_on) return;
     var k: usize = 0;
-    while (k < send_n) : (k += 1) tray.notify(gpa, to_send[k].titleStr(), to_send[k].bodyStr(), to_send[k].accent);
+    while (k < send_n) : (k += 1) tray.notify(gpa, garrett_setup.product, "Open the app to review an update.", to_send[k].accent);
 }
 
 // -------------------------------------------------------------------------------- input
@@ -1773,6 +1863,10 @@ fn pumpTray(store: *Store, tray: *tray_mod.Tray, gpa: std.mem.Allocator) void {
 /// the switch, that keypress also queued a character; swallow it so "2" doesn't type a literal '2' into the
 /// input it just focused.
 fn setTab(tabv: Tab) void {
+    if (inAppSettings() and tabv != .settings) {
+        resetWebForm();
+        ui.web_refresh = true;
+    }
     ui.tab = tabv;
     ui.open_dd = .none;
     ui.focus = if (tabv == .chat) .c_input else .none;
@@ -1796,7 +1890,7 @@ fn handleKeys(store: *Store) void {
         if (rl.isKeyPressed(.two)) setTab(.chat);
         if (rl.isKeyPressed(.three)) setTab(.scheduled);
         if (rl.isKeyPressed(.four)) setTab(.swarm);
-        if (rl.isKeyPressed(.six)) setTab(.settings);
+        if (rl.isKeyPressed(.five) or rl.isKeyPressed(.six)) setTab(.settings);
         if (rl.isKeyPressed(.seven)) gotoDeploy(); // deploy lives inside Swarm now
     }
     // Keyboard copy — ONE priority chain, NOT gated on focus (the Chat tab force-focuses the prompt input and
@@ -1817,7 +1911,7 @@ fn handleKeys(store: *Store) void {
             }
         }
         if (rl.isMouseButtonPressed(.left)) ui.conv_selected = false; // any click drops the select-all
-        if (ctrl and rl.isKeyPressed(.c)) {
+        if (ctrl and rl.isKeyPressed(.c) and ui.focus != .web_password) {
             const field_sel: ?[2]usize = if (focusedField()) |f| f.selRange() else null;
             if (field_sel) |rg| {
                 const f = focusedField().?;
@@ -1853,6 +1947,26 @@ fn handleKeys(store: *Store) void {
         }
     }
     if (focusedField()) |f| editField(store, f);
+    if (inAppSettings()) {
+        if (rl.isKeyPressed(.escape)) resetWebForm();
+        if (ui.focus == .web_email or ui.focus == .web_password) {
+            const reverse = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
+            if (rl.isKeyPressed(.tab)) {
+                if (ui.focus == .web_email and !reverse) {
+                    ui.focus = .web_password;
+                    store.pushNarr("Password, 8 to 200 characters.");
+                } else if (ui.focus == .web_password and reverse) {
+                    ui.focus = .web_email;
+                    store.pushNarr("Email.");
+                } else ui.focus = .none;
+            } else if (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter)) {
+                if (ui.focus == .web_email) {
+                    ui.focus = .web_password;
+                    store.pushNarr("Password, 8 to 200 characters.");
+                } else createWebLogin(store);
+            }
+        }
+    }
     if (rl.isKeyPressed(.escape) and ui.focus == .con_input and (ui.con_input.len > 0 or ui.con_sel_on)) {
         // in the terminal, Escape reverts the line being typed (and drops a selection) — PSReadLine's
         // RevertLine — and keeps the keyboard; an empty line's Escape leaves the terminal as before
@@ -1883,8 +1997,9 @@ fn focusedField() ?*Ui.Field {
         .s_url => &ui.s_url,
         .s_ckey => &ui.s_ckey,
         .s_garrett => &ui.s_garrett,
+        .web_email => &ui.web_email,
+        .web_password => &ui.web_password,
         .s_cfacct => &ui.s_cfacct,
-        .s_tunhost => &ui.s_tunhost,
         .s_tkey => &ui.s_tkey,
         .s_pkey => &ui.s_pkey,
         .s_host => &ui.s_host,
@@ -1933,7 +2048,7 @@ fn editField(store: *Store, f: *Ui.Field) void {
         f.sel = 0;
         f.cur = f.len;
     }
-    if (ctrl and rl.isKeyPressed(.x)) { // cut the selection
+    if (ctrl and rl.isKeyPressed(.x) and ui.focus != .web_password) { // cut the selection
         if (f.selRange()) |rg| {
             copyToClipboard(f.buf[rg[0]..rg[1]]);
             markCopied();
@@ -2000,23 +2115,307 @@ fn drawTabbar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, TITLE_H, @intFromFloat(sw), TAB_H, t.bg_dark);
     t.hline(0, TITLE_H + TAB_H - 1, @intFromFloat(sw), t.border);
-    const labels = [_][:0]const u8{ t.z("Dashboard", .{}), t.z("Chat", .{}), t.z("Tasks", .{}), t.z("Swarm", .{}), t.z("Settings", .{}) };
+    const labels = [_][:0]const u8{ "Dashboard", "Chat", "Tasks", "Swarm", "Settings" };
     const tabs = [_]Tab{ .dashboard, .chat, .scheduled, .swarm, .settings };
+    var widths: [labels.len]f32 = undefined;
+    for (labels, 0..) |label, i| widths[i] = t.tabW(label);
+    t.fitTabs(&widths, 6, sw - 2 * t.PAD);
     var x: f32 = t.PAD;
-    for (labels, tabs) |lb, tabv| {
-        const w = t.tabW(lb);
+    for (labels, tabs, widths) |lb, tabv, w| {
         const r = t.Rect{ .x = x, .y = TITLE_H + 5, .width = w, .height = TAB_H - 10 };
         if (t.tab(r, lb, ui.tab == tabv)) setTab(tabv);
         x += w + 6;
     }
     // At the right end: the web chat, opened in the user's browser. Shown only where it fits beside the tabs.
-    const web = t.z("Web chat", .{});
+    const web = t.z("Hosted chat", .{});
     const ww = t.tabW(web);
     const wx = sw - t.PAD - ww;
     if (wx >= x + 12) {
         if (t.buttonGhost(.{ .x = wx, .y = TITLE_H + 5, .width = ww, .height = TAB_H - 10 }, web, t.blue, true))
             store.pushCmd(store_mod.mkCmd(.open_url, "", web_chat_url));
     }
+}
+
+// -------------------------------------------------------------------------------- Settings > App
+
+const app_page = 6;
+const web_rows = 6;
+
+fn inAppSettings() bool {
+    return ui.tab == .settings and ui.settings_page == app_page;
+}
+
+fn selectSettingsPage(page: usize) void {
+    if (ui.settings_page == app_page and page != app_page) resetWebForm();
+    if (page == app_page and ui.settings_page != app_page) ui.web_refresh = true;
+    ui.settings_page = page;
+    ui.settings_scroll = 0;
+    ui.settings_drag = false;
+    ui.settings_h = 0;
+    ui.open_dd = .none;
+    ui.focus = .none;
+}
+
+test "leaving App settings discards the password and pending access changes" {
+    const saved = ui.settings_page;
+    defer selectSettingsPage(saved);
+    selectSettingsPage(app_page);
+    setField(&ui.web_password, "temporary");
+    ui.web_allow_confirm = true;
+    ui.web_confirm = .{};
+    selectSettingsPage(0);
+    try std.testing.expect(ui.web_confirm == null and !ui.web_allow_confirm);
+    try std.testing.expectEqual(@as(usize, 0), ui.web_password.len);
+    for (ui.web_password.buf) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
+fn resetWebForm() void {
+    std.crypto.secureZero(u8, &ui.web_password.buf);
+    ui.web_password.clear();
+    ui.web_email.clear();
+    ui.web_confirm = null;
+    ui.web_allow_confirm = false;
+    ui.settings_scroll = 0;
+    ui.settings_drag = false;
+    ui.focus = .none;
+}
+
+fn requestWeb(store: *Store, action: webapp.Action, page: usize, email: []const u8, password: []const u8) bool {
+    if (!store.pushWeb(action, page, web_rows, email, password)) {
+        store.pushNotif("App", "Could not queue the request. Check the local connection and try again.", 2);
+        return false;
+    }
+    ui.web_confirm = null;
+    ui.web_allow_confirm = false;
+    ui.settings_scroll = 0;
+    ui.settings_drag = false;
+    return true;
+}
+
+fn createWebLogin(store: *Store) void {
+    const email = std.mem.trim(u8, ui.web_email.str(), " ");
+    const password = ui.web_password.str();
+    const at = std.mem.indexOfScalar(u8, email, '@') orelse 0;
+    if (at == 0 or email.len > 254 or std.mem.indexOfScalar(u8, email[at..], '.') == null or
+        std.mem.indexOfAny(u8, email, " \"\\") != null or std.mem.lastIndexOfScalar(u8, email, '@') != at)
+    {
+        store.pushNotif("Check the email", "Enter a complete email address.", 2);
+        ui.focus = .web_email;
+        return;
+    }
+    if (password.len < 8 or password.len > 200) {
+        store.pushNotif("Check the password", "Use 8 to 200 bytes for the password.", 2);
+        ui.focus = .web_password;
+        return;
+    }
+    if (requestWeb(store, .create, 0, email, password)) {
+        std.crypto.secureZero(u8, &ui.web_password.buf);
+        ui.web_password.clear();
+        ui.focus = .none;
+    }
+}
+
+fn appAction(row: *AccountButtons, label: [:0]const u8, color: t.Color, enabled: bool, style: t.BtnStyle) bool {
+    return t.buttonEx(row.next(t.btnW(label, t.BTN_MD)), label, color, enabled, style);
+}
+
+fn appHeading(title: [:0]const u8, x: f32, y: f32, w: f32) f32 {
+    t.textClip(title, @intFromFloat(x), @intFromFloat(y), 16, t.fg, @intFromFloat(w));
+    return y + t.textH(16) + 8;
+}
+
+fn drawWebLogins(store: *Store, state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
+    const ready = !state.busy;
+    if (ui.web_confirm) |user| {
+        const label: [:0]const u8 = if (user.banned) "Restore access" else "Suspend access";
+        var y = appHeading(label, x, top, w);
+        y += textWrapped(user.address(), x, y, 14, t.fg, w) + 8;
+        y += textWrapped(if (user.banned) "This person can sign in again. Paused swarms stay paused." else "This signs the person out and pauses their active swarms. You can restore access later.", x, y, 13, t.fg_dim, w) + t.GAP;
+        var buttons = AccountButtons{ .x = x, .y = y, .width = w };
+        if (appAction(&buttons, label, if (user.banned) t.green else t.red, ready, .solid))
+            _ = requestWeb(store, if (user.banned) .restore_login else .suspend_login, state.page, user.address(), "");
+        if (appAction(&buttons, "Cancel", t.fg_dim, ready, .tonal)) ui.web_confirm = null;
+        return buttons.y + t.BTN_MD;
+    }
+
+    const add = "New login";
+    const add_w = t.btnW(add, t.BTN_MD);
+    const count = t.z("{d} login{s}", .{ state.total, if (state.total == 1) "" else "s" });
+    const separate = w < add_w + t.GAP + @as(f32, @floatFromInt(t.measure(count, 16)));
+    _ = appHeading(count, x, top + (t.BTN_MD - t.textH(16)) / 2, w);
+    var y = top + (if (separate) t.BTN_MD else 0);
+    if (t.buttonSolid(.{ .x = if (separate) x else x + w - add_w, .y = y, .width = add_w, .height = t.BTN_MD }, add, t.blue, ready)) {
+        resetWebForm();
+        ui.web_page = .registration;
+        ui.focus = .web_email;
+        store.pushNarr("New login. Enter an email and press Tab for the password.");
+    }
+    y += t.BTN_MD + 8;
+    y += textWrapped("Each person signs in with their own email and password. Chats and files stay separate.", x, y, 13, t.fg_dim, w) + 16;
+
+    const action_w = @max(t.btnW("Suspend", t.BTN_SM), t.btnW("Restore", t.BTN_SM));
+    const role_w = t.tabW("Administrator");
+    const access_w = t.tabW("Suspended");
+    const email_w = w - role_w - access_w - action_w;
+    const stacked = email_w < 200 * t.uiScale();
+    const role_x = x + email_w;
+    const access_x = role_x + role_w;
+    if (!stacked) {
+        flabel(x, y, "EMAIL");
+        flabel(role_x, y, "ROLE");
+        flabel(access_x, y, "ACCESS");
+        y += t.textH(12) + 8;
+    }
+    for (state.rows[0..state.count]) |*user| {
+        t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+        y += 9;
+        const width = if (stacked) w else email_w - t.GAP;
+        const email_h = textWrapped(user.address(), x, y + (if (stacked) @as(f32, 0) else 4), 13, t.fg, width);
+        const role: [:0]const u8 = if (user.admin) "Administrator" else "Member";
+        const access: [:0]const u8 = if (user.banned) "Suspended" else "Enabled";
+        const tint = if (user.banned) t.orange else t.fg_dim;
+        var action_y = y;
+        if (stacked) {
+            const detail = t.z("{s}  /  {s}", .{ role, access });
+            const below = !user.admin and w < action_w + t.GAP + @as(f32, @floatFromInt(t.measure(detail, 12)));
+            action_y = y + email_h + 4;
+            t.textClip(detail, @intFromFloat(x), @intFromFloat(action_y + 4), 12, tint, @intFromFloat(w));
+            if (below) action_y += t.textH(12) + t.GAP;
+        } else {
+            t.text(role, @intFromFloat(role_x), @intFromFloat(y + 4), 13, t.fg_dim);
+            t.text(access, @intFromFloat(access_x), @intFromFloat(y + 4), 13, tint);
+        }
+        if (!user.admin and t.button(.{ .x = x + w - action_w, .y = action_y, .width = action_w, .height = t.BTN_SM }, if (user.banned) "Restore" else "Suspend", if (user.banned) t.green else t.orange, ready)) {
+            ui.web_confirm = user.*;
+            ui.settings_scroll = 0;
+            store.pushNarr(user.address());
+            t.kbCancel();
+        }
+        y = @max(y + email_h + 4, action_y + t.BTN_SM) + 9;
+    }
+    t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+    y += t.GAP;
+    if (state.total > web_rows) {
+        y = helpPara(t.z("Page {d} of {d}", .{ state.page + 1, (state.total + web_rows - 1) / web_rows }), x, y, w) + 6;
+        var pages = AccountButtons{ .x = x, .y = y, .width = w };
+        if (appAction(&pages, "Previous", t.blue, ready and state.page > 0, .tonal)) _ = requestWeb(store, .read, state.page -| 1, "", "");
+        if (appAction(&pages, "Next", t.blue, ready and (state.page + 1) * web_rows < state.total, .tonal)) _ = requestWeb(store, .read, state.page + 1, "", "");
+        y = pages.y + t.BTN_MD + t.GAP;
+    }
+    return helpPara("If Desk generated your administrator password, look for admin-password.txt in the local data folder.", x, y, w);
+}
+
+fn drawWebRegistration(store: *Store, state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
+    const ready = !state.busy;
+    var y = appHeading("Create a login", x, top, w);
+    y += textWrapped("Give one person access to chat. Share their login privately. Desk won't send an email.", x, y, 13, t.fg_dim, w) + t.GAP;
+    const stacked = w < 510 * t.uiScale();
+    const fw = if (stacked) w else (w - t.GAP) / 2;
+    const label_h = t.textH(13) + 6;
+    const px = if (stacked) x else x + fw + t.GAP;
+    const py = if (stacked) y + label_h + t.FIELD_H + t.GAP else y;
+    t.text("Email", @intFromFloat(x), @intFromFloat(y), 13, t.fg);
+    t.text("Password", @intFromFloat(px), @intFromFloat(py), 13, t.fg);
+    textField(.{ .x = x, .y = y + label_h, .width = fw, .height = t.FIELD_H }, &ui.web_email, ui.focus == .web_email, "name@example.com", .web_email);
+    textField(.{ .x = px, .y = py + label_h, .width = fw, .height = t.FIELD_H }, &ui.web_password, ui.focus == .web_password, "8 to 200 characters", .web_password);
+    var actions = AccountButtons{ .x = x, .y = py + label_h + t.FIELD_H + t.GAP, .width = w };
+    if (appAction(&actions, "Create login", t.green, ready, .solid)) createWebLogin(store);
+    if (appAction(&actions, "Clear", t.fg_dim, ready, .tonal)) resetWebForm();
+    y = actions.y + t.BTN_MD + 22;
+    t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+    y = appHeading("Self-registration", x, y + 18, w);
+    if (state.managed) return y + textWrapped("The host has enabled self-registration. Change NL_OPEN_REGISTRATION on the host to manage it here.", x, y, 13, t.fg_dim, w);
+    y += textWrapped(if (state.registration) "Open on this computer until you close registration or restart the app. Closing registration keeps existing logins." else "Closed. Only administrators can create logins. You can temporarily let people register from this computer.", x, y, 13, t.fg_dim, w) + t.GAP;
+    if (ui.web_allow_confirm and !state.registration)
+        y += textWrapped("Anyone on this computer can create a login and use the host's AI allowance until registration closes. Existing logins keep access.", x, y, 13, t.fg, w) + t.GAP;
+    var access = AccountButtons{ .x = x, .y = y, .width = w };
+    if (state.registration) {
+        if (appAction(&access, "Close registration", t.orange, ready, .tonal)) _ = requestWeb(store, .close, 0, "", "");
+    } else if (ui.web_allow_confirm) {
+        if (appAction(&access, "Allow registration", t.green, ready, .solid)) _ = requestWeb(store, .allow, 0, "", "");
+        if (appAction(&access, "Cancel", t.fg_dim, true, .tonal)) ui.web_allow_confirm = false;
+    } else if (appAction(&access, "Open registration", t.blue, ready, .tonal)) {
+        ui.web_allow_confirm = true;
+        ui.focus = .none;
+        t.kbCancel();
+    }
+    return access.y + t.BTN_MD;
+}
+
+fn drawWebConnection(state: *const webapp.State, x: f32, top: f32, w: f32) f32 {
+    var y = appHeading("Chat host", x, top, w);
+    y += textWrapped("Keep Desk running while people use the browser. The host provides the model. Each person can choose their own theme.", x, y, 13, t.fg_dim, w) + 16;
+    const hosted = state.model_len != 0;
+    const labels = [_][:0]const u8{ "Agent Garrett", "Chat model", "Registration" };
+    const details = [_][]const u8{
+        if (!hosted) "Managed by server" else if (state.host_connected) "Signed in on this computer" else "Sign in from Settings > Agent",
+        if (hosted) state.model[0..state.model_len] else "Server default",
+        if (state.managed) "Managed by server" else if (state.registration) "Open on this computer" else "Administrator only",
+    };
+    const inset = t.tabW("Agent Garrett") + t.GAP;
+    const stacked = w - inset < 240 * t.uiScale();
+    for (labels, details) |name, value| {
+        t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+        y += 12;
+        t.text(name, @intFromFloat(x), @intFromFloat(y), 13, t.fg_dim);
+        if (stacked) y += t.textH(13) + 5;
+        const dx = if (stacked) 0 else inset;
+        y += textWrapped(value, x + dx, y, 13, t.fg, w - dx) + 10;
+    }
+    return y;
+}
+
+fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
+    store.lock();
+    const state = store.web;
+    const local = @import("netcli.zig").localHost(store.settings.hostStr());
+    const port = store.settings.port;
+    const online = store.server_online;
+    store.unlock();
+    if (!local) return top + textWrapped("Choose this computer in Settings > Connection to manage app logins.", x, top, 13, t.fg_dim, w);
+    const changed = state.port != port;
+    const refresh = !state.busy and (ui.web_refresh or changed);
+    if (refresh) ui.web_refresh = !requestWeb(store, .read, 0, "", "");
+    const ready = state.ready and !changed and !refresh and !ui.web_refresh;
+    const open_w = t.btnW("Open app", t.BTN_MD);
+    const action_w = open_w + t.GAP + t.btnW("Refresh", t.BTN_MD);
+    const stacked = w < action_w + t.tabW("http://127.0.0.1:65535/");
+    var y = appHeading("Browser chat", x, top, w);
+    const address = t.z("http://127.0.0.1:{d}/", .{port});
+    y += textWrapped(address, x, y, 13, t.fg_dim, w) + t.GAP;
+    var actions = AccountButtons{ .x = if (stacked) x else x + w - action_w, .y = if (stacked) y else top, .width = if (stacked) w else action_w };
+    if (appAction(&actions, "Open app", t.blue, online or ready, .solid)) store.pushCmd(store_mod.mkCmd(.web_open, "", ""));
+    if (appAction(&actions, "Refresh", t.fg_dim, !state.busy and !refresh, .tonal)) _ = requestWeb(store, .read, if (changed) 0 else state.page, "", "");
+    y = @max(y, actions.y + t.BTN_MD + t.GAP);
+    if (ready and state.model_len != 0) {
+        y += textWrapped(if (state.host_connected) "Agent Garrett is connected. Chat uses the host's AI allowance and credits." else "Sign in to Agent Garrett on the host to enable chat for everyone.", x, y, 13, if (state.host_connected) t.fg else t.orange, w) + t.GAP;
+    }
+    const labels = [_][:0]const u8{ "Logins", "Registration", "Host" };
+    var nx = x;
+    for (labels, 0..) |label, i| {
+        const width = t.tabW(label) + 6;
+        if (nx > x and nx + width > x + w) {
+            nx = x;
+            y += t.rowH() + 6;
+        }
+        if (t.tab(.{ .x = nx, .y = y, .width = width, .height = t.rowH() }, label, @intFromEnum(ui.web_page) == i) and @intFromEnum(ui.web_page) != i) {
+            resetWebForm();
+            ui.web_page = @enumFromInt(i);
+            t.kbCancel();
+        }
+        nx += width + 6;
+    }
+    y += t.rowH() + 10;
+    t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(w), t.border);
+    y += 16;
+    const message = if (state.busy or refresh) "Updating..." else state.message;
+    if (message.len > 0) y += textWrapped(message, x, y, 13, if (state.failed) t.orange else t.fg_dim, w) + t.GAP;
+    if (!ready) return y;
+    return switch (ui.web_page) {
+        .logins => drawWebLogins(store, &state, x, y, w),
+        .registration => drawWebRegistration(store, &state, x, y, w),
+        .connection => drawWebConnection(&state, x, y, w),
+    };
 }
 
 // -------------------------------------------------------------------------------- dashboard
@@ -3528,39 +3927,7 @@ fn setChatPaneOpen(store: *Store, left: bool, open: bool) void {
 // and showed no date anywhere, which is exactly the half of "chats do not organize themselves by date" the
 // desk was still guilty of.
 
-// The one OS fact this needs: the machine's UTC offset, so a day boundary is the USER's midnight and not
-// UTC's. Same shape and the same graceful degradation as the server's sched.localOffsetSecs — non-Windows
-// (and any query failure) falls back to UTC, which shifts a tier boundary but never breaks the rail.
-const wintz = if (builtin.os.tag == .windows) struct {
-    const SYSTEMTIME = extern struct { wYear: u16, wMonth: u16, wDayOfWeek: u16, wDay: u16, wHour: u16, wMinute: u16, wSecond: u16, wMilliseconds: u16 };
-    const TIME_ZONE_INFORMATION = extern struct {
-        Bias: i32,
-        StandardName: [32]u16,
-        StandardDate: SYSTEMTIME,
-        StandardBias: i32,
-        DaylightName: [32]u16,
-        DaylightDate: SYSTEMTIME,
-        DaylightBias: i32,
-    };
-    extern "kernel32" fn GetTimeZoneInformation(tzi: *TIME_ZONE_INFORMATION) callconv(.c) u32;
-} else struct {};
-
-/// Local offset from UTC in seconds (local = UTC + offset). Asked of the OS per call so a DST flip mid-uptime
-/// is picked up naturally; the call is once per frame at most and reads a cached OS value.
-fn localOffsetSecs() i64 {
-    if (builtin.os.tag != .windows) return 0;
-    var tzi: wintz.TIME_ZONE_INFORMATION = undefined;
-    const r = wintz.GetTimeZoneInformation(&tzi);
-    // Bias is minutes with UTC = local + Bias, so the local offset is its NEGATION; the active standard/daylight
-    // adjustment rides on top. An invalid answer (0xFFFFFFFF) degrades to UTC rather than guessing.
-    const bias_min: i64 = switch (r) {
-        0 => @as(i64, tzi.Bias),
-        1 => @as(i64, tzi.Bias) + @as(i64, tzi.StandardBias),
-        2 => @as(i64, tzi.Bias) + @as(i64, tzi.DaylightBias),
-        else => return 0,
-    };
-    return -bias_min * 60;
-}
+const localOffsetSecs = @import("host_clock").localOffsetSecs;
 
 const ConvTier = enum(u8) { today, yesterday, week, earlier };
 
@@ -3708,7 +4075,7 @@ const GarrettSnap = struct {
 
 fn drawGarrettOptIn(store: *Store, r: t.Rect, on: bool) bool {
     const g = GarrettSnap.read(store);
-    return t.checkboxEx(r, t.z("Agent Garrett", .{}), on and g.deployed, g.deployed, "Sign in with your dashboard API key in Settings > Agent Garrett first.");
+    return t.checkboxEx(r, t.z("Agent Garrett", .{}), on and g.deployed, g.deployed, "Sign in with your dashboard API key in Settings > Agent first.");
 }
 
 /// Whether the app is closed behind the Agent Garrett sign-in (garrett_setup.gate): the frame then draws
@@ -3720,6 +4087,7 @@ fn appLocked(store: *Store) bool {
 
 /// The whole window while the app is locked: the mark, the name, and the sign-in.
 fn drawSignIn(store: *Store) void {
+    ui.sentinel = .{};
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     const colw: f32 = @min(560, sw - 2 * t.PAD);
     const x = (sw - colw) / 2;
@@ -3814,7 +4182,8 @@ fn garrettModelField(x: f32, y0: f32, w: f32) f32 {
 
 fn drawGarrettModels(x: f32, y0: f32, colw: f32) f32 {
     var y = settingSection(x, y0, colw, "MODEL");
-    y = helpPara("Every chat, task and swarm runs on Agent Garrett's hosted model. Tools still run on this computer.", x, y, colw) + 6;
+    y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
+    y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
     const w = @min(colw, 420);
     const row_h: f32 = 34;
     const anchor = t.Rect{ .x = x, .y = y, .width = w, .height = row_h };
@@ -3853,12 +4222,49 @@ fn membershipOpens(store: *Store, feature: garrett_setup.Feature) bool {
     return garrett_setup.opens(&a, feature);
 }
 
+// Each action, including Refresh, participates in the same row layout.
+const AccountButtons = struct {
+    x: f32,
+    y: f32,
+    width: f32,
+    used: f32 = 0,
+
+    fn next(self: *AccountButtons, preferred: f32) t.Rect {
+        const width = @min(self.width, preferred);
+        if (self.used > 0 and self.used + width > self.width) {
+            self.used = 0;
+            self.y += t.BTN_MD + t.GAP;
+        }
+        const rect = t.Rect{ .x = self.x + self.used, .y = self.y, .width = width, .height = t.BTN_MD };
+        self.used += width + t.GAP;
+        return rect;
+    }
+
+    fn button(self: *AccountButtons, label: [:0]const u8, compact: [:0]const u8, color: t.Color) bool {
+        const text = if (t.btnW(label, t.BTN_MD) + 20 > self.width) compact else label;
+        return t.button(self.next(t.btnW(text, t.BTN_MD) + 20), text, color, true);
+    }
+};
+
+test "billing actions including refresh wrap inside the available width" {
+    for ([_]f32{ 200, 320, 390, 480, 640, 800 }) |width| {
+        var row = AccountButtons{ .x = 15, .y = 80, .width = width };
+        var prev: ?t.Rect = null;
+        for ([_]f32{ 245, 215, 145, 100 }) |w| {
+            const rect = row.next(w);
+            try std.testing.expect(rect.x >= row.x and rect.x + rect.width <= row.x + width);
+            if (prev) |p| try std.testing.expect(rect.y >= p.y + p.height + t.GAP or rect.x >= p.x + p.width + t.GAP);
+            prev = rect;
+        }
+    }
+}
+
 /// What a tab shows when the plan does not include it: what it needs, the plan the account has, and the
 /// way to the service's own plans page. Nothing is sold here.
 fn drawMembership(store: *Store, body: t.Rect, name: []const u8) void {
     const a = accountSnap(store);
     const x: f32 = body.x + t.PAD;
-    const colw: f32 = @min(body.width - t.PAD * 2, 640);
+    const colw: f32 = @max(1, @min(body.width - t.PAD * 2, 640));
     var y: f32 = body.y + t.PAD;
     t.text(t.z("{s}", .{name}), @intFromFloat(x), @intFromFloat(y), 20, t.fg);
     y += 34;
@@ -3867,17 +4273,19 @@ fn drawMembership(store: *Store, body: t.Rect, name: []const u8) void {
     if (!a.known) {
         y = helpPara("Checking your plan with Agent Garrett. This needs a connection.", x, y, colw) + t.GAP;
     } else if (price.len > 0 and a.max_name.len > 0) {
-        y = helpPara(t.z("{s} is part of the {s} membership ({s} a month).", .{ name, a.max_name.str(), price }), x, y, colw) + t.GAP;
+        y = helpPara(t.z("{s} is part of the {s} membership (CAD {s} a month).", .{ name, a.max_name.str(), price }), x, y, colw) + t.GAP;
     } else {
         y = helpPara(t.z("{s} is part of the top membership.", .{name}), x, y, colw) + t.GAP;
     }
-    if (a.known) y = helpPara(if (a.plan_name.len > 0) t.z("Your plan: {s}. Chat, tasks and your Agent Garrett tools stay available on it.", .{a.plan_name.str()}) else t.z("Your account has no active plan.", .{}), x, y, colw) + t.GAP;
-    const see = if (a.max_name.len > 0) t.z("Move to {s}", .{a.max_name.str()}) else t.z("See plans", .{});
-    const sw = t.btnW(see, t.BTN_MD) + 20;
-    if (t.button(.{ .x = x, .y = y, .width = sw, .height = t.BTN_MD }, see, t.green, true))
-        store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
-    const again = t.z("Check again", .{});
-    if (t.button(.{ .x = x + sw + t.GAP, .y = y, .width = t.btnW(again, t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, true))
+    if (a.known) y = helpPara(if (a.active) t.z("Your plan: {s}.", .{a.planLabel()}) else "Your account has no active plan.", x, y, colw) + t.GAP;
+    var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+    if (a.known and a.active and a.max_name.len > 0) {
+        if (actions.button(t.z("Move to {s}", .{a.max_name.str()}), "Upgrade", t.green))
+            store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
+    } else if (actions.button("See plans", "Plans", t.green)) {
+        store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
+    }
+    if (actions.button("Check again", "Refresh", t.blue))
         store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
 }
 
@@ -3888,15 +4296,17 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     flabel(x, y, "PLAN AND CREDITS");
     y += 20;
     if (!a.known) {
-        return helpPara("Reading your plan from Agent Garrett...", x, y, colw) + t.GAP;
+        y = helpPara("Waiting for plan details. Check your connection if this takes a while.", x, y, colw) + t.GAP;
+        var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+        if (actions.button("Refresh", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
+        return actions.y + t.BTN_MD + t.GAP;
     }
-    var mb: [16]u8 = undefined;
     if (a.email.len > 0) y = helpPara(t.z("{s}{s}{s}", .{ a.email.str(), if (a.workspace.len > 0) "  -  workspace: " else "", a.workspace.str() }), x, y, colw);
-    y = helpPara(if (!a.active) t.z("No active plan.", .{}) else if (a.cancel) t.z("Plan: {s} (ends at the close of this period)", .{a.plan_name.str()}) else t.z("Plan: {s}", .{a.plan_name.str()}), x, y, colw);
+    y = helpPara(if (!a.active) "No active plan." else if (a.cancel) t.z("Plan: {s} (ends at the close of this period)", .{a.planLabel()}) else t.z("Plan: {s}", .{a.planLabel()}), x, y, colw);
     // An allowance is shown only where a plan is there to spend it: with no active plan the service may still
     // report the last plan's counts (1000 credits, 993 left), which read as credits the account can use.
-    if (a.active and a.day_on) y = helpPara(if (a.day_limit < 0) t.z("Hosted model requests today: {d} (no daily limit)", .{a.day_used}) else t.z("Hosted model requests today: {d} of {d} used, {d} left", .{ a.day_used, a.day_limit, @max(a.day_remaining, 0) }), x, y, colw);
-    if (a.active and a.month_on) y = helpPara(t.z("AI credits this month: {d} of {d} used, {d} left", .{ a.month_used, a.month_limit, @max(a.month_remaining, 0) }), x, y, colw);
+    if (a.active and a.day_on) y = helpPara(if (a.day_limit < 0 or a.day_remaining < 0) t.z("Hosted model requests today: {d} used", .{a.day_used}) else t.z("Hosted model requests today: {d} of {d} used, {d} left", .{ a.day_used, a.day_limit, a.day_remaining }), x, y, colw);
+    if (a.active and a.month_on and a.month_remaining >= 0) y = helpPara(if (a.month_limit < 0) t.z("AI credits this month: {d} left", .{a.month_remaining}) else t.z("AI credits this month: {d} of {d} used, {d} left", .{ a.month_used, a.month_limit, a.month_remaining }), x, y, colw);
     if (a.wallet >= 0) y = helpPara(t.z("Purchased credits: {d}", .{a.wallet}), x, y, colw);
     // USAGE: the same counter the chat shows, with a bar of what is left.
     if (a.usage()) |u| {
@@ -3920,42 +4330,32 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
         }
     }
     if (!a.canSpend()) {
-        const more = garrett_setup.money(&mb, a.max_cents);
-        y = helpPara(if (a.active and more.len > 0) t.z("Your allowance is used up. Buy more credits, or move to {s} ({s} a month), to keep going.", .{ a.max_name.str(), more }) else if (a.active) t.z("Your allowance is used up. Buy more credits or change plan to keep going.", .{}) else t.z("Pick a plan to use hosted chat and tools.", .{}), x, y + 4, colw);
+        const hint: []const u8 = if (!a.active)
+            "Choose a plan to use hosted chat and tools. Purchased credits need an active plan."
+        else if (a.offersCredits())
+            "Wait for your allowance to reset or buy more credits to continue."
+        else
+            "Wait for your allowance to reset or check your billing options.";
+        y = helpPara(hint, x, y + 4, colw);
     }
-    y += t.GAP;
-    var bx = x;
-    // Each button asks the service for the page and opens it: Stripe's own checkout or billing page where
-    // the account can go straight there, else the dashboard's billing panel. Nothing is charged from here.
-    if (a.pack_credits > 0) {
-        const pack = t.z("Buy {d} credits ({s})", .{ a.pack_credits, garrett_setup.money(&mb, a.pack_cents) });
-        const bw = t.btnW(pack, t.BTN_MD) + 20;
-        if (t.button(.{ .x = bx, .y = y, .width = bw, .height = t.BTN_MD }, pack, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "credits", ""));
-        bx += bw + t.GAP;
+    // The customer reviews and confirms any change in the browser.
+    var actions = AccountButtons{ .x = x, .y = y + t.GAP, .width = colw };
+    if (a.offersCredits()) {
+        var label: [96]u8 = undefined;
+        if (actions.button(t.zs(a.creditLabel(&label)), "Buy credits", t.green))
+            store.pushCmd(store_mod.mkCmd(.garrett_billing, "credits", ""));
     }
-    if (!a.member and a.max_name.len > 0) {
-        var pb: [16]u8 = undefined;
+    if (!a.active) {
+        if (actions.button("See plans", "Plans", t.green)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
+    } else if (!a.member and a.max_name.len > 0) {
+        var pb: [32]u8 = undefined;
         const price = garrett_setup.money(&pb, a.max_cents);
-        const up = if (price.len > 0) t.z("Move to {s} ({s} a month)", .{ a.max_name.str(), price }) else t.z("Move to {s}", .{a.max_name.str()});
-        const uw = t.btnW(up, t.BTN_MD) + 20;
-        if (bx + uw > x + colw and bx > x) {
-            bx = x;
-            y += t.BTN_MD + t.GAP;
-        }
-        if (t.button(.{ .x = bx, .y = y, .width = uw, .height = t.BTN_MD }, up, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
-        bx += uw + t.GAP;
+        const up = if (price.len > 0) t.z("Move to {s} (CAD {s} a month)", .{ a.max_name.str(), price }) else t.z("Move to {s}", .{a.max_name.str()});
+        if (actions.button(up, "Upgrade", t.green)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", "max"));
     }
-    const plans = t.z("Manage billing", .{});
-    const pw = t.btnW(plans, t.BTN_MD) + 20;
-    if (bx + pw > x + colw and bx > x) {
-        bx = x;
-        y += t.BTN_MD + t.GAP;
-    }
-    if (t.button(.{ .x = bx, .y = y, .width = pw, .height = t.BTN_MD }, plans, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "manage", ""));
-    bx += pw + t.GAP;
-    const again = t.z("Refresh", .{});
-    if (t.button(.{ .x = bx, .y = y, .width = t.btnW(again, t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
-    y += t.BTN_MD + t.GAP * 2;
+    if (actions.button("Manage billing", "Billing", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "manage", ""));
+    if (actions.button("Refresh", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
+    y = actions.y + t.BTN_MD + t.GAP * 2;
 
     // The account's own setup switches, the same three the web dashboard's setup offers.
     const s = a.set;
@@ -3980,13 +4380,97 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     return y + t.BTN_MD + t.GAP * 2;
 }
 
-const SentinelSnap = struct { s: garrett_setup.Sentinel, state: garrett_setup.SentinelRun.State, gen: u32, left_s: i64, notice: garrett_setup.Text(480), err: garrett_setup.Text(240), has_unix: bool };
+/// Switching between the two sets of controls never starts, stops or installs an agent.
+const SentinelPanel = struct {
+    const Mode = enum { manual, service };
+    mode: Mode = .service,
+    service_response: usize = 0, // The manual response comes from the local agent.
+    consent: bool = false,
+    gen: u32 = 0,
+    seen_at: f64 = 0,
+
+    fn select(self: *SentinelPanel, mode: Mode) void {
+        if (self.mode != mode) self.consent = false;
+        self.mode = mode;
+    }
+
+    /// Keep Manual selected when a refresh or upgrade makes the service available.
+    fn syncAccess(self: *SentinelPanel, s: *const garrett_setup.Sentinel) bool {
+        const available = s.read and s.known and s.sentinel_ai;
+        if (!available) self.select(.manual);
+        if (self.mode == .service and !s.consent_ok) self.consent = false;
+        return available;
+    }
+};
+
+test "Sentinel AI needs confirmed access and a refresh leaves Manual selected" {
+    var panel: SentinelPanel = .{};
+    var status: garrett_setup.Sentinel = .{ .sentinel_ai = true };
+    try std.testing.expect(!panel.syncAccess(&status));
+    try std.testing.expectEqual(SentinelPanel.Mode.manual, panel.mode);
+    status.read = true;
+    try std.testing.expect(!panel.syncAccess(&status));
+    status.known = true;
+    status.sentinel_ai = false;
+    try std.testing.expect(!panel.syncAccess(&status));
+    status.sentinel_ai = true;
+    try std.testing.expect(panel.syncAccess(&status));
+    try std.testing.expectEqual(SentinelPanel.Mode.manual, panel.mode);
+}
+
+test "Sentinel consent belongs to the selected mode and current service access" {
+    var panel: SentinelPanel = .{};
+    var status: garrett_setup.Sentinel = .{ .read = true, .known = true, .sentinel_ai = true, .consent_ok = true };
+    try std.testing.expect(panel.syncAccess(&status));
+    try std.testing.expectEqual(SentinelPanel.Mode.service, panel.mode);
+    panel.service_response = 1;
+    panel.consent = true;
+    panel.select(.manual);
+    try std.testing.expect(!panel.consent);
+    panel.consent = true;
+    try std.testing.expect(panel.syncAccess(&status));
+    try std.testing.expect(panel.consent);
+    panel.select(.service);
+    try std.testing.expect(!panel.consent);
+    try std.testing.expectEqual(@as(usize, 1), panel.service_response);
+    panel.consent = true;
+    status.consent_ok = false;
+    try std.testing.expect(panel.syncAccess(&status));
+    try std.testing.expect(!panel.consent);
+    status.consent_ok = true;
+    panel.consent = true;
+    status.sentinel_ai = false;
+    try std.testing.expect(!panel.syncAccess(&status));
+    try std.testing.expectEqual(SentinelPanel.Mode.manual, panel.mode);
+    try std.testing.expect(!panel.consent);
+}
+
+const SentinelSnap = struct {
+    service: garrett_setup.Sentinel,
+    local: garrett_setup.LocalSentinel,
+    state: garrett_setup.SentinelRun.State,
+    gen: u32,
+    left_s: i64,
+    notice: garrett_setup.Text(480),
+    err: garrett_setup.Text(240),
+    has_unix: bool,
+};
 
 fn sentinelSnap(store: *Store) SentinelSnap {
     store.lock();
     defer store.unlock();
+    store.sentinel_watch = true;
     const r = &store.sentinel_run;
-    return .{ .s = store.garrett_sentinel, .state = r.state, .gen = r.gen, .left_s = r.left_s, .notice = r.notice, .err = r.err, .has_unix = r.unix.len > 0 };
+    return .{
+        .service = store.garrett_sentinel,
+        .local = store.local_sentinel,
+        .state = r.state,
+        .gen = r.gen,
+        .left_s = r.left_s,
+        .notice = r.notice,
+        .err = r.err,
+        .has_unix = r.unix.len > 0,
+    };
 }
 
 /// Copy the kept terminal command to the clipboard. It is never drawn: it carries the install key.
@@ -4006,75 +4490,103 @@ fn copySentinelCommand(store: *Store) void {
     store.pushNotif("Sentinel", "The command was copied. Paste it into a terminal on this computer.", 0);
 }
 
-/// Sentinel for the signed-in account: what it has, and "Protect this computer" when its plan includes it.
-/// The choices and the consent are the web dashboard's own wording (garrett.zig).
 fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     const snap = sentinelSnap(store);
-    const s = snap.s;
+    const panel = &ui.sentinel;
+    const available = panel.syncAccess(&snap.service);
+    if (snap.gen != panel.gen) {
+        panel.gen = snap.gen;
+        panel.seen_at = rl.getTime();
+    }
+
+    flabel(x, y0, "SENTINEL");
+    var modes = AccountButtons{ .x = x, .y = y0 + 22, .width = colw };
+    const paid: [:0]const u8 = if (t.btnW("Sentinel AI (paid)", t.BTN_MD) > colw) "Sentinel AI" else "Sentinel AI (paid)";
+    const active = panel.mode;
+    if (t.buttonEx(modes.next(t.btnW("Manual", t.BTN_MD)), "Manual", t.blue, true, if (active == .manual) .solid else .tonal))
+        panel.select(.manual);
+    if (t.buttonEx(modes.next(t.btnW(paid, t.BTN_MD)), paid, t.blue, available, if (active == .service) .solid else .tonal))
+        panel.select(.service);
+    var y = modes.y + t.BTN_MD + t.GAP;
+    if (panel.mode == .service) {
+        if (snap.local.running) y = helpPara("Manual protection is running on this computer. Open Manual to review cases or turn it off.", x, y, colw) + t.GAP;
+        return drawSentinelService(store, &snap, x, y, colw);
+    }
+
+    // Show the recommendation even while the local agent is loading or missing.
+    const usage = "Each AI review in Manual mode uses your hosted allowance or credits. ";
+    const advice = if (available)
+        usage ++ "We recommend using Sentinel AI for the reviews included in your plan."
+    else if (!snap.service.known)
+        usage ++ "If your plan doesn't include Sentinel AI, we strongly recommend upgrading."
+    else
+        usage ++ "We strongly recommend upgrading to Sentinel AI, which includes these reviews.";
+    y += textWrapped(advice, x, y, 13, t.fg, colw) + t.GAP;
+    if (!available) {
+        if (!snap.service.read) {
+            y = helpPara("Checking your plan for Sentinel AI...", x, y, colw) + t.GAP;
+        } else if (!snap.service.known) {
+            y = helpPara(if (snap.service.err.len > 0) snap.service.err.str() else "Could not verify Sentinel AI access.", x, y, colw) + t.GAP;
+        }
+        var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+        if (actions.button("See plans", "Plans", t.green)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
+        if (actions.button("Check access", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_sentinel, "", ""));
+        y = actions.y + t.BTN_MD + t.GAP;
+    }
+    return drawManualSentinel(store, &snap.local, x, y, colw);
+}
+
+fn sentinelOption(x: f32, y: *f32, colw: f32, label: [:0]const u8, compact: [:0]const u8, on: bool) bool {
+    const row = t.Rect{ .x = x, .y = y.*, .width = @min(colw, 560), .height = 26 };
+    y.* += 30;
+    const fits = t.measure(label, 13) + 32 <= @as(i32, @intFromFloat(row.width));
+    return t.checkbox(row, if (fits) label else compact, on);
+}
+
+fn drawSentinelResponse(x: f32, y: *f32, colw: f32, choices: []const garrett_setup.SentinelMode, current: usize) usize {
+    y.* = helpPara(garrett_setup.sentinel_choice, x, y.*, colw) + 4;
+    var next = current;
+    for (choices, 0..) |choice, i| {
+        if (sentinelOption(x, y, colw, choice.label, choice.compact orelse choice.label, current == i)) next = i;
+    }
+    if (next != current) ui.sentinel.consent = false;
+    y.* = helpPara(choices[current].about, x, y.*, colw) + t.GAP;
+    return next;
+}
+
+fn drawSentinelConsent(x: f32, y: f32, colw: f32, wording: []const u8) f32 {
+    if (t.checkbox(.{ .x = x, .y = y, .width = 22, .height = 22 }, "", ui.sentinel.consent)) ui.sentinel.consent = !ui.sentinel.consent;
+    return @max(helpPara(wording, x + 30, y + 3, colw - 30), y + 22) + t.GAP;
+}
+
+/// Installation uses the dashboard's response choices and versioned consent.
+fn drawSentinelService(store: *Store, snap: *const SentinelSnap, x: f32, y0: f32, colw: f32) f32 {
+    const s = &snap.service;
     var y = y0;
-    flabel(x, y, "SENTINEL");
-    y += 20;
-    const again = t.z("Check again", .{});
-    if (!s.read) return helpPara("Reading Sentinel from Agent Garrett...", x, y, colw) + t.GAP;
-    if (!s.known) {
-        y = helpPara(if (s.err.len > 0) s.err.str() else "Sentinel could not be read from Agent Garrett.", x, y, colw) + t.GAP;
-        if (t.button(.{ .x = x, .y = y, .width = t.btnW(again, t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_sentinel, "", ""));
-        return y + t.BTN_MD + t.GAP * 2;
-    }
-    if (!s.sentinel_ai) {
-        y = helpPara("Sentinel in this app needs the Sentinel AI plan.", x, y, colw) + t.GAP;
-        const see = t.z("See plans", .{});
-        const sw = t.btnW(see, t.BTN_MD) + 20;
-        if (t.button(.{ .x = x, .y = y, .width = sw, .height = t.BTN_MD }, see, t.green, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
-        if (t.button(.{ .x = x + sw + t.GAP, .y = y, .width = t.btnW(again, t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_sentinel, "", ""));
-        return y + t.BTN_MD + t.GAP * 2;
-    }
-    if (s.devices >= 0) y = helpPara(t.z("Computers watched: {d}", .{s.devices}), x, y, colw);
+    if (s.devices >= 0) y = helpPara(t.z("{d} computer{s} enrolled in Sentinel AI.", .{ s.devices, if (s.devices == 1) "" else "s" }), x, y, colw);
     if (s.agent_version.len > 0) y = helpPara(t.z("Sentinel version: {s}", .{s.agent_version.str()}), x, y, colw);
     if (s.install_active) y = helpPara("An install command is active for this account. Creating a new one replaces it.", x, y, colw);
     y += t.GAP;
-    const manage = t.z("Manage in dashboard", .{});
-    const mw = t.btnW(manage, t.BTN_MD) + 20;
-    if (!s.consent_ok) {
+    if (s.consent_ok) {
+        ui.sentinel.service_response = drawSentinelResponse(x, &y, colw, &garrett_setup.sentinel_modes, ui.sentinel.service_response);
+        y = drawSentinelConsent(x, y, colw, garrett_setup.sentinel_consent);
+    } else {
         y = helpPara("This version of the app cannot create a Sentinel install command. Use the dashboard.", x, y, colw) + t.GAP;
-        if (s.manage_url.len > 0) {
-            if (t.button(.{ .x = x, .y = y, .width = mw, .height = t.BTN_MD }, manage, t.blue, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", s.manage_url.str()));
-            y += t.BTN_MD + t.GAP * 2;
+    }
+    var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+    if (s.consent_ok) {
+        const busy = snap.state == .busy;
+        const protect: [:0]const u8 = if (busy) "Creating install command..." else "Protect this computer";
+        if (t.button(actions.next(t.btnW(protect, t.BTN_MD) + 20), protect, t.green, ui.sentinel.consent and !busy)) {
+            const mode = garrett_setup.sentinel_modes[ui.sentinel.service_response];
+            store.pushCmd(store_mod.mkCmd(.garrett_sentinel_install, mode.id, ""));
+            ui.sentinel.consent = false;
         }
-        return y;
     }
-    y = helpPara(garrett_setup.sentinel_choice, x, y, colw) + 4;
-    const row_w = @min(colw, 560);
-    if (ui.sen_mode >= garrett_setup.sentinel_modes.len) ui.sen_mode = 0;
-    for (garrett_setup.sentinel_modes, 0..) |m, i| {
-        if (t.checkbox(.{ .x = x, .y = y, .width = row_w, .height = 26 }, m.label, ui.sen_mode == i)) ui.sen_mode = @intCast(i);
-        y += 30;
-    }
-    const mode = garrett_setup.sentinel_modes[ui.sen_mode];
-    y = helpPara(mode.about, x, y, colw) + t.GAP;
-    // The consent, word for word, beside its box: it is too long for one checkbox line.
-    if (t.checkbox(.{ .x = x, .y = y, .width = 22, .height = 22 }, t.z("", .{}), ui.sen_consent)) ui.sen_consent = !ui.sen_consent;
-    y = @max(helpPara(garrett_setup.sentinel_consent, x + 30, y + 3, colw - 30), y + 22) + t.GAP;
-    const busy = snap.state == .busy;
-    const protect = t.zs(if (busy) "Creating the install command..." else "Protect this computer");
-    const pw = t.btnW(protect, t.BTN_MD) + 20;
-    if (t.button(.{ .x = x, .y = y, .width = pw, .height = t.BTN_MD }, protect, t.green, ui.sen_consent and !busy)) {
-        store.pushCmd(store_mod.mkCmd(.garrett_sentinel_install, mode.id, ""));
-        ui.sen_consent = false;
-    }
-    if (s.manage_url.len > 0) {
-        var bx = x + pw + t.GAP;
-        if (bx + mw > x + colw) {
-            bx = x;
-            y += t.BTN_MD + t.GAP;
-        }
-        if (t.button(.{ .x = bx, .y = y, .width = mw, .height = t.BTN_MD }, manage, t.blue, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", s.manage_url.str()));
-    }
-    y += t.BTN_MD + t.GAP;
-    if (snap.gen != ui.sen_gen) {
-        ui.sen_gen = snap.gen;
-        ui.sen_seen_at = rl.getTime();
-    }
+    if (actions.button("Manage in dashboard", "Dashboard", t.blue))
+        store.pushCmd(store_mod.mkCmd(.open_url, "", if (s.manage_url.len > 0) s.manage_url.str() else garrett_setup.dashboard));
+    y = actions.y + t.BTN_MD + t.GAP;
+    if (!s.consent_ok) return y + t.GAP;
     switch (snap.state) {
         .idle, .busy => {},
         .failed => y = helpPara(if (snap.err.len > 0) snap.err.str() else "The install command could not be created.", x, y, colw) + t.GAP,
@@ -4087,7 +4599,7 @@ fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
                 if (t.button(.{ .x = x, .y = y, .width = t.btnW(copy, t.BTN_MD) + 20, .height = t.BTN_MD }, copy, t.blue, snap.has_unix)) copySentinelCommand(store);
                 y += t.BTN_MD + t.GAP;
             }
-            const left: i64 = snap.left_s - @as(i64, @intFromFloat(@max(0, rl.getTime() - ui.sen_seen_at)));
+            const left: i64 = snap.left_s - @as(i64, @intFromFloat(@max(0, rl.getTime() - ui.sentinel.seen_at)));
             y = helpPara(if (left > 0) t.z("An install command works for one hour. This one has about {d} minutes left.", .{@divTrunc(left + 59, 60)}) else t.z("An install command works for one hour. This one has run out.", .{}), x, y, colw);
             if (snap.notice.len > 0) y = helpPara(snap.notice.str(), x, y, colw);
             y += t.GAP;
@@ -4096,45 +4608,31 @@ fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     return y + t.GAP;
 }
 
-/// The sentinel this app runs on this computer: the switch, what it does about a hostile program, the judge,
-/// and its latest cases with the owner's three answers. A press is acted on after the draw, never mid-draw.
-fn drawLocalSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
-    const s = blk: {
-        store.lock();
-        defer store.unlock();
-        store.sentinel_watch = true;
-        break :blk store.local_sentinel;
-    };
+/// Manual response changes go to the local agent, independently of the service's install options.
+fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f32, y0: f32, colw: f32) f32 {
     var y = y0;
-    flabel(x, y, "SENTINEL ON THIS COMPUTER");
-    y += 20;
     if (!s.read) return helpPara("Reading the sentinel on this computer...", x, y, colw) + t.GAP;
     y = helpPara(garrett_setup.local_about, x, y, colw) + 4;
-    const again = t.z("Check again", .{});
     if (!s.found) {
         y = helpPara(if (s.err.len > 0) s.err.str() else "The sentinel program was not found on this computer.", x, y, colw) + t.GAP;
-        if (t.button(.{ .x = x, .y = y, .width = t.btnW(again, t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, true)) store.pushCmd(store_mod.mkCmd(.sentinel_local, "", ""));
+        var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+        if (actions.button("Check this computer", "Check again", t.blue)) store.pushCmd(store_mod.mkCmd(.sentinel_local, "", ""));
         return y + t.BTN_MD + t.GAP * 2;
     }
-    y = helpPara(t.z("Sentinel version: {s}. {s}", .{ s.version.str(), if (s.running) "It is running." else if (s.want_on) "It is turned on and not running yet." else "It is turned off." }), x, y, colw);
+    y = helpPara(t.z("Manual protection {s}. Sentinel version {s}.", .{ if (s.running) "is running" else if (s.want_on) "is on but hasn't started yet" else "is off", s.version.str() }), x, y, colw);
     if (s.err.len > 0) y = helpPara(s.err.str(), x, y, colw);
     y += t.GAP;
 
-    y = helpPara(garrett_setup.sentinel_choice, x, y, colw) + 4;
-    const row_w = @min(colw, 560);
     var mode: usize = 0;
     for (garrett_setup.local_modes, 0..) |m, i| {
         if (std.mem.eql(u8, m.id, s.mode.str())) mode = i;
     }
-    for (garrett_setup.local_modes, 0..) |m, i| {
-        if (t.checkbox(.{ .x = x, .y = y, .width = row_w, .height = 26 }, m.label, mode == i) and mode != i) store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "mode", m.id));
-        y += 30;
-    }
-    y = helpPara(garrett_setup.local_modes[mode].about, x, y, colw) + t.GAP;
+    const next = drawSentinelResponse(x, &y, colw, &garrett_setup.local_modes, mode);
+    if (next != mode) store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "mode", garrett_setup.local_modes[next].id));
 
     if (mode == 0) {
-        if (t.checkbox(.{ .x = x, .y = y, .width = row_w, .height = 26 }, garrett_setup.local_judge, s.judge)) store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "judge", if (s.judge) "false" else "true"));
-        y += 30;
+        if (sentinelOption(x, &y, colw, garrett_setup.local_judge, "Share cases with hosted AI", s.judge))
+            store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "judge", if (s.judge) "false" else "true"));
         y = helpPara(garrett_setup.local_judge_about, x, y, colw);
         if (s.judge and !s.model_ready) y = helpPara("No model is available to judge paused programs.", x, y, colw);
         if (s.judge and s.judge_err.len > 0) y = helpPara(s.judge_err.str(), x, y, colw);
@@ -4142,16 +4640,14 @@ fn drawLocalSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     }
 
     if (s.want_on) {
-        const off = t.z("Turn the sentinel off", .{});
+        const off = "Turn off manual protection";
         if (t.button(.{ .x = x, .y = y, .width = t.btnW(off, t.BTN_MD) + 20, .height = t.BTN_MD }, off, t.red, true)) store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "on", "false"));
     } else {
-        // The consent, word for word, beside its box: it is too long for one checkbox line.
-        if (t.checkbox(.{ .x = x, .y = y, .width = 22, .height = 22 }, t.z("", .{}), ui.sl_consent)) ui.sl_consent = !ui.sl_consent;
-        y = @max(helpPara(garrett_setup.local_consent, x + 30, y + 3, colw - 30), y + 22) + t.GAP;
-        const on = t.z("Turn the sentinel on", .{});
-        if (t.button(.{ .x = x, .y = y, .width = t.btnW(on, t.BTN_MD) + 20, .height = t.BTN_MD }, on, t.green, ui.sl_consent)) {
+        y = drawSentinelConsent(x, y, colw, garrett_setup.local_consent);
+        const on = "Turn on manual protection";
+        if (t.button(.{ .x = x, .y = y, .width = t.btnW(on, t.BTN_MD) + 20, .height = t.BTN_MD }, on, t.green, ui.sentinel.consent)) {
             store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "on", "true"));
-            ui.sl_consent = false;
+            ui.sentinel.consent = false;
         }
     }
     y += t.BTN_MD + t.GAP * 2;
@@ -4207,8 +4703,14 @@ fn drawLocalSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 fn drawGarrettSignedIn(store: *Store, g: *const GarrettSnap, x: f32, y0: f32, colw: f32) f32 {
     var y = drawAccountRows(store, x, y0, colw);
     y = drawSentinelRows(store, x, y, colw);
-    y = drawLocalSentinelRows(store, x, y, colw);
-    y = helpPara("Garrett is available to chat and swarms. Your web app chats appear in the chat list.", x, y, colw) + t.GAP;
+    store.lock();
+    const import_on = store.garrett_web_sync;
+    store.unlock();
+    if (t.checkbox(.{ .x = x, .y = y, .width = colw, .height = 26 }, "Import recent web chats on this computer", import_on)) {
+        store.pushCmd(store_mod.mkCmd(.garrett_web_sync, "", if (import_on) "false" else "true"));
+    }
+    y += 30;
+    y = helpPara("Saves local copies until you stop importing, sign out or restart the app. Existing copies remain. Replies in web chats always go to your hosted account.", x, y, colw) + t.GAP;
     if (t.button(.{ .x = x, .y = y, .width = @min(colw, 180), .height = t.BTN_MD }, t.z("Open live agent logs", .{}), t.blue, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.logs));
     y += t.BTN_MD + t.GAP;
     if (t.button(.{ .x = x, .y = y, .width = @min(colw, 180), .height = t.BTN_MD }, t.z("Sign out", .{}), t.red, !g.busy)) store.pushCmd(store_mod.mkCmd(.garrett_remove, "", ""));
@@ -4285,8 +4787,6 @@ fn drawCfTunnelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     var eb: [160]u8 = undefined;
     var en: usize = 0;
     var use_domain = false;
-    var whb: [128]u8 = undefined;
-    var whn: usize = 0;
     {
         store.lock();
         defer store.unlock();
@@ -4298,8 +4798,6 @@ fn drawCfTunnelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
         access = store.cf_tun_access;
         published = store.cf_tun_published;
         use_domain = store.cf_tun_use_domain;
-        whn = @min(store.cf_tun_want_host_len, whb.len);
-        @memcpy(whb[0..whn], store.cf_tun_want_host[0..whn]);
         sn = @min(store.cf_tun_state_len, sb.len);
         @memcpy(sb[0..sn], store.cf_tun_state[0..sn]);
         un = @min(store.cf_tun_url_len, ub.len);
@@ -4314,24 +4812,14 @@ fn drawCfTunnelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
         return y + 30;
     }
     const is_on = on or live or busy;
-    const sw_label: [:0]const u8 = if (is_on) t.z("Tunnel: ON", .{}) else t.z("Tunnel: OFF", .{});
+    const sw_label: [:0]const u8 = if (is_on) "Close tunnel" else "Tunnel unavailable";
     const sw = t.btnW(sw_label, t.BTN_MD);
     const sw_color = if (live) t.green else if (busy) t.orange else t.fg_dim;
-    // seed the toggle and the hostname field ONCE from the server's remembered choice
-    if (seen and !ui.tun_seeded) {
-        ui.tun_domain = use_domain;
-        setField(&ui.s_tunhost, whb[0..whn]);
-        ui.tun_seeded = true;
-    }
-    if (t.button(.{ .x = x, .y = y, .width = sw, .height = t.BTN_MD }, sw_label, sw_color, admin and !busy)) {
-        if (is_on) {
-            store.pushCmd(store_mod.mkCmd(.cf_tunnel_off, "", ""));
-        } else {
-            store.pushCmd(store_mod.mkCmd(.cf_tunnel_on, if (ui.tun_domain) "domain" else "quick", ui.s_tunhost.buf[0..ui.s_tunhost.len]));
-        }
+    if (t.button(.{ .x = x, .y = y, .width = sw, .height = t.BTN_MD }, sw_label, sw_color, admin and is_on and !busy)) {
+        store.pushCmd(store_mod.mkCmd(.cf_tunnel_off, "", ""));
     }
     const line: [:0]const u8 = if (!admin)
-        t.z("only the server owner can open a tunnel", .{})
+        t.z("Only the administrator can manage public access.", .{})
     else if (live and access)
         t.z("live - only your Cloudflare email can open it (Access)", .{})
     else if (live and !use_domain)
@@ -4345,18 +4833,9 @@ fn drawCfTunnelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     else if (en > 0)
         t.z("{s}", .{eb[0..en]})
     else
-        t.z("off - flip to publish this app at a Cloudflare URL through your account", .{});
+        t.z("Off. New public tunnels are unavailable.", .{});
     const line_color = if (en > 0 and !live and !busy) t.red else t.comment;
     t.textClip(line, @intFromFloat(x + sw + 12), @intFromFloat(y + 8), 12, line_color, @intFromFloat(colw - sw - 12));
-    y += t.BTN_MD + 8;
-    // THE CHOICE: confidential (default) or one of the user's domains. The toggle is a button that reads as a
-    // checkbox; the hostname field appears only when a domain is wanted, and both travel with the next flip.
-    const dl: [:0]const u8 = if (ui.tun_domain) t.z("[x] use my domain", .{}) else t.z("[ ] use my domain (default: a confidential trycloudflare.com address)", .{});
-    const dw = t.btnW(dl, t.BTN_MD);
-    if (t.button(.{ .x = x, .y = y, .width = dw, .height = t.BTN_MD }, dl, if (ui.tun_domain) t.blue else t.fg_dim, admin and !busy and !is_on)) ui.tun_domain = !ui.tun_domain;
-    if (ui.tun_domain) {
-        textField(.{ .x = x + dw + t.GAP, .y = y, .width = colw - dw - t.GAP, .height = t.FIELD_H }, &ui.s_tunhost, ui.focus == .s_tunhost, "hostname on one of your Cloudflare domains, e.g. veil.example.com (blank = veil.<first domain>)", .s_tunhost);
-    }
     y += t.BTN_MD + 8;
     const cl = t.z("Copy", .{});
     const cw = t.btnW(cl, t.BTN_MD);
@@ -4591,6 +5070,7 @@ fn drawChatLeft(store: *Store, r: t.Rect, convs: []const store_mod.ConvRow, acti
             if (when.len > 0) t.textClip(when, @intFromFloat(rr.x + 10), @intFromFloat(rr.y + 21), 10, t.comment, @intFromFloat(rr.width - 44));
             const xb = t.Rect{ .x = rr.x + rr.width - 28, .y = rr.y + (rr.height - 22) / 2, .width = 22, .height = 22 };
             if (hot and !t.hovering(xb)) t.wantCursor(.pointing_hand);
+            if (hot and t.hovering(xb)) t.tip(xb, t.z("Delete local chat and branches. Work files, memories and cloud copies can remain.", .{}));
             if (hot and t.buttonGhost(xb, t.z("x", .{}), t.red, true)) {
                 store.pushChatCmd(store_mod.mkChatCmd(.delete_conv, cv.idStr(), ""));
             } else if (hot and rl.isMouseButtonPressed(.left)) {
@@ -4659,7 +5139,7 @@ fn copyConversation(store: *Store) void {
     store.lock();
     var i: usize = 0;
     while (i < store.msg_count) : (i += 1) {
-        bufAppend(&conv_buf, &n, roleLabel(store.msgs[i].role));
+        bufAppend(&conv_buf, &n, roleLabel(store.msgs[i].role, store.msgs[i].textStr()));
         bufAppend(&conv_buf, &n, ": ");
         bufAppend(&conv_buf, &n, store.msgs[i].textStr());
         bufAppend(&conv_buf, &n, "\n\n");
@@ -4827,8 +5307,8 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
             const gl = t.z("goal", .{});
             t.text(gl, @intFromFloat(lx), @intFromFloat(yy), 11, t.orange);
             if (g.flags.len > 0) t.textClip(g.flags, @intFromFloat(lx + @as(f32, @floatFromInt(t.measure(gl, 11))) + 10), @intFromFloat(yy), 11, t.comment, @intFromFloat(@max(40, view.width - 120)));
-        } else t.text(roleLabel(role), @intFromFloat(lx), @intFromFloat(yy), 11, roleColor(role));
-        if (cursor and role == .veil) drawThinkingActivity(lx + @as(f32, @floatFromInt(t.measure(roleLabel(role), 11))) + 14, yy);
+        } else t.text(roleLabel(role, text_), @intFromFloat(lx), @intFromFloat(yy), 11, roleColor(role));
+        if (cursor and role == .veil) drawThinkingActivity(lx + @as(f32, @floatFromInt(t.measure(roleLabel(role, text_), 11))) + 14, yy);
     }
     yy += MSG_HEAD_H;
     if (is_console) return renderConsole(view, yy, text_, fsz, draw);
@@ -5574,13 +6054,26 @@ test "goal row: the slash command never shows - body is the goal, flags ride bes
     try std.testing.expect(goalView("set a /goal") == null);
 }
 
-fn roleLabel(role: store_mod.ChatRole) [:0]const u8 {
+fn roleLabel(role: store_mod.ChatRole, body: []const u8) [:0]const u8 {
+    // The desk persists usage frames and engine messages as cast_note even on turns with no cast.
+    if (role == .cast_note) {
+        if (std.mem.startsWith(u8, body, "\u{2219} ") and std.mem.indexOf(u8, body, " tokens in ") != null) return "usage";
+        if (std.mem.startsWith(u8, body, "engine:")) return "system";
+    }
     return switch (role) {
         .user => "You",
         .veil => "Agent Garrett",
-        .cast_note => t.z("cast", .{}),
-        .thought => t.z("reasoning", .{}),
+        .cast_note => "cast",
+        .thought => "reasoning",
     };
+}
+
+test "token usage and engine notes do not announce a cast" {
+    const usage = "\u{2219} 36348 tokens in · 694 out";
+    try std.testing.expectEqualStrings("usage", roleLabel(.cast_note, usage));
+    try std.testing.expectEqualStrings("system", roleLabel(.cast_note, "engine: no tool ran."));
+    try std.testing.expectEqualStrings("cast", roleLabel(.cast_note, "[cast] started"));
+    try std.testing.expectEqualStrings("Agent Garrett", roleLabel(.veil, usage));
 }
 
 fn roleColor(role: store_mod.ChatRole) t.Color {
@@ -6354,7 +6847,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
                 const close = if (is_on) subchatCloseRect(tab_r) else null;
                 famMark(tab_r, close, famFind(fam[0..fam_n], bid), lbl, fam_log[0..fam_log_n]);
                 if (close) |xr| {
-                    if (t.hovering(xr)) t.tip(xr, t.z("Delete sub-chat {s}", .{lbl}));
+                    if (t.hovering(xr)) t.tip(xr, t.z("Delete local sub-chat {s}. Work files and cloud copies can remain.", .{lbl}));
                     if (t.buttonGhost(xr, "X", t.red, true))
                         store.pushChatCmd(store_mod.mkChatCmd(.delete_conv, bid, ""));
                 }
@@ -6692,6 +7185,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const ltw: f32 = @floatFromInt(t.measure(ltxt, 12));
     const gtw: f32 = 0; // the Agent Garrett on/off label used to sit here
     const status_clip_w: i32 = @intFromFloat(@max(1, r.width - ltw - gtw - 32));
+    const chat_acct = accountSnap(store);
     if (busy) {
         const dots: usize = @intFromFloat(@mod(rl.getTime() * 2.5, 4.0));
         const dstr = [_][]const u8{ "", ".", "..", "..." };
@@ -6710,28 +7204,34 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         }
     } else if (status.len > 0) {
         t.textClip(status, @intFromFloat(r.x + 4), @intFromFloat(sy), 12, t.comment, status_clip_w);
-    } else if (accountSnap(store).stopDoor()) |door| stop: {
+    } else if (chat_acct.stopDoor()) |door| stop: {
         // The account cannot run hosted work, so a message sent now is refused (the transcript's "server
         // error" line). Say why on the row right under it, with the page that ends it one click away: the
         // same billing link the Settings buttons ask for. Nothing is charged from here.
-        const acct = accountSnap(store);
         var ub: [96]u8 = undefined;
-        var mb: [16]u8 = undefined;
-        const why = acct.usageLine(&ub) orelse break :stop;
-        const label = switch (door) {
-            .plans => t.z("See plans", .{}),
-            .credits => t.z("Buy {d} credits ({s})", .{ acct.pack_credits, garrett_setup.money(&mb, acct.pack_cents) }),
-            .billing => t.z("Manage billing", .{}),
+        var mb: [96]u8 = undefined;
+        const why = chat_acct.usageLine(&ub) orelse break :stop;
+        const full: [:0]const u8 = switch (door) {
+            .plans => "See plans",
+            .credits => t.zs(chat_acct.creditLabel(&mb)),
+            .billing => "Manage billing",
         };
-        const bw = t.btnW(label, 18);
         const room: f32 = r.width - ltw - gtw - 28 - 4;
         const why_w: f32 = @floatFromInt(t.measure(t.zs(why), 12));
-        // the button always fits; the reason is clipped to what is left beside it
+        const label: [:0]const u8 = if (t.btnW(full, 18) + 10 + why_w <= room) full else switch (door) {
+            .plans => "Plans",
+            .credits => "Buy credits",
+            .billing => "Billing",
+        };
+        const bw = t.btnW(label, 18);
         const text_w: f32 = @min(why_w, @max(0, room - bw - 10));
         if (text_w >= 1) t.textClip(why, @intFromFloat(r.x + 4), @intFromFloat(sy), 12, t.red, @intFromFloat(text_w));
         const br = t.Rect{ .x = r.x + 4 + text_w + (if (text_w >= 1) @as(f32, 10) else 0), .y = sy - 3, .width = bw, .height = 18 };
-        if (br.x + bw <= r.x + 4 + room and t.buttonGhost(br, label, t.green, true))
-            store.pushCmd(store_mod.mkCmd(.garrett_billing, door.intent(), ""));
+        if (br.x + bw <= r.x + 4 + room and t.buttonGhost(br, label, t.green, true)) {
+            if (door.intent()) |intent| {
+                store.pushCmd(store_mod.mkCmd(.garrett_billing, intent, ""));
+            } else store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
+        }
     }
     // AUTO-LOOP toggle (full-auto: the AI writes + sends its own next message toward the goal until DONE or the
     // 12-step cap). Plain clickable label — no button chrome; the TEXT alone turns green when engaged.
@@ -6935,24 +7435,27 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     // the end of drawChat); picking a role SENDS its doctrine as the next message and the turn starts. The
     // list auto-flips ABOVE the anchor since it sits near the pane bottom (drawList handles the cramped case).
     const role_y = sy + input_h + 3;
-    // USAGE COUNTER: what is left of the plan's allowance, right-aligned under the input. Always drawn (the
-    // row is reserved by role_h), so running low is seen before a turn is refused.
+    // Share the row with the role picker without drawing the balance over it.
+    const show_role = !busy and !loop_on and status.len == 0 and roles_mod.all().len > 0;
+    var role_label: [:0]const u8 = "+ Give Agent Garrett a role";
     {
-        const acct = accountSnap(store);
         var ub: [96]u8 = undefined;
-        if (acct.usageLine(&ub)) |line| {
+        if (chat_acct.usageLine(&ub)) |line| {
             const utxt = t.z("{s}", .{line});
             const uw: f32 = @floatFromInt(t.measure(utxt, 12));
-            const level: garrett_setup.Account.Level = if (acct.usage()) |u| u.level else .out;
-            t.text(utxt, @intFromFloat(r.x + r.width - uw - 8), @intFromFloat(role_y + 2), 12, switch (level) {
+            if (uw + @as(f32, @floatFromInt(t.measure(role_label, 12))) + 40 > r.width) role_label = "+ Role";
+            const reserved: f32 = if (show_role) @as(f32, @floatFromInt(t.measure(role_label, 12))) + 40 else 16;
+            const avail = @max(0, r.width - reserved);
+            const level: garrett_setup.Account.Level = if (chat_acct.usage()) |u| u.level else .out;
+            if (avail >= 1) t.textClip(utxt, @intFromFloat(r.x + r.width - @min(uw, avail) - 8), @intFromFloat(role_y + 2), 12, switch (level) {
                 .fine => t.comment,
                 .low => t.orange,
                 .out => t.red,
-            });
+            }, @intFromFloat(avail));
         }
     }
-    if (!busy and !loop_on and status.len == 0 and roles_mod.all().len > 0) {
-        const rlbl = t.z("+ Give Agent Garrett a role", .{});
+    if (show_role) {
+        const rlbl = role_label;
         const rw_lbl: f32 = @floatFromInt(t.measure(rlbl, 12));
         const ra = t.Rect{ .x = r.x + 8, .y = role_y, .width = rw_lbl + 16, .height = role_h - 4 };
         const open = ui.open_dd == .chat_role;
@@ -7323,12 +7826,12 @@ fn drawChatMemory(store: *Store, r: t.Rect) void {
     }
     var yy0: f32 = r.y + 40;
     const hw = r.width - 24;
-    yy0 += textWrapped("keys, logins & preferences Agent Garrett keeps for you", r.x + 12, yy0, 11, t.comment, hw);
-    yy0 += textWrapped(t.z("{d} saved  -  private to this machine", .{n}), r.x + 12, yy0, 11, t.comment, hw);
+    yy0 += textWrapped("Saved facts may be included in hosted chats.", r.x + 12, yy0, 11, t.comment, hw);
+    yy0 += textWrapped(t.z("{d} saved locally. Keep passwords and codes out of memory.", .{n}), r.x + 12, yy0, 11, t.comment, hw);
     yy0 += 8;
     if (n == 0 and np == 0) {
         const hy = yy0 + 6 + textWrapped("nothing saved yet", r.x + 12, yy0 + 6, 12, t.fg_dim, hw) + 8;
-        _ = textWrapped("tell Agent Garrett something to keep - \"my openai key is sk-...\", a login, or a preference - and it lands here.", r.x + 12, hy, 11, t.comment, hw);
+        _ = textWrapped("Ask Garrett to remember a preference, such as using metric units.", r.x + 12, hy, 11, t.comment, hw);
         return;
     }
     const view = t.Rect{ .x = r.x + 1, .y = yy0, .width = r.width - 2, .height = r.y + r.height - yy0 - 6 };
@@ -8347,7 +8850,7 @@ fn drawLineages(store: *Store, body: t.Rect) void {
     y0 += 22;
     if (n == 0) {
         t.text(t.z("{s}", .{if (seen) "no lineages yet" else "waiting for the server..."}), @intFromFloat(x), @intFromFloat(y0 + 6), 13, t.fg_dim);
-        t.textClip("give a swarm a LINEAGE id in Deploy (or `veil cast ... --lineage <id>`); every cast with that id adds to it.", @intFromFloat(x), @intFromFloat(y0 + 30), 12, t.comment, @intFromFloat(w));
+        t.textClip("give a swarm a LINEAGE id in Deploy (or `garrett cast ... --lineage <id>`); every cast with that id adds to it.", @intFromFloat(x), @intFromFloat(y0 + 30), 12, t.comment, @intFromFloat(w));
         return;
     }
     const view = t.Rect{ .x = body.x, .y = y0, .width = body.width, .height = body.y + body.height - y0 - 4 };
@@ -9399,20 +9902,20 @@ fn drawHub(body: t.Rect) void {
     y += 38;
     const card = t.Rect{ .x = x, .y = y, .width = colw, .height = 150 };
     t.panelBordered(card, t.bg_dark, t.border);
-    t.text(t.z("The running server already aggregates every swarm you own. The `veil hub`", .{}), @intFromFloat(x + 14), @intFromFloat(y + 14), 13, t.fg_dim);
+    t.text(t.z("The running server already aggregates every swarm you own. The `garrett hub`", .{}), @intFromFloat(x + 14), @intFromFloat(y + 14), 13, t.fg_dim);
     t.text(t.z("CLI operates the whole fleet at once, over the same API this dashboard uses:", .{}), @intFromFloat(x + 14), @intFromFloat(y + 34), 13, t.fg_dim);
-    t.text(t.z("veil hub", .{}), @intFromFloat(x + 14), @intFromFloat(y + 62), 13, t.cyan);
+    t.text(t.z("garrett hub", .{}), @intFromFloat(x + 14), @intFromFloat(y + 62), 13, t.cyan);
     t.text(t.z("roster: fleet summary + every swarm's state", .{}), @intFromFloat(x + 150), @intFromFloat(y + 62), 12, t.comment);
-    t.text(t.z("veil hub all \"...\"", .{}), @intFromFloat(x + 14), @intFromFloat(y + 84), 13, t.cyan);
+    t.text(t.z("garrett hub all \"...\"", .{}), @intFromFloat(x + 14), @intFromFloat(y + 84), 13, t.cyan);
     t.text(t.z("broadcast a directive to every swarm", .{}), @intFromFloat(x + 150), @intFromFloat(y + 84), 12, t.comment);
-    t.text(t.z("veil hub stopall", .{}), @intFromFloat(x + 14), @intFromFloat(y + 106), 13, t.cyan);
+    t.text(t.z("garrett hub stopall", .{}), @intFromFloat(x + 14), @intFromFloat(y + 106), 13, t.cyan);
     t.text(t.z("stop the whole fleet", .{}), @intFromFloat(x + 150), @intFromFloat(y + 106), 12, t.comment);
     y += 166;
     const card2 = t.Rect{ .x = x, .y = y, .width = colw, .height = 90 };
     t.panelBordered(card2, t.bg_dark, t.border);
     t.text(t.z("Many servers, one console", .{}), @intFromFloat(x + 14), @intFromFloat(y + 14), 14, t.fg);
     t.text(t.z("Cross-machine aggregation is a planned server endpoint; today the console", .{}), @intFromFloat(x + 14), @intFromFloat(y + 40), 12, t.comment);
-    t.text(t.z("operates the local server's fleet. Run `veil hub help` for the full surface.", .{}), @intFromFloat(x + 14), @intFromFloat(y + 60), 12, t.comment);
+    t.text(t.z("operates the local server's fleet. Run `garrett hub help` for the full surface.", .{}), @intFromFloat(x + 14), @intFromFloat(y + 60), 12, t.comment);
 }
 
 // -------------------------------------------------------------------------------- settings
@@ -9439,6 +9942,72 @@ fn drawScheduled(store: *Store, body: t.Rect) void {
         .tasks => drawSchedTasks(store, r),
         .build => drawSchedBuild(store, r),
     }
+}
+
+// Persist only intentional changes. Reposting an unchanged schedule moves a one-off
+// relative to the save time, resets failure backoff and can re-enable a completed run.
+const SchedTiming = struct {
+    kind: usize = 0,
+    once_min: i32 = 30,
+    every_min: i32 = 30,
+    hour: i32 = 9,
+    minute: i32 = 0,
+    enabled: bool = true,
+
+    fn current() SchedTiming {
+        return .{ .kind = ui.sc_kind, .once_min = ui.sc_once_min, .every_min = ui.sc_every_min, .hour = ui.sc_hour, .minute = ui.sc_minute, .enabled = ui.sc_enabled };
+    }
+
+    fn append(self: SchedTiming, w: *std.Io.Writer, original: ?SchedTiming, now: i64) !void {
+        const changed = original == null or self.kind != original.?.kind;
+        if (changed) {
+            const kind: []const u8 = switch (self.kind) {
+                1 => "every",
+                2 => "daily",
+                else => "once",
+            };
+            try w.print(",\"kind\":\"{s}\"", .{kind});
+        }
+        switch (self.kind) {
+            1 => if (changed or self.every_min != original.?.every_min) {
+                try w.print(",\"every_min\":{d}", .{self.every_min});
+            },
+            2 => if (changed or self.hour != original.?.hour or self.minute != original.?.minute) {
+                try w.print(",\"hm\":\"{d:0>2}:{d:0>2}\"", .{ @as(u8, @intCast(self.hour)), @as(u8, @intCast(self.minute)) });
+            },
+            else => if (changed or self.once_min != original.?.once_min) {
+                try w.print(",\"at\":{d}", .{now + @as(i64, self.once_min) * 60});
+            },
+        }
+        if (original == null or self.enabled != original.?.enabled)
+            try w.print(",\"enabled\":{s}", .{boolStr(self.enabled)});
+    }
+};
+
+test "editing task content leaves the exact due time, backoff and latest pause state alone" {
+    var buf: [200]u8 = undefined;
+    for ([_]usize{ 0, 1, 2 }) |kind| {
+        const timing = SchedTiming{ .kind = kind, .every_min = 10080, .enabled = false };
+        var w = std.Io.Writer.fixed(&buf);
+        try timing.append(&w, timing, 3600);
+        try std.testing.expectEqualStrings("", w.buffered());
+        var resumed = timing;
+        resumed.enabled = true;
+        try resumed.append(&w, timing, 3600);
+        try std.testing.expectEqualStrings(",\"enabled\":true", w.buffered());
+    }
+    var w = std.Io.Writer.fixed(&buf);
+    const once = SchedTiming{};
+    try once.append(&w, null, 3600);
+    try std.testing.expectEqualStrings(",\"kind\":\"once\",\"at\":5400,\"enabled\":true", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    const weekly = SchedTiming{ .kind = 1, .every_min = 10080 };
+    try weekly.append(&w, once, 3600);
+    try std.testing.expectEqualStrings(",\"kind\":\"every\",\"every_min\":10080", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    const daily = SchedTiming{ .kind = 2, .hour = 7, .minute = 5 };
+    try daily.append(&w, weekly, 3600);
+    try std.testing.expectEqualStrings(",\"kind\":\"daily\",\"hm\":\"07:05\"", w.buffered());
 }
 
 /// Reset the builder form to a blank CREATE (clears any half-open edit): fields, provider override, and
@@ -9468,6 +10037,7 @@ fn schedBeginEdit(store: *Store, id: []const u8) void {
     defer store.unlock();
     for (store.sched_rows[0..store.sched_count]) |*row| {
         if (!std.mem.eql(u8, row.idStr(), id)) continue;
+        schedResetForm();
         setField(&ui.sc_name, row.nameStr());
         setField(&ui.sc_prompt, row.promptStr());
         setField(&ui.sc_details, row.detailsStr());
@@ -9476,17 +10046,16 @@ fn schedBeginEdit(store: *Store, id: []const u8) void {
         ui.sc_key.clear(); // never echoed; blank = keep stored
         ui.sc_kind = @min(row.kind, 2);
         ui.sc_enabled = row.enabled;
-        if (row.every_min > 0) ui.sc_every_min = @intCast(@min(row.every_min, 1440));
+        if (row.every_min > 0) ui.sc_every_min = @intCast(@min(row.every_min, 527040));
         if (parseHmUi(row.hmStr())) |hm| {
             ui.sc_hour = hm[0];
             ui.sc_minute = hm[1];
         }
-        // a "once" task edits as "run in N minutes from now" — recomputed against the poller's clock
+        // This is the starting value for a reschedule, never a replacement for the stored timestamp.
         if (row.kind == 0 and row.at > store.last_refresh_s and store.last_refresh_s > 0) {
-            ui.sc_once_min = @intCast(std.math.clamp(@divTrunc(row.at - store.last_refresh_s, 60), 5, 1440));
-        } else if (row.kind == 0) {
-            ui.sc_once_min = 30;
+            ui.sc_once_min = @intCast(std.math.clamp(@divTrunc(row.at - store.last_refresh_s, 60), 1, 527040));
         }
+        ui.sc_original = SchedTiming.current();
         const n = @min(id.len, ui.sc_edit_id.len);
         @memcpy(ui.sc_edit_id[0..n], id[0..n]);
         ui.sc_edit_id_len = @intCast(n);
@@ -9520,7 +10089,7 @@ fn schedSummary(row: anytype, buf: []u8) []const u8 {
             const es = std.time.epoch.EpochSeconds{ .secs = @intCast(row.at) };
             const monday = es.getEpochDay().calculateYearDay().calculateMonthDay(); // (md shadows the mdutil import)
             const ds = es.getDaySeconds();
-            return std.fmt.bufPrint(buf, "once {s} {d} {d:0>2}:{d:0>2}", .{ mons[monday.month.numeric() - 1], monday.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour() }) catch "once";
+            return std.fmt.bufPrint(buf, "once {s} {d} {d:0>2}:{d:0>2} UTC", .{ mons[monday.month.numeric() - 1], monday.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour() }) catch "once";
         },
     }
 }
@@ -9765,13 +10334,16 @@ fn drawSchedBuild(store: *Store, r: t.Rect) void {
     const kd = t.cycle(.{ .x = x, .y = y, .width = half, .height = fh }, t.z("SCHEDULE", .{}), kinds[ui.sc_kind], false);
     if (kd != 0) ui.sc_kind = wrap(ui.sc_kind, kd, kinds.len);
     switch (ui.sc_kind) {
-        1 => ui.sc_every_min = t.stepper(.{ .x = x + half + gap, .y = y, .width = half, .height = fh }, t.z("EVERY (minutes)", .{}), ui.sc_every_min, 5, 1440),
+        1 => ui.sc_every_min = t.stepper(.{ .x = x + half + gap, .y = y, .width = half, .height = fh }, t.z("EVERY (minutes)", .{}), ui.sc_every_min, 1, 527040),
         2 => {
             const q = (half - gap) / 2;
             ui.sc_hour = t.stepper(.{ .x = x + half + gap, .y = y, .width = q, .height = fh }, t.z("HOUR (24h)", .{}), ui.sc_hour, 0, 23);
             ui.sc_minute = t.stepper(.{ .x = x + half + gap + q + gap, .y = y, .width = q, .height = fh }, t.z("MINUTE", .{}), ui.sc_minute, 0, 59);
         },
-        else => ui.sc_once_min = t.stepper(.{ .x = x + half + gap, .y = y, .width = half, .height = fh }, t.z("RUN IN (minutes)", .{}), ui.sc_once_min, 5, 1440),
+        else => {
+            const keep = editing and ui.sc_original.kind == 0 and ui.sc_once_min == ui.sc_original.once_min;
+            ui.sc_once_min = t.stepper(.{ .x = x + half + gap, .y = y, .width = half, .height = fh }, if (keep) "KEEP TIME (+/- TO CHANGE)" else "RUN IN (minutes)", ui.sc_once_min, 1, 527040);
+        },
     }
     y += fh + gap;
 
@@ -9861,7 +10433,7 @@ fn drawSchedRecentRuns(store: *Store, r: t.Rect) void {
 /// behavior); EDIT sends the form verbatim as a partial update, omitting api_key when blank so the stored
 /// key survives an unrelated edit.
 fn submitSched(store: *Store) void {
-    if (ui.sc_name.len == 0 or ui.sc_prompt.len == 0) {
+    if (std.mem.trim(u8, ui.sc_name.str(), " \t\r\n").len == 0 or std.mem.trim(u8, ui.sc_prompt.str(), " \t\r\n").len == 0) {
         store.pushNotif("Task incomplete", "give the task a name and a prompt", 2);
         return;
     }
@@ -9920,13 +10492,6 @@ fn submitSched(store: *Store) void {
         return;
     }
 
-    const kind: []const u8 = switch (ui.sc_kind) {
-        1 => "every",
-        2 => "daily",
-        else => "once",
-    };
-    const at: i64 = if (ui.sc_kind == 0) now + @as(i64, ui.sc_once_min) * 60 else 0;
-
     var b: [8192]u8 = undefined;
     var w = std.Io.Writer.fixed(&b);
     w.writeAll("{\"name\":\"") catch return;
@@ -9935,9 +10500,9 @@ fn submitSched(store: *Store) void {
     jesc(&w, ui.sc_prompt.str());
     w.writeAll("\",\"details\":\"") catch return;
     jesc(&w, ui.sc_details.str());
-    w.print("\",\"kind\":\"{s}\",\"at\":{d},\"every_min\":{d},\"hm\":\"{d:0>2}:{d:0>2}\",\"enabled\":{s},\"base_url\":\"", .{
-        kind, at, ui.sc_every_min, ui.sc_hour, ui.sc_minute, boolStr(ui.sc_enabled),
-    }) catch return;
+    w.writeByte('"') catch return;
+    SchedTiming.current().append(&w, if (editing) ui.sc_original else null, now) catch return;
+    w.writeAll(",\"base_url\":\"") catch return;
     jesc(&w, base);
     w.writeAll("\",\"model\":\"") catch return;
     jesc(&w, model);
@@ -10024,7 +10589,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     ui.settings_colw = colw;
     t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.fg);
     t.textClip("Make Agent Garrett feel like yours.", @intFromFloat(x), @intFromFloat(frame.y + t.PAD + t.textH(24) + t.GAP), 13, t.fg_dim, @intFromFloat(colw));
-    const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", "Agent Garrett" };
+    const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", "Agent", "App" };
     t.setBlockClicks(ui.open_dd != .none);
     var nx = x;
     var ny = frame.y + t.PAD + t.textH(24) + t.GAP + t.textH(13) + t.GAP;
@@ -10035,12 +10600,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             ny += t.rowH() + 6;
         }
         if (t.tab(.{ .x = nx, .y = ny, .width = width, .height = t.rowH() }, label, ui.settings_page == index)) {
-            ui.settings_page = index;
-            ui.settings_scroll = 0;
-            ui.settings_drag = false;
-            ui.settings_h = 0;
-            ui.open_dd = .none;
-            ui.focus = .none;
+            selectSettingsPage(index);
         }
         nx += width + 6;
     }
@@ -10071,6 +10631,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     }
     rl.beginScissorMode(@intFromFloat(body.x), @intFromFloat(body.y), @intFromFloat(body.width), @intFromFloat(body.height));
     var y: f32 = body.y + 8 - ui.settings_scroll;
+    if (ui.settings_page == app_page) y = drawAppSettings(store, x, y, @max(1, colw - 14));
     if (ui.settings_page == 5) y = drawGarrettRows(store, x, y, colw);
     if (ui.settings_page == 4) {
         y = settingSection(x, y, colw, "APP UPDATES");
@@ -10124,7 +10685,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         t.panelBordered(dr, t.bg, t.border);
         t.textClip(ddb[0..ddn], @intFromFloat(x + 10), @intFromFloat(y + 9), 13, t.fg, @intFromFloat(colw - 20));
         y += 48;
-        flabel(x, y, "SERVER HOST : PORT - the server this app drives (empty host = this machine)");
+        flabel(x, y, "LOCAL SERVER - use localhost or 127.0.0.1");
         y += 20;
         // Seed the editable fields from persisted values exactly once, after loadSettings finished — seeding
         // earlier would capture the pre-load defaults and show a stale target until the tab is reopened.
@@ -10143,18 +10704,22 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         const apb = t.Rect{ .x = x + colw - apw, .y = y, .width = apw, .height = t.BTN_MD };
         if (t.button(apb, ap_label, t.blue, true)) {
             const hs = std.mem.trim(u8, ui.s_host.str(), " \t");
-            const p = std.fmt.parseInt(u16, std.mem.trim(u8, ui.s_port.str(), " \t"), 10) catch 0;
-            store.lock();
-            const s = &store.settings;
-            const hn2 = @min(hs.len, s.host.len);
-            @memcpy(s.host[0..hn2], hs[0..hn2]);
-            s.host_len = @intCast(hn2);
-            if (p >= 1) s.port = p; // 0/garbage = keep the current port rather than saving a dead target
-            s.target_pinned = false; // a target the user typed is theirs: persisted like any other from here on
-            store.unlock();
-            store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
-            store.pushNotif("Server target saved", if (hn2 == 0) "this machine (localhost)" else "remote server - paste its nlk_ token below", 1);
-            ui.focus = .none;
+            if (!@import("netcli.zig").localHost(hs)) {
+                store.pushNotif("Local server required", "Remote HTTP would expose your credentials.", 2);
+            } else {
+                const p = std.fmt.parseInt(u16, std.mem.trim(u8, ui.s_port.str(), " \t"), 10) catch 0;
+                store.lock();
+                const s = &store.settings;
+                const hn2 = @min(hs.len, s.host.len);
+                @memcpy(s.host[0..hn2], hs[0..hn2]);
+                s.host_len = @intCast(hn2);
+                if (p >= 1) s.port = p; // 0/garbage = keep the current port rather than saving a dead target
+                s.target_pinned = false; // a target the user typed is theirs: persisted like any other from here on
+                store.unlock();
+                store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
+                store.pushNotif("Server target saved", "this machine (localhost)", 1);
+                ui.focus = .none;
+            }
         }
         y += 42;
         t.text(t.z("{s}:{d}   ({s})", .{ if (hostn == 0) "127.0.0.1" else hostb[0..hostn], portv, if (online) "reachable" else "not reachable" }), @intFromFloat(x), @intFromFloat(y), 12, if (online) t.green else t.comment);
@@ -10252,7 +10817,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
 
         // ---- BEHAVIOR -------------------------------------------------------------------------------------
         y = settingSection(x, y, colw, "BEHAVIOR");
-        if (settingRow(x, &y, tog_w, if (notify_on) t.z("notifications: ON", .{}) else t.z("notifications: OFF", .{}), notify_on, t.z("desktop + tray alerts when a run finishes or needs you.", .{}))) {
+        if (settingRow(x, &y, tog_w, if (notify_on) t.z("notifications: ON", .{}) else t.z("notifications: OFF", .{}), notify_on, t.z("Generic tray alerts. Details stay in the app.", .{}))) {
             store.lock();
             store.settings.notify = !store.settings.notify;
             store.unlock();
@@ -10615,67 +11180,17 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         y += 8;
     }
     if (ui.settings_page == 3) {
-        // ---- BUILD DATASET: capture everything the veil does, in a shape a fine-tune can eat ----
-        // Pure render over store.ds_* (the poller owns the status poll; the two verbs ride the command
-        // ring). Recording is SERVER-side and marker-driven, so it survives closing this window and it
-        // also captures swarm minds — the copy says so rather than implying the desk is doing the work.
-        y = settingSection(x, y, colw, "BUILD DATASET");
-        {
-            var ds_seen = false;
-            var ds_rec = false;
-            var idb: [40]u8 = undefined;
-            var idn: usize = 0;
-            var calls: u64 = 0;
-            var examples: u64 = 0;
-            var toolruns: u64 = 0;
-            var nsets: u32 = 0;
-            {
-                store.lock();
-                defer store.unlock();
-                ds_seen = store.ds_seen;
-                ds_rec = store.ds_recording;
-                idn = store.ds_id_len;
-                @memcpy(idb[0..idn], store.ds_id[0..idn]);
-                calls = store.ds_calls;
-                examples = store.ds_examples;
-                toolruns = store.ds_tools;
-                nsets = store.ds_sets;
-            }
-            if (!ds_seen) {
-                t.text(t.z("checking the server...", .{}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
-            } else if (ds_rec) {
-                t.text(t.z("RECORDING {s} - {d} training examples, {d} model calls, {d} tool runs captured", .{ idb[0..idn], examples, calls, toolruns }), @intFromFloat(x), @intFromFloat(y), 11, t.green);
-            } else {
-                t.text(t.z("off - turn it on and every chat turn, tool call, reasoning trace and swarm build is captured", .{}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
-            }
-            y += 18;
-            t.text(t.z("written to <data>/sets/<id>/ as sft.jsonl (OpenAI messages format), by-model shards, raw + tools logs{s}", .{if (nsets > 0) t.z(" - {d} set(s) on disk", .{nsets}) else ""}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
-            y += 22;
-            if (ds_seen) {
-                if (ds_rec) {
-                    const stop_lbl = t.z("Stop + finalize", .{});
-                    if (t.buttonSolid(.{ .x = x, .y = y, .width = t.btnW(stop_lbl, t.BTN_MD), .height = t.BTN_MD }, stop_lbl, t.red, true)) {
-                        store.pushCmd(store_mod.mkCmd(.dataset_stop, "", ""));
-                    }
-                } else {
-                    const go_lbl = t.z("Build dataset", .{});
-                    if (t.buttonSolid(.{ .x = x, .y = y, .width = t.btnW(go_lbl, t.BTN_MD), .height = t.BTN_MD }, go_lbl, t.blue, true)) {
-                        // the label is what the set is FOR — the desk sends the active chat's name when
-                        // there is one, so a set is identifiable later without opening it
-                        store.pushCmd(store_mod.mkCmd(.dataset_start, "", "desk session"));
-                    }
-                }
-                y += t.BTN_MD + 10;
-            }
-        }
-        y += 8;
+        y = settingSection(x, y, colw, "DATASET RECORDING");
+        y = helpPara("Server-wide recording is disabled. Datasets created in earlier versions may still exist on disk.", x, y, colw) + 8;
     }
     y += 16;
     // content height for next frame's scroll clamp (add back the offset this frame subtracted)
     ui.settings_h = (y + 24 + ui.settings_scroll) - body.y;
     rl.endScissorMode();
     t.setInteractionClip(null);
-    ui.settings_drag = false;
+    if (ui.settings_page == app_page) {
+        ui.settings_scroll = vScrollbar(body, ui.settings_h + 24, ui.settings_scroll, &ui.settings_drag, &ui.settings_grab);
+    } else ui.settings_drag = false;
 
     // draw the open chat dropdown LAST so its option list sits on top of the fields below it (and outside
     // the page scissor — a list flipped upward may poke above the body rect). Unblock first so the option
@@ -11059,9 +11574,13 @@ fn textArea(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, w
     }
     if (focused and @mod(rl.getTime(), 1.0) < 0.5 and caret_line >= first) {
         const cl: []const u8 = if (nl > 0) lines[caret_line] else "";
-        const cw = fieldPrefixPx(cl, f.cur -| lineOff(f, cl));
+        const advance: i32 = @intFromFloat(fieldPrefixPx(cl, f.cur -| lineOff(f, cl)));
+        // At the start of a row, blink in the padding so the placeholder or first letter stays clear.
+        const caret_w = 2;
+        const caret_x = if (advance == 0) inner_x - caret_w - 1 else inner_x + advance + 1;
+        const caret_h: i32 = @intFromFloat(@min(t.textH(13), line_h - 1));
         const shown: f32 = @floatFromInt(caret_line - first);
-        t.fillRect(inner_x + @as(i32, @intFromFloat(cw)) + 1, @intFromFloat(text_top + shown * line_h), 2, 15, t.blue);
+        t.fillRect(caret_x, @intFromFloat(text_top + shown * line_h), caret_w, caret_h, t.blue);
     }
 }
 
@@ -11092,7 +11611,7 @@ fn textField(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, 
     if (t.hovering(r) and ui.open_dd == .none) t.wantCursor(.ibeam);
     f.clampCur();
     const mask: [4096]u8 = @splat('*');
-    const shown = if (which == .s_garrett) mask[0..f.len] else f.str();
+    const shown = if (which == .s_garrett or which == .web_password) mask[0..f.len] else f.str();
     const inner_x: i32 = @intFromFloat(r.x + 10);
     const inner_y: i32 = @intFromFloat(r.y + (r.height - t.textH(13)) / 2);
     // Don't grab focus while a dropdown is open: its option list is drawn OVER the fields below it, so a click

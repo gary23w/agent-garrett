@@ -113,6 +113,7 @@ pub const Account = struct {
     wallet: i64 = -1,
     pack_credits: i64 = 0,
     pack_cents: i64 = 0,
+    pack_currency: Text(3) = .{},
     agent_cents: i64 = 0,
     max_cents: i64 = 0,
     plan: Text(16) = .{},
@@ -144,6 +145,7 @@ pub const Account = struct {
         wallet: i64 = -1,
         pack_credits: i64 = 0,
         pack_cents: i64 = 0,
+        pack_currency: []const u8 = "",
         agent_cents: i64 = 0,
         max_cents: i64 = 0,
         plan: []const u8 = "",
@@ -166,6 +168,7 @@ pub const Account = struct {
         a.plan_name.set(w.plan_name);
         a.agent_name.set(w.agent_name);
         a.max_name.set(w.max_name);
+        if (w.pack_currency.len == 3) a.pack_currency.set(w.pack_currency);
         a.email.set(w.email);
         a.workspace.set(w.workspace);
         // Only the service's own pages are opened from here.
@@ -180,8 +183,32 @@ pub const Account = struct {
         if (!a.known or !a.active) return false;
         if (a.wallet > 0) return true;
         if (a.day_on and a.day_remaining == 0) return false;
-        if (a.month_on and a.month_remaining <= 0) return false;
+        if (a.month_on and a.month_remaining == 0) return false;
         return true;
+    }
+
+    pub fn planLabel(a: *const Account) []const u8 {
+        if (a.plan_name.len > 0) return a.plan_name.str();
+        return if (a.plan.len > 0) a.plan.str() else "Active";
+    }
+
+    pub fn offersCredits(a: *const Account) bool {
+        return a.known and a.active and a.pack_credits > 0;
+    }
+
+    /// Only quote a price when the service supplied its currency and the unit is known.
+    /// Other offers still lead to a review in the browser.
+    pub fn creditLabel(a: *const Account, buf: []u8) []const u8 {
+        var mb: [32]u8 = undefined;
+        const price = money(&mb, a.pack_cents);
+        if (price.len > 0) {
+            for ([_][]const u8{ "CAD", "USD" }) |code| {
+                if (std.ascii.eqlIgnoreCase(code, a.pack_currency.str())) {
+                    return std.fmt.bufPrint(buf, "Buy {d} credits ({s} {s})", .{ a.pack_credits, code, price }) catch "Buy credits";
+                }
+            }
+        }
+        return std.fmt.bufPrint(buf, "Buy {d} credits", .{a.pack_credits}) catch "Buy credits";
     }
 
     /// How close the account is to its limit: the colour of the usage counter.
@@ -192,13 +219,16 @@ pub const Account = struct {
 
     pub fn usage(a: *const Account) ?Usage {
         if (!a.known or !a.active) return null;
-        var u: Usage = if (a.month_on)
-            .{ .level = .fine, .left = @max(a.month_remaining, 0), .limit = @max(a.month_limit, 0), .monthly = true }
-        else if (a.day_on and a.day_limit >= 0)
-            .{ .level = .fine, .left = @max(a.day_remaining, 0), .limit = a.day_limit, .monthly = false }
+        const month = a.month_on and a.month_remaining >= 0;
+        const day = a.day_on and a.day_remaining >= 0;
+        // If today's cap stopped the turn, a full monthly bar would contradict the message.
+        var u: Usage = if (day and (!month or (a.day_remaining == 0 and a.month_remaining > 0)))
+            .{ .level = .fine, .left = a.day_remaining, .limit = @max(a.day_limit, 0), .monthly = false }
+        else if (month)
+            .{ .level = .fine, .left = a.month_remaining, .limit = @max(a.month_limit, 0), .monthly = true }
         else
             return null;
-        if (!a.canSpend()) u.level = .out else if (u.limit > 0 and u.left * 5 <= u.limit) u.level = .low;
+        if (!a.canSpend()) u.level = .out else if (u.limit > 0 and u.left <= @divTrunc(u.limit, 5)) u.level = .low;
         return u;
     }
 
@@ -206,8 +236,10 @@ pub const Account = struct {
     pub fn usageLine(a: *const Account, buf: []u8) ?[]const u8 {
         if (!a.known) return null;
         if (!a.active) return "No active plan";
-        if (!a.canSpend()) return if (a.day_on and a.day_remaining == 0 and !(a.month_on and a.month_remaining <= 0)) "Today's requests are used up" else "Out of credits";
         const u = a.usage() orelse return null;
+        if (u.level == .out) return if (u.monthly) "Out of credits" else "Today's requests are used up";
+        if (u.left == 0 and a.wallet > 0) return std.fmt.bufPrint(buf, "Using purchased credits: {d} left", .{a.wallet}) catch null;
+        if (u.limit == 0) return std.fmt.bufPrint(buf, "{d} {s} left", .{ u.left, if (u.monthly) "credits" else "requests today" }) catch null;
         if (!u.monthly) return std.fmt.bufPrint(buf, "{d} of {d} requests left today", .{ u.left, u.limit }) catch null;
         if (a.wallet > 0) return std.fmt.bufPrint(buf, "{d} of {d} credits left + {d} bought", .{ u.left, u.limit, a.wallet }) catch null;
         return std.fmt.bufPrint(buf, "{d} of {d} credits left", .{ u.left, u.limit }) catch null;
@@ -219,9 +251,13 @@ pub const Account = struct {
         credits,
         billing,
 
-        /// The `intent` the billing link is asked for (POST /api/v1/garrett/billing).
-        pub fn intent(d: Door) []const u8 {
-            return if (d == .credits) "credits" else "manage";
+        /// The plan picker is a dashboard link, separate from the customer billing portal.
+        pub fn intent(d: Door) ?[]const u8 {
+            return switch (d) {
+                .plans => null,
+                .credits => "credits",
+                .billing => "manage",
+            };
         }
     };
 
@@ -230,7 +266,7 @@ pub const Account = struct {
     pub fn stopDoor(a: *const Account) ?Door {
         if (!a.known or a.canSpend()) return null;
         if (!a.active) return .plans;
-        return if (a.pack_credits > 0) .credits else .billing;
+        return if (a.offersCredits()) .credits else .billing;
     }
 };
 
@@ -249,10 +285,30 @@ test "an account that cannot spend is shown the page that ends it" {
     try std.testing.expect(a.stopDoor() == null); // can spend
     a.month_remaining = 0;
     try std.testing.expectEqual(Account.Door.credits, a.stopDoor().?);
-    try std.testing.expectEqualStrings("credits", a.stopDoor().?.intent());
+    try std.testing.expectEqualStrings("credits", a.stopDoor().?.intent().?);
     a.pack_credits = 0;
     try std.testing.expectEqual(Account.Door.billing, a.stopDoor().?);
-    try std.testing.expectEqualStrings("manage", Account.Door.plans.intent());
+    try std.testing.expectEqualStrings("manage", a.stopDoor().?.intent().?);
+    try std.testing.expect(Account.Door.plans.intent() == null);
+}
+
+test "credit offers show the quoted currency and never show an empty price or offer a pack in place of a plan" {
+    var a = Account.parse(std.testing.allocator,
+        \\{"known":true,"active":true,"plan":"agent","pack_credits":1000,"pack_cents":505,"pack_currency":"cad"}
+    );
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("agent", a.planLabel());
+    try std.testing.expectEqualStrings("Buy 1000 credits (CAD $5.05)", a.creditLabel(&buf));
+    a.pack_currency.set("USD");
+    try std.testing.expectEqualStrings("Buy 1000 credits (USD $5.05)", a.creditLabel(&buf));
+    a.pack_currency.set("JPY");
+    try std.testing.expectEqualStrings("Buy 1000 credits", a.creditLabel(&buf));
+    a.pack_currency.set("CAD");
+    a.pack_cents = 0;
+    try std.testing.expectEqualStrings("Buy 1000 credits", a.creditLabel(&buf));
+    try std.testing.expect(a.offersCredits());
+    a.active = false;
+    try std.testing.expect(!a.offersCredits());
 }
 
 // ------------------------------------------------------------------------------ whose chats these are
@@ -306,10 +362,10 @@ pub const Owners = struct {
     /// What the list does with a chat whose recorded owner is `owner` (null: none recorded). Only an
     /// account the service confirmed takes an unowned chat; a remembered one may be stale.
     pub fn verdict(v: Viewer, owner: ?[]const u8) Verdict {
-        const o = owner orelse return if (v == .account) .claim else .show;
+        const o = owner orelse return if (v == .account) .claim else .hide;
         return switch (v) {
-            .account, .remembered => |k| if (std.mem.eql(u8, &k, o)) .show else .hide,
-            .signed_out, .unread => .hide,
+            .account => |k| if (std.mem.eql(u8, &k, o)) .show else .hide,
+            .remembered, .signed_out, .unread => .hide,
         };
     }
 
@@ -368,12 +424,12 @@ test "a chat is shown to its owner alone, and only a confirmed account takes an 
     try std.testing.expectEqual(O.Verdict.hide, O.verdict(as_bob, &ann));
     try std.testing.expectEqual(O.Verdict.claim, O.verdict(as_bob, null));
     const was_ann: O.Viewer = .{ .remembered = ann };
-    try std.testing.expectEqual(O.Verdict.show, O.verdict(was_ann, &ann));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, &ann));
     try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, &bob));
-    try std.testing.expectEqual(O.Verdict.show, O.verdict(was_ann, null)); // shown, never taken on a memory
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, null));
     for ([_]O.Viewer{ .signed_out, .unread }) |v| {
         try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, &ann));
-        try std.testing.expectEqual(O.Verdict.show, O.verdict(v, null));
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, null));
     }
 }
 
@@ -434,11 +490,16 @@ pub const sentinel_consent_version = "garrett-sentinel-install-v1";
 pub const sentinel_choice = "What Sentinel does about a hostile program";
 pub const sentinel_consent = "I own or manage the computers I will run this on, and I authorize Sentinel to watch their running programs and connections and to act as chosen above.";
 
-pub const SentinelMode = struct { id: []const u8, label: [:0]const u8, about: []const u8 };
+pub const SentinelMode = struct {
+    id: []const u8,
+    label: [:0]const u8,
+    compact: ?[:0]const u8 = null,
+    about: []const u8,
+};
 /// In the dashboard's order; the first is its default.
 pub const sentinel_modes = [_]SentinelMode{
-    .{ .id = "pause", .label = "Pause it and ask me (recommended)", .about = "Sentinel freezes the program and everything it started, and tells you. It stays frozen until you stop it or let it continue here. Freezing is reversible." },
-    .{ .id = "decide", .label = "Pause it and use AI-assisted response (Sentinel AI)", .about = "Sentinel freezes the program, then AI judges it: it ends the program only when it is highly confident; otherwise it stays frozen until you decide here. The AI never lets a frozen program continue. Included with Sentinel AI." },
+    .{ .id = "pause", .label = "Pause it and ask me (recommended)", .compact = "Pause it and ask me", .about = "Sentinel freezes the program and everything it started, and tells you. It stays frozen until you stop it or let it continue here. Freezing is reversible." },
+    .{ .id = "decide", .label = "Pause it and use AI-assisted response (Sentinel AI)", .compact = "Pause it for AI review", .about = "Sentinel freezes the program, then AI judges it: it ends the program only when it is highly confident; otherwise it stays frozen until you decide here. The AI never lets a frozen program continue. Included with Sentinel AI." },
     .{ .id = "kill", .label = "End it at once", .about = "Sentinel ends the program and everything it started at once, then tells you. This cannot be undone: a false alarm ends a legitimate program. Mark a program as yours and Sentinel leaves it alone." },
     .{ .id = "report", .label = "Only report it", .about = "Sentinel only tells you. Nothing is paused or stopped." },
 };
@@ -497,10 +558,10 @@ pub const local_modes = [_]SentinelMode{
     .{ .id = "kill", .label = "End it at once", .about = "The sentinel ends the program and everything it started at once. This cannot be undone: a false alarm ends a legitimate program." },
     .{ .id = "report", .label = "Only report it", .about = "The sentinel only lists it here. Nothing is paused or stopped." },
 };
-pub const local_about = "This app runs the sentinel agent as its own program, as you. It watches the programs you can see and keeps its cases here. Closing the app stops it and lets anything it paused continue.";
+pub const local_about = "Manual mode monitors programs you can see and stores cases on this computer. Closing the app stops manual protection and resumes any programs it paused.";
 pub const local_consent = "I own or manage this computer, and I authorize the sentinel to watch its running programs and connections and to act as chosen above.";
-pub const local_judge = "Let the model judge a paused program";
-pub const local_judge_about = "The model this app's chats use reads the case. It ends the program only when it is highly confident; otherwise the program stays paused until you decide here. It never lets a paused program continue.";
+pub const local_judge = "Share local cases with the hosted model";
+pub const local_judge_about = "The hosted model can read case details in chat and judge paused programs. It can end a program when highly confident. Otherwise the program stays paused for you to review.";
 
 /// The sentinel on this computer, as the local server reports it (GET /api/v1/garrett/sentinel/local).
 pub const LocalSentinel = struct {
@@ -762,6 +823,43 @@ test "hosted work stops when an allowance is spent, unless purchased credits rem
     try std.testing.expect(a.canSpend());
     a.active = false;
     try std.testing.expect(!a.canSpend());
+}
+
+test "billing, counter and recovery agree across plan, allowance, wallet and offer states" {
+    const balances = [_]i64{ -1, 0, 1, 20, 100, std.math.maxInt(i64) };
+    const flags = [_]bool{ false, true };
+    var buf: [128]u8 = undefined;
+    for (flags) |known| for (flags) |active| for (flags) |daily| for (flags) |monthly| {
+        for (balances) |requests| for (balances) |credits| for ([_]i64{ -1, 0, 50 }) |wallet| for (flags) |offer| {
+            const a = Account{
+                .known = known,
+                .active = active,
+                .day_on = daily,
+                .day_limit = 100,
+                .day_remaining = requests,
+                .month_on = monthly,
+                .month_limit = 100,
+                .month_remaining = credits,
+                .wallet = wallet,
+                .pack_credits = if (offer) 1000 else 0,
+            };
+            const exhausted = (daily and requests == 0) or (monthly and credits == 0);
+            const available = known and active and (!exhausted or wallet > 0);
+            try std.testing.expectEqual(available, a.canSpend());
+            try std.testing.expectEqual(known and active and offer, a.offersCredits());
+            const expected: ?Account.Door = if (!known or available) null else if (!active) .plans else if (offer) .credits else .billing;
+            try std.testing.expectEqual(expected, a.stopDoor());
+            const line = a.usageLine(&buf);
+            if (!known) try std.testing.expect(line == null);
+            if (known and !active) try std.testing.expectEqualStrings("No active plan", line.?);
+            if (known and active and exhausted) {
+                const u = a.usage().?;
+                try std.testing.expectEqual(@as(i64, 0), u.left);
+                try std.testing.expectEqual(wallet <= 0, u.level == .out);
+                if (wallet > 0) try std.testing.expectEqualStrings("Using purchased credits: 50 left", line.?);
+            }
+        };
+    };
 }
 
 test "money prints cents as dollars" {

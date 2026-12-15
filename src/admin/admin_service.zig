@@ -13,6 +13,42 @@ const badReq = http.badReq;
 const notFound = http.notFound;
 const serverErr = http.serverErr;
 
+/// Desk reads one page and the host's sign-in status. No personal credentials
+/// or account details are needed for the login list.
+pub fn webApp(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    _ = requireAdmin(app, req, res) orelse return;
+    if (!http.directLocal(req)) return http.unauth(res);
+    const q = try req.query();
+    const requested = std.fmt.parseInt(usize, q.get("page") orelse "0", 10) catch return badReq(res, "invalid page");
+    const size = std.fmt.parseInt(usize, q.get("size") orelse "10", 10) catch return badReq(res, "invalid page size");
+    const page = app.auth.webLogins(res.arena, requested, size) catch |err| switch (err) {
+        error.InvalidPageSize => return badReq(res, "invalid page size"),
+        else => return err,
+    };
+    const hosted = @import("../config/garrett_model.zig");
+    const model: []const u8 = if (app.membership_gate and app.serve_port != 0) hosted.MODEL else "";
+    res.header("Cache-Control", "no-store");
+    try res.json(.{
+        .users = page.users,
+        .total = page.total,
+        .page = page.page,
+        .hosted_model = model,
+        .host_connected = hosted.chatHost(app) != null,
+        .open_registration = http.registrationOpen(app, req),
+        .managed = app.open_registration,
+    }, .{});
+}
+
+pub fn webRegistration(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const admin = requireAdmin(app, req, res) orelse return;
+    if (!http.directLocal(req)) return http.unauth(res);
+    if (app.open_registration) return badReq(res, "Registration is managed by the server configuration.");
+    const body = (req.json(struct { open: bool }) catch return badReq(res, "invalid registration setting")) orelse return badReq(res, "missing setting");
+    app.local_registration.store(body.open, .release);
+    app.audit.record(admin.email, "local_registration", if (body.open) "opened" else "closed");
+    try res.json(.{ .ok = true, .open_registration = body.open }, .{});
+}
+
 pub fn adminUsers(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     _ = requireAdmin(app, req, res) orelse return;
     const users = try app.auth.listUsers(app.gpa);

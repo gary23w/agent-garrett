@@ -12,6 +12,25 @@
 //! falls through to booting the server in the foreground — the daemon form is unchanged.
 
 const std = @import("std");
+
+// Check before reading a token, starting a daemon or interpreting option values.
+// A misplaced or unknown privacy flag must never silently submit the text.
+pub fn unsupportedPrivacyFlag(args: []const []const u8) bool {
+    for (args) |arg| {
+        const name = arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
+        if (std.ascii.eqlIgnoreCase(name, "--offline") or std.ascii.eqlIgnoreCase(name, "--private") or std.ascii.eqlIgnoreCase(name, "--temporary")) return true;
+    }
+    return false;
+}
+
+test "privacy: refuse offline flags before any CLI request" {
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "private goal", "--offline" }));
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "--offline=true", "goal" }));
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "--name", "--OFFLINE" }));
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "chat", "--PRIVATE" }));
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "cast", "--temporary=1" }));
+    try std.testing.expect(!unsupportedPrivacyFlag(&.{ "work on offline help", "--follow" }));
+}
 const builtin = @import("builtin");
 const Io = std.Io;
 const httpc = @import("worker/httpc.zig");
@@ -222,7 +241,7 @@ pub fn mergeConfigure(gpa: std.mem.Allocator, existing: []const u8, host_v: []co
 
 /// `veil --configure [--host H] [--port P] [--token T]` — connect this machine's CLI (and desk) to a veil: writes
 /// host/port/token into {data}/.veil-desk/settings.json, the file the desk reads too, then proves the connection.
-/// With no flags it asks, showing what is set. The only way onto a remote veil from a box with no desk.
+/// With no flags it asks, showing what is set. Only a loopback target is accepted.
 fn cmdConfigure(ctx: *Ctx, args: []const []const u8) u8 {
     var host_v: []const u8 = ctx.host();
     var port_v: u16 = ctx.port;
@@ -249,19 +268,25 @@ fn cmdConfigure(ctx: *Ctx, args: []const []const u8) u8 {
         if (readPrompt(ctx, &pbuf)) |v| if (v.len > 0) {
             port_v = std.fmt.parseInt(u16, v, 10) catch port_v;
         };
-        out("  token [{s}]: ", .{if (token_v.len >= 12) token_v[0..12] else if (token_v.len > 0) "set" else "none"});
+        out("  token [{s}]: ", .{if (token_v.len > 0) "set" else "none"});
         if (readPrompt(ctx, &tb)) |v| if (v.len > 0) {
             token_v = v;
         };
     }
     var pb: [700]u8 = undefined;
+    if (!localHost(host_v)) {
+        out("This client only supports the local server. Remote HTTP would expose credentials.\n", .{});
+        return 1;
+    }
     const dir = std.fmt.bufPrint(&pb, "{s}/.veil-desk", .{ctx.data}) catch return 1;
     _ = std.Io.Dir.cwd().createDirPathStatus(ctx.io, dir, .default_dir) catch {};
     var pb2: [700]u8 = undefined;
     const path = std.fmt.bufPrint(&pb2, "{s}/.veil-desk/settings.json", .{ctx.data}) catch return 1;
     const existing = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.gpa, .limited(64 << 10)) catch "";
     defer if (existing.len > 0) ctx.gpa.free(existing);
-    const merged = mergeConfigure(ctx.gpa, existing, host_v, port_v, token_v) catch return 1;
+    // A port change must never copy the automatic admin credential to settings.
+    const explicit_token = if (token_v.ptr == &ctx.token_buf) deskDefaults(existing).token else token_v;
+    const merged = mergeConfigure(ctx.gpa, existing, host_v, port_v, explicit_token) catch return 1;
     defer ctx.gpa.free(merged);
     std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = merged }) catch {
         std.debug.print("could not write {s}\n", .{path});
@@ -287,12 +312,10 @@ fn cmdConfigure(ctx: *Ctx, args: []const []const u8) u8 {
     defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
     const authed = std.mem.indexOf(u8, resp.body, "\"authed\":true") != null;
     if (authed) {
-        const email = jsonStr(ctx.gpa, resp.body, "email");
-        defer if (email) |e| ctx.gpa.free(e);
-        out("connected to {s}:{d} as {s}\n", .{ if (host_v.len > 0) host_v else "127.0.0.1", port_v, email orelse "an authenticated user" });
+        out("connected to the local app on port {d}\n", .{port_v});
         return 0;
     }
-    out("reached {s}:{d}, but the token is not accepted there (HTTP {d}) - mint one on that garrett (Settings > API keys, or its data/.desktop_key) and run `garrett --configure --token <key>`\n", .{ if (host_v.len > 0) host_v else "127.0.0.1", port_v, resp.status });
+    out("The local app refused the access key (HTTP {d}). Check the active profile and its local access key.\n", .{resp.status});
     return 1;
 }
 
@@ -325,13 +348,13 @@ pub fn appendDeskModel(ctx: *Ctx, jb: *std.ArrayListUnmanaged(u8), given: bool) 
 /// anything else, keeping bare `veil` = run the daemon). Kept in sync with `dispatch` below.
 pub fn isCommand(sub: []const u8) bool {
     const verbs = [_][]const u8{
-        "cast",        "deploy",        "list",    "ls",      "ps",        "stop",
-        "rm",          "delete",        "events",  "logs",    "watch",     "chat",
-        "sched",       "hub",           "doctor",  "health",  "desktop",   "desk",
-        "help",        "--help",        "-h",      "version", "--version", "exec-tool",
-        "sync-read",   "sync-manifest", "rag",     "themes",  "plugins",   "plug",
-        "dataset",     "set",           "lineage", "swarm",   "--swarm",   "configure",
-        "--configure", "goal",
+        "cast",        "deploy",        "list",      "ls",      "ps",        "stop",
+        "rm",          "delete",        "events",    "logs",    "watch",     "chat",
+        "sched",       "hub",           "doctor",    "health",  "desktop",   "desk",
+        "help",        "--help",        "-h",        "version", "--version", "exec-tool",
+        "sync-read",   "sync-manifest", "rag",       "themes",  "plugins",   "plug",
+        "dataset",     "set",           "lineage",   "swarm",   "--swarm",   "configure",
+        "--configure", "goal",          "temporary",
     };
     for (verbs) |v| if (std.mem.eql(u8, sub, v)) return true;
     return false;
@@ -357,6 +380,7 @@ pub fn dispatch(ctx: *Ctx, sub: []const u8, args: []const []const u8) u8 {
     if (std.mem.eql(u8, sub, "configure") or std.mem.eql(u8, sub, "--configure")) return cmdConfigure(ctx, args);
     if (std.mem.eql(u8, sub, "version") or std.mem.eql(u8, sub, "--version"))
         return cmdVersion(ctx);
+    if (std.mem.eql(u8, sub, "temporary")) return cmdTemporary(ctx, args);
     if (std.mem.eql(u8, sub, "cast")) return cmdCast(ctx, args);
     if (std.mem.eql(u8, sub, "deploy")) return cmdCast(ctx, args); // one-liner ≈ a continuous cast (see cmdCast)
     if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "ps"))
@@ -391,11 +415,12 @@ const HttpErr = error{ Unreachable, ServerError };
 /// One authenticated request to the local server. On a connect-refused it auto-starts the daemon once and
 /// retries, so any verb works from cold. Returns the gpa-owned response (caller frees body) or an error.
 pub fn call(ctx: *Ctx, method: []const u8, path: []const u8, body: ?[]const u8, timeout_s: u32, autostart: bool) HttpErr!httpc.Resp {
+    if (!localHost(ctx.host())) return error.Unreachable;
     var started = false;
     while (true) {
         switch (httpc.request(ctx.io, ctx.gpa, .{
             .method = method,
-            .host = ctx.host(),
+            .host = "", // force numeric loopback, without DNS
             .port = ctx.port,
             .path = path,
             .bearer = ctx.token(),
@@ -691,7 +716,7 @@ fn runtimeReport(ctx: *Ctx) void {
 }
 
 /// `veil cast <goal> [--minutes N] [--minds N] [--model M] [--provider P] [--base-url U] [--key K]
-///                    [--style S] [--name N] [--continuous] [--offline] [--follow]`
+///                    [--style S] [--name N] [--continuous] [--follow]`
 /// POST /api/v1/cast — the swarm door. `deploy` aliases here with --continuous implied (a sustained hive).
 fn cmdCast(ctx: *Ctx, args: []const []const u8) u8 {
     var goal: []const u8 = "";
@@ -705,15 +730,12 @@ fn cmdCast(ctx: *Ctx, args: []const []const u8) u8 {
     var name: []const u8 = "";
     var mode: []const u8 = "";
     var lineage: []const u8 = "";
-    var offline = false;
     var follow = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (flagVal(args, &i, a, "--minutes")) |v| minutes = v else if (flagVal(args, &i, a, "--minds")) |v| minds = v else if (flagVal(args, &i, a, "--model")) |v| model = v else if (flagVal(args, &i, a, "--provider")) |v| provider = v else if (flagVal(args, &i, a, "--base-url")) |v| base_url = v else if (flagVal(args, &i, a, "--key")) |v| key = v else if (flagVal(args, &i, a, "--style")) |v| style = v else if (flagVal(args, &i, a, "--name")) |v| name = v else if (flagVal(args, &i, a, "--lineage")) |v| lineage = v else if (std.mem.eql(u8, a, "--continuous")) {
             mode = "continuous";
-        } else if (std.mem.eql(u8, a, "--offline")) {
-            offline = true;
         } else if (std.mem.eql(u8, a, "--follow") or std.mem.eql(u8, a, "-f")) {
             follow = true;
         } else if (a.len > 0 and a[0] != '-' and goal.len == 0) {
@@ -991,7 +1013,8 @@ fn cmdSched(ctx: *Ctx, args: []const []const u8) u8 {
             defer ctx.gpa.free(kind);
             const nm = jsonStr(ctx.gpa, obj, "name") orelse ctx.gpa.dupe(u8, "") catch continue;
             defer ctx.gpa.free(nm);
-            out("{s: <28}  {s: <7}  {d: <6}  {s}\n", .{ tid[0..@min(tid.len, 28)], kind[0..@min(kind.len, 7)], jsonNum(obj, "runs"), nm });
+            // The listed ID must be usable verbatim with sched run and sched rm.
+            out("{s: <28}  {s: <7}  {d: <6}  {s}\n", .{ tid, kind[0..@min(kind.len, 7)], jsonNum(obj, "runs"), nm });
             any = true;
         }
         if (!any) out("(no scheduled tasks — add one with `garrett sched add …`)\n", .{});
@@ -1037,7 +1060,10 @@ fn cmdSched(ctx: *Ctx, args: []const []const u8) u8 {
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const a = args[i];
-            if (flagVal(args, &i, a, "--name")) |v| name = v else if (flagVal(args, &i, a, "--prompt")) |v| prompt = v else if (flagVal(args, &i, a, "--kind")) |v| kind = v else if (flagVal(args, &i, a, "--every")) |v| every = v else if (flagVal(args, &i, a, "--at")) |v| at_hm = v;
+            if (flagVal(args, &i, a, "--name")) |v| name = v else if (flagVal(args, &i, a, "--prompt")) |v| prompt = v else if (flagVal(args, &i, a, "--kind")) |v| kind = v else if (flagVal(args, &i, a, "--every")) |v| every = v else if (flagVal(args, &i, a, "--at")) |v| at_hm = v else {
+                std.debug.print("unknown sched add option: {s}\n", .{a});
+                return 1;
+            }
         }
         if (name.len == 0 or prompt.len == 0) {
             out("usage: garrett sched add --name N --prompt \"...\" [--kind once|every|daily] [--every MIN] [--at HH:MM]\n", .{});
@@ -1049,8 +1075,29 @@ fn cmdSched(ctx: *Ctx, args: []const []const u8) u8 {
         jstr(ctx.gpa, &jb, name);
         appendStr(ctx.gpa, &jb, "prompt", prompt);
         appendStr(ctx.gpa, &jb, "kind", kind);
-        if (every.len > 0) appendNum(ctx.gpa, &jb, "every_min", every);
-        if (at_hm.len > 0) appendStr(ctx.gpa, &jb, "hm", at_hm);
+        const scheduler = @import("worker/sched.zig");
+        if (std.mem.eql(u8, kind, "every")) {
+            const minutes = std.fmt.parseInt(i64, every, 10) catch 0;
+            if (minutes < 1 or minutes > 527040 or at_hm.len != 0) {
+                std.debug.print("use --kind every --every MIN with 1 to 527040 minutes\n", .{});
+                return 1;
+            }
+            jb.print(ctx.gpa, ",\"every_min\":{d}", .{minutes}) catch return 1;
+        } else if (std.mem.eql(u8, kind, "once") or std.mem.eql(u8, kind, "daily")) {
+            if (scheduler.parseHm(at_hm) == null or every.len != 0) {
+                std.debug.print("use --at HH:MM for a once or daily task\n", .{});
+                return 1;
+            }
+            if (std.mem.eql(u8, kind, "once")) {
+                // A one-off takes an absolute timestamp. Sending only hm makes it due at epoch zero.
+                const now = Io.Timestamp.now(ctx.io, .real).toSeconds();
+                const at = scheduler.computeNextDue("daily", 0, 0, at_hm, 0, 0, now, scheduler.localOffsetSecs());
+                jb.print(ctx.gpa, ",\"at\":{d}", .{at}) catch return 1;
+            } else appendStr(ctx.gpa, &jb, "hm", at_hm);
+        } else {
+            std.debug.print("choose --kind once, daily or every\n", .{});
+            return 1;
+        }
         jb.appendSlice(ctx.gpa, ",\"enabled\":true}") catch return 1;
         const resp = call(ctx, "POST", "/api/v1/sched", jb.items, 8, true) catch return unreachable_msg(ctx);
         defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
@@ -1094,85 +1141,58 @@ fn cmdDesktop(ctx: *Ctx) u8 {
 
 // ------------------------------------------------------------------------------- training sets
 
-/// `veil dataset start|stop|status` — the CLI face of /api/v1/dataset. Recording is server-side, so
-/// this only flips the switch and reports; the capture keeps running after the CLI exits.
-fn cmdDataset(ctx: *Ctx, args: []const []const u8) u8 {
-    const sub = if (args.len > 0) args[0] else "status";
-    if (std.mem.eql(u8, sub, "start")) {
-        var body: [320]u8 = undefined;
-        var esc: [220]u8 = undefined;
-        var n: usize = 0;
-        if (args.len > 1) {
-            for (args[1]) |ch| {
-                if (n + 2 >= esc.len) break;
-                if (ch == '\\' or ch == '"') {
-                    esc[n] = '\\';
-                    n += 1;
-                }
-                esc[n] = if (ch < 0x20) ' ' else ch;
-                n += 1;
-            }
-        }
-        const b = std.fmt.bufPrint(&body, "{{\"label\":\"{s}\"}}", .{esc[0..n]}) catch "{}";
-        const resp = call(ctx, "POST", "/api/v1/dataset/start", b, 10, true) catch return unreachable_msg(ctx);
-        defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
-        if (resp.status != 200) {
-            std.debug.print("could not start (HTTP {d}): {s}\n", .{ resp.status, resp.body[0..@min(resp.body.len, 300)] });
-            return 1;
-        }
-        out("recording — every LLM call and tool run is being captured\n", .{});
-        return datasetStatusOnce(ctx);
-    }
-    if (std.mem.eql(u8, sub, "stop")) {
-        const resp = call(ctx, "POST", "/api/v1/dataset/stop", "{}", 10, true) catch return unreachable_msg(ctx);
-        defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
-        if (resp.status != 200) {
-            std.debug.print("could not stop (HTTP {d}): {s}\n", .{ resp.status, resp.body[0..@min(resp.body.len, 300)] });
-            return 1;
-        }
-        out("set closed and finalized\n", .{});
-        return datasetStatusOnce(ctx);
-    }
-    if (std.mem.eql(u8, sub, "status") or std.mem.eql(u8, sub, "list")) return datasetStatusOnce(ctx);
-    std.debug.print("unknown dataset subcommand '{s}' — start [label] | stop | status\n", .{sub});
-    return 1;
+fn cmdDataset(_: *Ctx, args: []const []const u8) u8 {
+    out("Server-wide recording is disabled. Existing datasets are unchanged.\n", .{});
+    return if (args.len == 0 or std.mem.eql(u8, args[0], "status") or std.mem.eql(u8, args[0], "list")) 0 else 1;
 }
 
-fn datasetStatusOnce(ctx: *Ctx) u8 {
-    const resp = call(ctx, "GET", "/api/v1/dataset", null, 8, true) catch return unreachable_msg(ctx);
-    defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
-    if (resp.status != 200) {
-        std.debug.print("status failed (HTTP {d})\n", .{resp.status});
+fn cmdTemporary(ctx: *Ctx, args: []const []const u8) u8 {
+    if (args.len != 0 or !localHost(ctx.host())) {
+        out("Use garrett temporary with no arguments on this computer. Nothing was submitted.\n", .{});
+        return 2;
+    }
+    if (ctx.token_len == 0) {
+        out("Temporary questions require a running local app and a local access key. Nothing was submitted.\n", .{});
         return 1;
     }
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.gpa, resp.body, .{}) catch {
-        std.debug.print("unparseable status reply\n", .{});
+    const chat = @import("private_chat.zig");
+    out("Temporary hosted question. Sent to Garrett under your account. No harness chat history or tools.\nTerminal history and service records may remain. Enter one line, up to 1536 UTF-8 bytes.\n> ", .{});
+    var buf: [1536]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const input = (chat.readLine(ctx.io, &buf) catch {
+        out("Invalid or oversized input. Nothing was sent.\n", .{});
+        return 2;
+    }) orelse return 0;
+    if (input.len == 0) return 0;
+    const body = std.json.Stringify.valueAlloc(ctx.gpa, .{ .text = input }, .{}) catch return 1;
+    defer ctx.gpa.free(body);
+    defer std.crypto.secureZero(u8, body);
+    // No autostart or retry. A signed-in local server must already be running.
+    const resp = call(ctx, "POST", "/api/v1/garrett/temporary", body, 310, false) catch {
+        out("Temporary chat requires a running local app with a signed-in account.\n", .{});
         return 1;
     };
-    defer parsed.deinit();
-    const o = if (parsed.value == .object) parsed.value.object else return 1;
-    const rec = if (o.get("recording")) |v| (v == .bool and v.bool) else false;
-    if (rec) {
-        out("recording {s}: {d} examples, {d} calls, {d} tool runs\n", .{
-            if (o.get("id")) |v| (if (v == .string) v.string else "?") else "?",
-            if (o.get("examples")) |v| (if (v == .integer) v.integer else 0) else 0,
-            if (o.get("calls")) |v| (if (v == .integer) v.integer else 0) else 0,
-            if (o.get("tool_runs")) |v| (if (v == .integer) v.integer else 0) else 0,
-        });
-    } else out("not recording\n", .{});
-    if (o.get("root")) |v| if (v == .string) out("  sets dir: {s}\n", .{v.string});
-    if (o.get("sets")) |sv| if (sv == .array) {
-        for (sv.array.items) |s| {
-            if (s != .object) continue;
-            const so = s.object;
-            out("  {s: <28} {d: >6} examples  {s}\n", .{
-                if (so.get("id")) |v| (if (v == .string) v.string else "?") else "?",
-                if (so.get("examples")) |v| (if (v == .integer) v.integer else 0) else 0,
-                if (so.get("label")) |v| (if (v == .string) v.string else "") else "",
-            });
-        }
-    };
+    defer ctx.gpa.free(resp.body);
+    defer std.crypto.secureZero(u8, resp.body);
+    if (resp.status != 200) {
+        out("Temporary request unsuccessful (HTTP {d}). No retry was made.\n", .{resp.status});
+        return 1;
+    }
+    const decoded = std.json.parseFromSlice(struct { reply: []const u8 }, ctx.gpa, resp.body, .{}) catch return 1;
+    defer decoded.deinit();
+    chat.showReply(ctx.io, decoded.value.reply);
     return 0;
+}
+
+fn localHost(host: []const u8) bool {
+    return host.len == 0 or std.mem.eql(u8, host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "localhost");
+}
+
+test "privacy: CLI credentials cannot travel to a remote HTTP host" {
+    try std.testing.expect(localHost(""));
+    try std.testing.expect(localHost("localhost"));
+    try std.testing.expect(!localHost("example.org"));
+    try std.testing.expect(!localHost("127.0.0.1.example.org"));
 }
 
 fn cmdHelp() u8 {
@@ -1181,10 +1201,13 @@ fn cmdHelp() u8 {
         \\
         \\USAGE
         \\  garrett                      open the app: desktop window + its server, in ONE process
+        \\  garrett temporary            one hosted question from stdin, no local chat history
+        \\  garrett private --port PORT --model LOCAL_MODEL
+        \\                               text-only chat with a trusted model on 127.0.0.1, no sign-in
         \\  garrett --server-only        run the server alone (headless hosts, service managers)
         \\  garrett <command> [args]     talk to the running server (auto-starts it if needed)
-        \\  garrett --configure          connect this CLI to a garrett (host, port, token) - the desk's own settings file,
-        \\                               so a configured desk needs nothing more; headless boxes start here
+        \\  garrett --configure          configure the local app port and optional token in desktop settings,
+        \\                               where an explicitly supplied token is stored in plain text
         \\
         \\SWARMS
         \\  --swarm "<goal>" [flags]     cast a swarm and WATCH it: every mind's step on the right, one chat line
@@ -1193,7 +1216,7 @@ fn cmdHelp() u8 {
         \\      --minutes N  --model M  --provider P  --lineage <id>  --once  --background (no terminal view)
         \\  cast "<goal>" [flags]        deploy a swarm to work a goal
         \\      --minutes N  --minds N  --model M  --provider P  --base-url U  --key K
-        \\      --style S  --name N  --continuous  --offline  --follow
+        \\      --style S  --name N  --continuous  --follow
         \\      --lineage <id>           persist this swarm's memory under <id> so re-casts COMPOUND (get better over time)
         \\  deploy "<goal>" [flags]      alias for cast --continuous (a sustained hive)
         \\  list | ls                    list your swarms
@@ -1209,11 +1232,6 @@ fn cmdHelp() u8 {
         \\  goal "<what to achieve>"     a GOAL LOOP: pick the next best improvement, do it, measure it, repeat;
         \\      [--budget N] [--forever] [--check "<cmd>"] [--conv id]   ends when achieved, spent, or nothing improves
         \\                               in any chat: /goal <text>   /goal   /goal stop   /goal resume
-        \\
-        \\TRAINING SETS (capture everything for a fine-tune — see <data>/sets/<id>/README.md)
-        \\  dataset start [label]        record every LLM call + tool run into a new set
-        \\  dataset stop                 close the set out (finalizes meta.json)
-        \\  dataset status               is a set recording, what has it captured, what exists
         \\
         \\MODEL TRIO (environment, read by `garrett chat`)
         \\  Every LLM call carries a role, and each role can run on a different model. Set what you want;
@@ -1237,6 +1255,7 @@ fn cmdHelp() u8 {
         \\SCHEDULED TASKS
         \\  sched list                   list scheduled tasks
         \\  sched add --name N --prompt "..." [--kind once|every|daily] [--every MIN] [--at HH:MM]
+        \\    once runs at the next --at time. Daily (default) also needs --at. Every needs --every.
         \\  sched run <id>               run a task now
         \\  sched rm <id>                delete a task
         \\

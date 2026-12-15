@@ -7,7 +7,7 @@
 //!   GET /api/v1/garrett/account[?refresh=1]
 //!
 //! Nothing here is the app's own: the plan names and prices are the service's price list, read each time, and
-//! `member` is the service's own plan id (max, or the operator's admin). The desk shows these and decides
+//! `member` means an active Max plan or the operator's admin account. The desk shows these and decides
 //! what a membership opens (desk/src/garrett.zig); buying and changing a plan happen in the dashboard.
 //!
 //! The answer is kept for FRESH_S so the desk's poll is not one service call each. No copy is written to disk.
@@ -89,8 +89,9 @@ fn int(v: std.json.Value, key: []const u8, absent: i64) i64 {
 
 /// The service's answer (the tool's structured result), flattened. Strings point into `v`.
 pub fn flatten(v: std.json.Value) Account {
-    var a: Account = .{ .ok = true };
     const billing = obj(v, "billing");
+    if (billing != .object or obj(billing, "active") != .bool) return .{};
+    var a: Account = .{ .ok = true };
     a.plan = str(billing, "plan");
     a.active = flag(billing, "active");
     a.agent_active = flag(billing, "agent_active");
@@ -98,7 +99,7 @@ pub fn flatten(v: std.json.Value) Account {
     a.access_until = int(billing, "access_until", 0);
     a.cancel = flag(billing, "cancel_at_period_end");
     a.saved_chats = int(billing, "saved_chats", -1);
-    a.member = std.mem.eql(u8, a.plan, "max") or std.mem.eql(u8, a.plan, "admin");
+    a.member = (a.active and std.mem.eql(u8, a.plan, "max")) or std.mem.eql(u8, a.plan, "admin");
     a.email = str(v, "email");
     a.workspace = str(obj(v, "workspace"), "label");
 
@@ -119,19 +120,16 @@ pub fn flatten(v: std.json.Value) Account {
     }
     const month = obj(allowance, "resources");
     if (flag(month, "enabled")) {
-        a.month_on = true;
-        a.month_limit = int(month, "limit", 0);
-        a.month_used = int(month, "used", 0);
-        a.month_remaining = int(month, "remaining", 0);
-        a.month_reset = int(month, "reset_at", 0);
         // The app spends AI credits only. Where the service breaks the month down, count that part alone:
         // its total also holds hosted-compute credits, which would read as credits left after AI ran out.
         const ai = obj(obj(month, "buckets"), "ai");
-        if (obj(ai, "limit") == .integer) {
-            a.month_limit = int(ai, "limit", 0);
-            a.month_used = int(ai, "used", 0);
-            a.month_remaining = int(ai, "remaining", 0);
-        }
+        const bucket = if (ai == .object) ai else month;
+        a.month_limit = int(bucket, "limit", -1);
+        a.month_used = int(bucket, "used", 0);
+        a.month_remaining = int(bucket, "remaining", -1);
+        a.month_reset = int(month, "reset_at", 0);
+        // Unreported and unlimited allowances must never look like an exhausted balance.
+        a.month_on = a.month_remaining >= 0;
     }
     const credits = obj(allowance, "credits");
     a.wallet = int(credits, "balance", -1);
@@ -179,6 +177,15 @@ pub fn render(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), signed_i
 
 var kept_mtx: std.Io.Mutex = .init;
 var kept_uid: u64 = 0;
+var kept_owner: ?garrett_seal.OwnerKey = null;
+
+/// Only a service-confirmed account in this process may identify a backup source.
+pub fn confirmedOwner(io: std.Io, uid: u64) ?garrett_seal.OwnerKey {
+    kept_mtx.lockUncancelable(io);
+    defer kept_mtx.unlock(io);
+    return if (kept_uid == uid and kept_len != 0) kept_owner else null;
+}
+
 var kept_at: i64 = 0;
 var kept_len: usize = 0;
 var kept: [4096]u8 = undefined;
@@ -191,15 +198,17 @@ fn keptFor(io: std.Io, uid: u64, out: *[4096]u8) ?[]const u8 {
     return out[0..kept_len];
 }
 
-fn keep(io: std.Io, uid: u64, body: []const u8, member: bool) void {
+fn keep(io: std.Io, uid: u64, body: []const u8, member: bool, gen: u64, email: []const u8) void {
     if (body.len > kept.len) return;
     kept_mtx.lockUncancelable(io);
     defer kept_mtx.unlock(io);
+    if (gen != garrett_seal.generation()) return;
     last_uid = uid;
     last_member = member;
     @memcpy(kept[0..body.len], body);
     kept_len = body.len;
     kept_uid = uid;
+    kept_owner = garrett_seal.ownerKey(email);
     kept_at = nowS(io);
 }
 
@@ -207,7 +216,9 @@ fn keep(io: std.Io, uid: u64, body: []const u8, member: bool) void {
 pub fn forget(io: std.Io) void {
     kept_mtx.lockUncancelable(io);
     defer kept_mtx.unlock(io);
+    std.crypto.secureZero(u8, &kept);
     kept_len = 0;
+    kept_owner = null;
     last_member = null;
 }
 
@@ -233,6 +244,7 @@ fn lastStanding(io: std.Io, uid: u64, fresh_only: bool) ?bool {
 }
 
 pub fn standing(app: *App, uid: u64) Standing {
+    const gen = garrett_seal.generation();
     if (lastStanding(app.io, uid, true)) |m| return if (m) .member else .not_member;
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
@@ -241,10 +253,12 @@ pub fn standing(app: *App, uid: u64) Standing {
     const c: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = creds.mcp_url, .token = creds.token };
     if (garrett.rpc(c, "tools/call", "{\"name\":\"garrett_account\",\"arguments\":{}}")) |raw| {
         defer app.gpa.free(raw);
-        if (structured(a, raw)) |v| {
+        if (structured(a, raw)) |v| valid: {
             const acct = flatten(v);
+            if (!acct.ok) break :valid;
             var out: std.ArrayListUnmanaged(u8) = .empty;
-            if (render(a, &out, true, acct, nowS(app.io))) |_| keep(app.io, uid, out.items, acct.member) else |_| {}
+            if (render(a, &out, true, acct, nowS(app.io))) |_| keep(app.io, uid, out.items, acct.member, gen, acct.email) else |_| {}
+            if (gen != garrett_seal.generation()) return .unknown;
             return if (acct.member) .member else .not_member;
         }
     }
@@ -274,6 +288,7 @@ pub fn account(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .JSON;
     const q = try req.query();
     const refresh = std.mem.eql(u8, q.get("refresh") orelse "0", "1");
+    const gen = garrett_seal.generation();
     var kb: [4096]u8 = undefined;
     if (!refresh) if (keptFor(app.io, u.id, &kb)) |body| {
         res.body = try res.arena.dupe(u8, body);
@@ -294,11 +309,16 @@ pub fn account(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         defer app.gpa.free(raw);
         if (structured(a, raw)) |v| acct = flatten(v);
     }
+    if (gen != garrett_seal.generation()) {
+        res.status = 409;
+        try res.json(.{ .ok = false, .connected = false }, .{});
+        return;
+    }
     try render(a, &out, true, acct, nowS(app.io));
     // Only an answer the service gave is kept: an unreachable service is asked again on the next poll.
-    if (acct.ok) keep(app.io, u.id, out.items, acct.member);
+    if (acct.ok) keep(app.io, u.id, out.items, acct.member, gen, acct.email);
     // The service has said whose sign-in this is: that account's chats are opened, every other account's sealed.
-    if (acct.ok) garrett_seal.kick(app, u.id, acct.email);
+    if (acct.ok) garrett_seal.kickFor(app, u.id, acct.email, gen);
     res.body = try res.arena.dupe(u8, out.items);
 }
 
@@ -308,6 +328,8 @@ fn structured(a: std.mem.Allocator, raw: []const u8) ?std.json.Value {
     const result = obj(root, "result");
     if (flag(result, "isError")) return null;
     const value = obj(result, "structuredContent");
+    const ok = obj(value, "ok");
+    if (ok == .bool and !ok.bool) return null;
     return if (value == .object) value else null;
 }
 
@@ -430,10 +452,9 @@ pub fn billingLink(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try std.fmt.allocPrint(a, "{{\"name\":\"garrett_billing_link\",\"arguments\":{{\"intent\":\"{s}\"}}}}", .{b.intent});
     const raw = garrett.rpc(c, "tools/call", params) orelse return res.json(.{ .ok = false, .err = "Agent Garrett could not be reached." }, .{});
     defer app.gpa.free(raw);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .allocate = .alloc_always }) catch return res.json(.{ .ok = false, .err = "Agent Garrett sent an answer this app could not read." }, .{});
-    const v = obj(obj(root, "result"), "structuredContent");
+    const v = structured(a, raw) orelse return res.json(.{ .ok = false, .err = "Agent Garrett did not return a billing page. Open the dashboard to manage billing." }, .{});
     const url = str(v, "url");
-    if (v != .object or !billingUrlAllowed(url)) return res.json(.{ .ok = false, .err = "Agent Garrett did not return a billing page. Open the dashboard to manage billing." }, .{});
+    if (!billingUrlAllowed(url)) return res.json(.{ .ok = false, .err = "Agent Garrett did not return a billing page. Open the dashboard to manage billing." }, .{});
     // A purchase or plan change is about to happen in the browser: the kept account answer is read again after it.
     forget(app.io);
     return res.json(.{ .ok = true, .url = url, .hosted = flag(v, "hosted"), .reason = str(v, "reason") }, .{});
@@ -456,16 +477,91 @@ test "only a membership starts a swarm or a tater-tot, and the last answer stand
     try std.testing.expect(refusal(.member) == null);
     for ([_]Standing{ .not_member, .signed_out, .unknown }) |s| try std.testing.expect(refusal(s) != null);
     try std.testing.expect(lastStanding(io, 7, false) == null);
-    keep(io, 7, "{}", true);
+    const gen = garrett_seal.generation();
+    keep(io, 7, "{}", true, gen, "test@example.test");
     try std.testing.expectEqual(@as(?bool, true), lastStanding(io, 7, true));
     try std.testing.expect(lastStanding(io, 8, false) == null);
-    keep(io, 7, "{}", false);
+    try std.testing.expect(confirmedOwner(io, 7) != null and confirmedOwner(io, 8) == null);
+    keep(io, 7, "{}", false, gen, "test@example.test");
     try std.testing.expectEqual(@as(?bool, false), lastStanding(io, 7, false));
+    garrett_seal.forget(io);
     forget(io);
+    keep(io, 7, "{}", true, gen, "test@example.test"); // A response from before logout cannot refill the cache.
     try std.testing.expect(lastStanding(io, 7, false) == null);
+    try std.testing.expect(confirmedOwner(io, 7) == null);
 }
 
 const tt = std.testing;
+
+test "billing handoff refreshes the cached plan, handles dashboard fallback, and refuses failed offers" {
+    const fake = @import("../worker/fakehttp.zig");
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const probe = std.process.run(gpa, io, .{ .argv = &.{ "curl", "--version" }, .stdout_limit = .limited(16 << 10) }) catch return error.SkipZigTest;
+    gpa.free(probe.stdout);
+    gpa.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.SkipZigTest;
+    const ta = try http.testApp(gpa, io, "zig-billing-handoff-tmp");
+    defer ta.deinit();
+    forget(io);
+    defer forget(io);
+    const email = "billing@example.invalid";
+    try ta.auth.register(email, "local test only");
+    const token = try ta.auth.login(email, "local test only");
+    defer gpa.free(token);
+    const cookie = try std.fmt.allocPrint(gpa, http.COOKIE ++ "={s}", .{token});
+    defer gpa.free(cookie);
+    const uid = ta.auth.whoami(token).?.id;
+    const routes = [_]fake.Route{
+        .{ .method = "POST", .path = "/mcp", .has = &.{"\"garrett_account\""}, .times = 1, .reply = fake.wire(
+            \\{"result":{"structuredContent":{"billing":{"plan":"agent","active":true}}}}
+        ) },
+        .{ .method = "POST", .path = "/mcp", .has = &.{ "\"garrett_billing_link\"", "\"intent\":\"plan\"", "\"plan\":\"max\"" }, .reply = fake.wire(
+            \\{"result":{"structuredContent":{"hosted":true,"url":"https://checkout.stripe.com/c/pay/fixture"}}}
+        ) },
+        .{ .method = "POST", .path = "/mcp", .has = &.{"\"garrett_account\""}, .reply = fake.wire(
+            \\{"result":{"structuredContent":{"billing":{"plan":"max","active":true}}}}
+        ) },
+        .{ .method = "POST", .path = "/mcp", .has = &.{"\"intent\":\"manage\""}, .reply = fake.wire(
+            \\{"result":{"structuredContent":{"url":"https://agent.garrettstimpson.ca/dashboard#billing-panel","reason":"Use the dashboard"}}}
+        ) },
+        .{ .method = "POST", .path = "/mcp", .has = &.{"\"intent\":\"credits\""}, .reply = fake.wire(
+            \\{"result":{"isError":true,"structuredContent":{"url":"https://checkout.stripe.com/c/pay/failed"}}}
+        ) },
+    };
+    var srv: fake.Server = undefined;
+    try srv.startRouted(io, &routes, fake.wire("{}"));
+    defer srv.stop();
+    var url_buf: [80]u8 = undefined;
+    ta.app.garrett_mcp_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/mcp", .{srv.port});
+    try ta.vault.putOAuth(uid, garrett_oauth.PROVIDER, "test-access", "test-refresh", nowS(io) + 3600, "fixture", ta.app.garrett_mcp_url);
+    try tt.expectEqual(Standing.not_member, standing(&ta.app, uid));
+    try tt.expectEqual(Standing.not_member, standing(&ta.app, uid)); // cached
+    for ([_][]const u8{ "plan", "manage", "credits" }, 0..) |intent, i| {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.header("cookie", cookie);
+        web.json(.{ .intent = intent, .plan = if (i == 0) "max" else "" });
+        try billingLink(&ta.app, web.req, web.res);
+        try web.expectStatus(200);
+        const reply = try web.getJson();
+        try tt.expectEqual(i != 2, flag(reply, "ok"));
+        switch (i) {
+            0 => {
+                try tt.expect(flag(reply, "hosted"));
+                try tt.expectEqualStrings("https://checkout.stripe.com/c/pay/fixture", str(reply, "url"));
+                try tt.expectEqual(Standing.member, standing(&ta.app, uid));
+            },
+            1 => {
+                try tt.expect(!flag(reply, "hosted"));
+                try tt.expectEqualStrings("Use the dashboard", str(reply, "reason"));
+            },
+            else => try tt.expectEqualStrings("", str(reply, "url")),
+        }
+    }
+}
 
 test "the month's count is the AI part alone where the service breaks it down" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -514,14 +610,30 @@ test "the account flattens to what the desk shows, with the service's own names 
     try tt.expectEqual(@as(i64, 7), int(back, "checked_at", 0));
 }
 
-test "membership is the service's Max plan or its operator, and nothing else" {
+test "membership requires active Max or operator status even when the plan name outlives access" {
     var arena = std.heap.ArenaAllocator.init(tt.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     inline for (.{ .{ "max", true }, .{ "admin", true }, .{ "agent", false }, .{ "security", false }, .{ "chat", false }, .{ "none", false }, .{ "", false } }) |case| {
-        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"billing\":{\"plan\":\"" ++ case[0] ++ "\"}}", .{});
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"billing\":{\"plan\":\"" ++ case[0] ++ "\",\"active\":true,\"cancel_at_period_end\":true}}", .{});
         try tt.expectEqual(case[1], flatten(v).member);
     }
+    const expired = flatten(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"billing\":{\"plan\":\"max\",\"active\":false}}", .{}));
+    try tt.expect(expired.ok and !expired.member);
+    const partial = flatten(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"billing\":{\"plan\":\"max\"}}", .{}));
+    try tt.expect(!partial.ok and !partial.member);
+}
+
+test "an unknown AI balance neither spends runtime credits nor sends the customer to checkout" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const body =
+        \\{"billing":{"plan":"agent","active":true},"model_allowance":{"resources":{"enabled":true,
+        \\ "remaining":60,"limit":1060,"buckets":{"ai":{"limit":1000,"remaining":null}}}}}
+    ;
+    const acct = flatten(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}));
+    try tt.expect(acct.ok and !acct.month_on);
+    try tt.expectEqual(@as(i64, -1), acct.month_remaining);
 }
 
 test "an account with no limits and no allowance report reads as unlimited and unknown, not as zero left" {
@@ -545,6 +657,7 @@ test "an error answer from the service is not an account" {
     const a = arena.allocator();
     try tt.expect(structured(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"error\":\"x\"},\"isError\":true}}") == null);
     try tt.expect(structured(a, "{\"error\":\"MCP access requires a paid plan\"}") == null);
+    try tt.expect(structured(a, "{\"result\":{\"structuredContent\":{\"ok\":false,\"url\":\"https://checkout.stripe.com/c/pay/x\"}}}") == null);
     try tt.expect(structured(a, "not json") == null);
 }
 

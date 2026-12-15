@@ -37,6 +37,9 @@ pub const App = struct {
     data: []const u8,
     server_key: [32]u8,
     open_registration: bool = false,
+    // Desk may open sign-up on this computer until the server stops. This
+    // never changes the bind address or the deployment's registration flag.
+    local_registration: std.atomic.Value(bool) = .init(false),
     cf_account_id: []const u8 = "",
     workers_ai_token: []const u8 = "",
     retention_days: u32 = 14,
@@ -141,25 +144,52 @@ pub fn metered(app: *App, u: User) bool {
     return app.production and app.ledger != null and !app.auth.isAdmin(u);
 }
 
+/// Tabs share a session cookie. A request made by a page that still shows
+/// the previous workspace must not run under the newly authenticated user.
+/// This optional consistency check can only reject an authenticated request.
+pub fn matchesWorkspace(req: *httpz.Request, res: *httpz.Response, uid: u64) bool {
+    const expected = req.header("x-garrett-workspace") orelse return true;
+    var buf: [20]u8 = undefined;
+    const current = std.fmt.bufPrint(&buf, "{d}", .{uid}) catch unreachable;
+    if (std.mem.eql(u8, expected, current)) return true;
+    res.status = 409;
+    res.header("X-Garrett-Workspace-Changed", "1");
+    res.content_type = .JSON;
+    res.body = "{\"ok\":false,\"err\":\"This browser is using a different workspace. Reopen the Web App to continue.\"}";
+    return false;
+}
+
 pub fn requireUser(app: *App, req: *httpz.Request, res: *httpz.Response) ?User {
+    return (requireIdentity(app, req, res) orelse return null).user;
+}
+
+pub const Identity = struct {
+    user: User,
+    source: enum { session, api_key },
+};
+
+/// Report the credential that actually authenticated this request. A browser
+/// session takes precedence even if the request also carries a bearer header.
+pub fn requireIdentity(app: *App, req: *httpz.Request, res: *httpz.Response) ?Identity {
     // BANNED IS CHECKED HERE, on BOTH paths. setBanned drops the user's sessions, which closed the
     // cookie door — but an API key is verified straight against the key store and userById returns the
     // record regardless of `banned`, so a banned account holding an nlk_ key kept full access and ban
     // was not actually a moderation primitive. Login already refuses a banned user (auth_core:172);
     // this is the same refusal for a request that arrives already holding a credential.
     if (sessionToken(req)) |tok| if (app.auth.whoami(tok)) |u| {
+        if (!matchesWorkspace(req, res, u.id)) return null;
         if (u.banned) {
             forbidden(res, "this account is suspended") catch {};
             return null;
         }
-        return u;
+        return .{ .user = u, .source = .session };
     };
     if (app.keys) |ks| if (apiKeyFromReq(req)) |k| if (ks.verify(k)) |uid| if (app.auth.userById(uid)) |u| {
         if (u.banned) {
             forbidden(res, "this account is suspended") catch {};
             return null;
         }
-        return u;
+        return .{ .user = u, .source = .api_key };
     };
     unauth(res) catch {};
     return null;
@@ -187,7 +217,17 @@ pub fn viaProxy(req: *httpz.Request) bool {
     return req.header("cf-connecting-ip") != null or req.header("x-forwarded-for") != null or req.header("cf-ray") != null;
 }
 
-fn isLoopbackPeer(addr: std.Io.net.IpAddress) bool {
+pub fn directLocal(req: *httpz.Request) bool {
+    return isLoopbackPeer(req.address) and !viaProxy(req) and req.header("forwarded") == null and
+        req.header("x-forwarded-host") == null and req.header("x-forwarded-proto") == null and req.header("x-real-ip") == null;
+}
+
+pub fn registrationOpen(app: *App, req: *httpz.Request) bool {
+    return !viaProxy(req) and (app.open_registration or
+        (directLocal(req) and app.local_registration.load(.acquire)));
+}
+
+pub fn isLoopbackPeer(addr: std.Io.net.IpAddress) bool {
     return switch (addr) {
         .ip4 => |a| a.bytes[0] == 127,
         .ip6 => |a| blk: {
