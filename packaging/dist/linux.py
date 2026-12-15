@@ -15,7 +15,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "linux.json").read_text())
 VERSION = CONFIG["version"]
-STAMP = 1797351458
+STAMP = 1797358270
 RPM_RELEASE = 1
 NAME = "agent-garrett"
 DESC = "AI desktop assistant with local tools, scheduled tasks and chat"
@@ -76,6 +76,24 @@ def stage(root, archive, arch):
     put(root / "usr/share/doc/agent-garrett/copyright", (lib / "LICENSE").read_bytes())
 
 
+PAYLOAD = (
+    "usr/bin/agent-garrett",
+    "usr/lib/agent-garrett/garrett",
+    "usr/lib/agent-garrett/bin/neuron",
+    "usr/lib/agent-garrett/LICENSE",
+    "usr/share/applications/agent-garrett.desktop",
+    "usr/share/icons/hicolor/128x128/apps/agent-garrett.png",
+    "usr/share/doc/agent-garrett/copyright",
+)
+
+
+def copy_payload(root, dest):
+    for name in PAYLOAD:
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, target)
+
+
 def portable(root, output, arch):
     run("tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", f"--mtime=@{STAMP}",
         "--transform", "s,^usr,agent-garrett,", "-czf", output / f"agent-garrett-{VERSION}-linux-{arch}.tar.gz",
@@ -85,8 +103,8 @@ def portable(root, output, arch):
 def deb(root, work, output, arch):
     cpu = CONFIG[arch]["deb"]
     pkg = work / "debian"
-    shutil.copytree(root, pkg)
-    size = sum(p.stat().st_size for p in pkg.rglob("*") if p.is_file())
+    copy_payload(root, pkg)
+    size = sum((pkg / name).stat().st_size for name in PAYLOAD)
     put(pkg / "DEBIAN/control", f"""Package: agent-garrett
 Version: {VERSION}
 Section: utils
@@ -162,8 +180,8 @@ def rebuild_rpm(archive, output, arch):
 
 def archpkg(root, work, output, cpu):
     pkg = work / "arch"
-    shutil.copytree(root, pkg)
-    size = sum(p.stat().st_size for p in pkg.rglob("*") if p.is_file())
+    copy_payload(root, pkg)
+    size = sum((pkg / name).stat().st_size for name in PAYLOAD)
     put(pkg / ".PKGINFO", f"""pkgname = agent-garrett-bin
 pkgbase = agent-garrett-bin
 pkgver = {VERSION}-1
@@ -186,7 +204,8 @@ depend = libxi
 depend = libxinerama
 depend = xdg-utils
 """)
-    for p in pkg.rglob("*"):
+    paths = [pkg / name for name in (*PAYLOAD, ".PKGINFO")]
+    for p in paths + [pkg / parent for name in PAYLOAD for parent in Path(name).parents if parent != Path(".")]:
         os.utime(p, (STAMP, STAMP))
     ownership = ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"]
     run("bsdtar", "--format=mtree", "--options", "!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link",
@@ -199,7 +218,7 @@ depend = xdg-utils
 def appimage(root, work, output, runtime, arch, cpu):
     check(runtime, CONFIG[arch]["runtime"])
     appdir = work / "AppDir"
-    shutil.copytree(root, appdir)
+    copy_payload(root, appdir)
     put(appdir / "AppRun", '#!/bin/sh\nset -eu\nexec "$(dirname "$0")/usr/bin/agent-garrett" "$@"\n', 0o755)
     put(appdir / "agent-garrett.desktop", DESKTOP)
     put(appdir / "agent-garrett.png", ICON.read_bytes())

@@ -24,7 +24,7 @@ jobs:
           profile="$RUNNER_TEMP/garrett-profile"
           nix flake lock "path:$flake"
           nix profile install --profile "$profile" "path:$flake"
-          python3 packaging/dist/smoke-managed.py "$profile/bin/agent-garrett" 1.1.57
+          python3 packaging/dist/smoke-managed.py "$profile/bin/agent-garrett" 1.1.58
           nix profile remove --profile "$profile" --all
           test ! -e "$profile/bin/agent-garrett"
       - uses: actions/upload-artifact@v4

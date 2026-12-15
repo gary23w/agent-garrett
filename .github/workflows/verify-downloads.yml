@@ -60,12 +60,12 @@ jobs:
           persist-credentials: false
       - name: Test the published universal Mac application
         run: |
-          archive=Agent-Garrett-1.1.57-universal-macos.zip
-          curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.57/$archive" -o "$archive"
+          archive=Agent-Garrett-1.1.58-universal-macos.zip
+          curl --retry 3 -fsSL "https://github.com/gary23w/agent-garrett/releases/download/v1.1.58/$archive" -o "$archive"
           grep -F "$archive" packaging/dist/checksums.txt | shasum -a 256 --check
           ditto -x -k "$archive" .
           codesign --verify --deep --strict "Agent Garrett.app"
-          python3 packaging/dist/smoke-managed.py "Agent Garrett.app/Contents/MacOS/AgentGarrett" 1.1.57
+          python3 packaging/dist/smoke-managed.py "Agent Garrett.app/Contents/MacOS/AgentGarrett" 1.1.58
   upgrade:
     strategy:
       fail-fast: false

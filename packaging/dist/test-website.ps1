@@ -33,7 +33,7 @@ $env:GARRETT_VERSION = if ($Channel -eq 'live') { $null } else { $candidateVersi
 if ((Get-ItemProperty -LiteralPath $key).InstallLocation -ne $location) { throw 'Missing install entry' }
 if ((New-Object -ComObject WScript.Shell).CreateShortcut($linkPath).TargetPath -ne "$location\garrett.exe") { throw 'Wrong shortcut' }
 if ((Get-FileHash -LiteralPath "$location\uninstall.ps1").Hash -ne (Get-FileHash -LiteralPath 'scripts/install.ps1').Hash) { throw 'Wrong uninstaller' }
-if ((& "$location\garrett.exe" --build-version) -ne '1.1.57') { throw 'Wrong app version' }
+if ((& "$location\garrett.exe" --build-version) -ne '1.1.58') { throw 'Wrong app version' }
 $env:GARRETT_UNINSTALL = '1'
 & "$location\uninstall.ps1"
 if ((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $linkPath) -or (Test-Path -LiteralPath "$location\garrett.exe")) { throw 'Incomplete removal' }
