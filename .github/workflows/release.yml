@@ -62,7 +62,8 @@ jobs:
         shell: pwsh
         env:
           GARRETT_BUILD_ARCH: ${{ matrix.name == 'windows-arm64' && 'arm64' || 'x86_64' }}
-        run: ./scripts/check.ps1 -Full
+        # The x64 compiler runs under emulation on Windows ARM and needs longer than the default 600 s.
+        run: ./scripts/check.ps1 -Full -TimeoutSec ${{ matrix.name == 'windows-arm64' && 1200 || 600 }}
       - name: Test and build on Linux and macOS
         if: runner.os != 'Windows'
         run: sh scripts/check.sh --full

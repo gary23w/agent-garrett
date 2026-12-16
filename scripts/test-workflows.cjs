@@ -1632,8 +1632,12 @@ test('an old install cache is replaced by the Garrett login and title', async t 
   });
   await page.goto(local);
   await page.waitForSelector('#auEmail');
-  await page.waitForFunction(async () => navigator.serviceWorker.controller && !(await caches.keys()).includes('veil-shell-old'));
-  assert.ok((await page.evaluate(() => caches.keys())).includes('unrelated-cache'));
+  // The worker removes old caches before it claims the page. Keep this check
+  // synchronous: waitForFunction treats the promise from an async one as true.
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  const cacheNames = await page.evaluate(() => caches.keys());
+  assert.ok(!cacheNames.includes('veil-shell-old'));
+  assert.ok(cacheNames.includes('unrelated-cache'));
   assert.equal(await page.title(), 'Agent Garrett');
   disconnected = true;
   await assert.rejects(fetch(local + '/api/v1/health', { signal: AbortSignal.timeout(2000) }));
