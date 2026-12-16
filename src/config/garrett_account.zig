@@ -57,7 +57,19 @@ pub const Account = struct {
     url_billing: []const u8 = "",
     url_chat: []const u8 = "",
     url_dashboard: []const u8 = "",
+    /// Every plan a billing link can start or change to, in the service's order, with its name and monthly price.
+    plans: [PLANS.len]Plan = [_]Plan{.{}} ** PLANS.len,
+    n_plans: usize = 0,
 };
+
+pub const Plan = struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0 };
+/// The plans the billing route takes.
+const PLANS = [_][]const u8{ "chat", "agent", "security", "max", "family" };
+
+fn buyable(id: []const u8) bool {
+    for (PLANS) |p| if (std.mem.eql(u8, p, id)) return true;
+    return false;
+}
 
 fn nowS(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toSeconds();
@@ -78,10 +90,13 @@ fn flag(v: std.json.Value, key: []const u8) bool {
     return got == .bool and got.bool;
 }
 
+/// Above any real count, and small enough that what is drawn from one (a bar, a sum) cannot overflow.
+const MOST = 9_000_000_000_000_000;
+
 /// A count, or `absent` when the service sent null (no limit) or nothing.
 fn int(v: std.json.Value, key: []const u8, absent: i64) i64 {
     return switch (obj(v, key)) {
-        .integer => |n| n,
+        .integer => |n| std.math.clamp(n, -MOST, MOST),
         .float => |f| if (f >= 0 and f < 9.0e15) @intFromFloat(f) else absent,
         else => absent,
     };
@@ -109,6 +124,16 @@ pub fn flatten(v: std.json.Value) Account {
     a.agent_cents = int(obj(plans, "agent"), "amount_cad", 0);
     a.max_name = str(obj(plans, "max"), "name");
     a.max_cents = int(obj(plans, "max"), "amount_cad", 0);
+    if (plans == .object) {
+        var it = plans.object.iterator();
+        while (it.next()) |e| {
+            const name = str(e.value_ptr.*, "name");
+            const cents = int(e.value_ptr.*, "amount_cad", 0);
+            if (!buyable(e.key_ptr.*) or name.len == 0 or cents <= 0) continue;
+            a.plans[a.n_plans] = .{ .id = e.key_ptr.*, .name = name, .cents = cents };
+            a.n_plans += 1;
+        }
+    }
 
     const allowance = obj(v, "model_allowance");
     if (flag(allowance, "available")) {
@@ -170,7 +195,15 @@ pub fn render(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), signed_i
     try http.jstr(gpa, out, a.url_chat);
     try out.appendSlice(gpa, ",\"url_dashboard\":");
     try http.jstr(gpa, out, a.url_dashboard);
-    try out.print(gpa, ",\"checked_at\":{d}}}", .{checked_at});
+    try out.appendSlice(gpa, ",\"plans\":[");
+    for (a.plans[0..a.n_plans], 0..) |p, i| {
+        try out.appendSlice(gpa, if (i == 0) "{\"id\":" else ",{\"id\":");
+        try http.jstr(gpa, out, p.id);
+        try out.appendSlice(gpa, ",\"name\":");
+        try http.jstr(gpa, out, p.name);
+        try out.print(gpa, ",\"cents\":{d}}}", .{p.cents});
+    }
+    try out.print(gpa, "],\"checked_at\":{d}}}", .{checked_at});
 }
 
 // ------------------------------------------------------------------------------ the kept answer
@@ -214,6 +247,7 @@ fn keep(io: std.Io, uid: u64, body: []const u8, member: bool, gen: u64, email: [
 
 /// Forget the kept answer (a sign-out, or a sign-in as someone else).
 pub fn forget(io: std.Io) void {
+    forgetUsage(io);
     kept_mtx.lockUncancelable(io);
     defer kept_mtx.unlock(io);
     std.crypto.secureZero(u8, &kept);
@@ -278,7 +312,7 @@ pub fn refusal(s: Standing) ?[]const u8 {
 
 /// The gate itself: null when the server may start the work for `uid`.
 pub fn gate(app: *App, uid: u64) ?[]const u8 {
-    if (!app.membership_gate) return null;
+    if (!app.hosted()) return null;
     return refusal(standing(app, uid));
 }
 
@@ -417,6 +451,106 @@ pub fn settings(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.body = try res.arena.dupe(u8, out.items);
 }
 
+// ------------------------------------------------------------------------------ the usage meter
+//
+//   GET /api/v1/garrett/usage[?refresh=1]   the account's hosted model requests and tokens by day, and by model
+//
+// What is left of the plan and the credits comes with the account above; this is what it went on. The service's
+// `garrett_usage` tool counts it, for the desktop app, dashboard chat and hosted tasks together. `known` is false when
+// the service could not be asked, or is from before the tool.
+
+pub const USAGE_DAYS = 14;
+const USAGE_MODELS = 8;
+
+const Day = struct { date: []const u8 = "", requests: i64 = 0, failed: i64 = 0, input: i64 = 0, output: i64 = 0 };
+const ModelCount = struct { id: []const u8 = "", requests: i64 = 0 };
+const Usage = struct { known: bool = false, days: []const Day = &.{}, models: []const ModelCount = &.{} };
+
+/// The tool's structured result. A row that is not one is left out; strings point into `v`.
+fn flattenUsage(a: std.mem.Allocator, v: std.json.Value) !Usage {
+    const rows = obj(v, "days");
+    if (rows != .array) return .{};
+    var days: std.ArrayListUnmanaged(Day) = .empty;
+    for (rows.array.items) |r| {
+        const date = str(r, "date");
+        if (date.len != 10 or days.items.len == 31) continue;
+        try days.append(a, .{ .date = date, .requests = int(r, "requests", 0), .failed = int(r, "failed", 0), .input = int(r, "input_tokens", 0), .output = int(r, "output_tokens", 0) });
+    }
+    var models: std.ArrayListUnmanaged(ModelCount) = .empty;
+    const counts = obj(v, "models");
+    if (counts == .array) for (counts.array.items) |r| {
+        const id = str(r, "id");
+        if (id.len == 0 or models.items.len == USAGE_MODELS) continue;
+        try models.append(a, .{ .id = id, .requests = int(r, "requests", 0) });
+    };
+    return .{ .known = true, .days = days.items, .models = models.items };
+}
+
+var usage_mtx: std.Io.Mutex = .init;
+var usage_uid: u64 = 0;
+var usage_at: i64 = 0;
+var usage_len: usize = 0;
+var usage_kept: [8192]u8 = undefined;
+
+fn forgetUsage(io: std.Io) void {
+    usage_mtx.lockUncancelable(io);
+    defer usage_mtx.unlock(io);
+    usage_len = 0;
+}
+
+pub fn usage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = http.requireUser(app, req, res) orelse return;
+    res.content_type = .JSON;
+    const q = try req.query();
+    const gen = garrett_seal.generation();
+    if (!std.mem.eql(u8, q.get("refresh") orelse "0", "1")) {
+        usage_mtx.lockUncancelable(app.io);
+        defer usage_mtx.unlock(app.io);
+        if (usage_len > 0 and usage_uid == u.id and nowS(app.io) - usage_at < FRESH_S) {
+            res.body = try res.arena.dupe(u8, usage_kept[0..usage_len]);
+            return;
+        }
+    }
+    const a = res.arena;
+    var got: Usage = .{};
+    const creds = garrett_oauth.credsFor(app, u.id, a);
+    if (creds) |k| {
+        const c: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = k.mcp_url, .token = k.token };
+        if (garrett.rpc(c, "tools/call", std.fmt.comptimePrint("{{\"name\":\"garrett_usage\",\"arguments\":{{\"days\":{d}}}}}", .{USAGE_DAYS}))) |raw| {
+            defer app.gpa.free(raw);
+            if (structured(a, raw)) |v| got = try flattenUsage(a, v);
+        }
+    }
+    const body = try std.json.Stringify.valueAlloc(a, .{ .ok = true, .signed_in = creds != null, .known = got.known, .days = got.days, .models = got.models, .checked_at = nowS(app.io) }, .{});
+    res.body = body;
+    if (!got.known or body.len > usage_kept.len) return;
+    usage_mtx.lockUncancelable(app.io);
+    defer usage_mtx.unlock(app.io);
+    if (gen != garrett_seal.generation()) return; // signed out, or in as someone else, while the service answered
+    @memcpy(usage_kept[0..body.len], body);
+    usage_len = body.len;
+    usage_uid = u.id;
+    usage_at = nowS(app.io);
+}
+
+test "usage keeps the service's days and models, and is unknown when the service has no such tool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = structured(a,
+        \\{"result":{"structuredContent":{"days":[{"date":"2026-12-15","requests":3,"failed":1,"input_tokens":1200,"output_tokens":80},{"date":"x"}],
+        \\"models":[{"id":"cyber-general-1","requests":2},{"id":"cyber-router-2","requests":1},{"requests":9}],"reset_at":1,"as_of":1}}}
+    ).?;
+    const got = try flattenUsage(a, v);
+    try std.testing.expect(got.known);
+    try std.testing.expectEqual(@as(usize, 1), got.days.len);
+    try std.testing.expectEqual(@as(i64, 1200), got.days[0].input);
+    try std.testing.expectEqual(@as(usize, 2), got.models.len);
+    try std.testing.expectEqualStrings("cyber-router-2", got.models[1].id);
+    try std.testing.expect(structured(a, "{\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}}") == null);
+    try std.testing.expect(!(try flattenUsage(a, .null)).known);
+}
+
 /// Where a billing link may point: the Agent Garrett site, or Stripe's own checkout and billing pages.
 pub fn billingUrlAllowed(url: []const u8) bool {
     for ([_][]const u8{ "https://agent.garrettstimpson.ca/", "https://checkout.stripe.com/", "https://billing.stripe.com/" }) |origin| {
@@ -436,11 +570,7 @@ pub fn billingLink(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const b = (req.json(Body) catch return http.badReq(res, "malformed JSON body")) orelse return http.badReq(res, "bad body");
     const is_plan = std.mem.eql(u8, b.intent, "plan");
     if (!is_plan and !std.mem.eql(u8, b.intent, "credits") and !std.mem.eql(u8, b.intent, "manage")) return http.badReq(res, "intent is credits, plan or manage");
-    var plan_ok = false;
-    for ([_][]const u8{ "chat", "agent", "security", "max", "family" }) |p| {
-        if (std.mem.eql(u8, b.plan, p)) plan_ok = true;
-    }
-    if (is_plan and !plan_ok) return http.badReq(res, "choose a plan");
+    if (is_plan and !buyable(b.plan)) return http.badReq(res, "choose a plan");
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -608,6 +738,10 @@ test "the account flattens to what the desk shows, with the service's own names 
     try tt.expectEqualStrings("https://agent.garrettstimpson.ca/dashboard#billing-panel", str(back, "url_billing"));
     try tt.expect(flag(back, "signed_in") and flag(back, "known") and !flag(back, "member"));
     try tt.expectEqual(@as(i64, 7), int(back, "checked_at", 0));
+    const listed = obj(back, "plans").array.items;
+    try tt.expectEqual(@as(usize, 4), listed.len);
+    try tt.expectEqualStrings("security", str(listed[2], "id"));
+    try tt.expectEqual(@as(i64, 1337), int(listed[2], "cents", 0));
 }
 
 test "membership requires active Max or operator status even when the plan name outlives access" {

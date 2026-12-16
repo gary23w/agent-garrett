@@ -74,13 +74,13 @@ pub fn me(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         u = app.auth.userById(uid);
     };
     const registration = http.registrationOpen(app, req);
-    const user = u orelse return res.json(.{ .authed = false, .open_registration = registration, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
+    const user = u orelse return res.json(.{ .authed = false, .open_registration = registration, .default_model = sd.model, .default_base_url = "" }, .{}); // the address is for accounts of this server
     const admin = app.auth.isAdmin(user);
     const e = ent.entitlements(user.plan, admin);
     const ns: neurons.Status = if (app.ledger) |l| l.status(user.id, user.plan) catch return http.serverErr(res, "neuron ledger unavailable") else .{ .granted = 0, .used = 0, .balance = 0, .period_start = 0 };
     // Chat resolves the hosted model ahead of any provider or per-user defaults.
     // Tell the console which model is in use without exposing the relay credentials.
-    const hosted: []const u8 = if (app.membership_gate and app.serve_port != 0) @import("../config/garrett_model.zig").MODEL else "";
+    const hosted: []const u8 = if (app.hosted() and app.serve_port != 0) @import("../config/garrett_model.zig").MODEL else "";
     try res.json(.{ .authed = true, .email = user.email, .plan = @tagName(user.plan), .id = user.id, .admin = admin, .open_registration = registration, .workers_ai_available = (app.cf_account_id.len > 0 and app.workers_ai_token.len > 0), .entitlements = .{ .max_swarms = e.max_swarms, .max_minds = e.max_minds, .per_swarm_minds = e.per_swarm_minds, .workers_ai = e.workers_ai, .cloudflare_deploy = e.cloudflare_deploy, .encrypted = e.encrypted }, .neurons = .{ .metered = http.metered(app, user), .granted = ns.granted, .used = ns.used, .balance = ns.balance }, .hosted_model = hosted, .default_model = sd.model, .default_base_url = sd.base_url }, .{});
 }
 

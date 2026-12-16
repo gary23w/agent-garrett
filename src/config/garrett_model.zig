@@ -11,6 +11,10 @@
 //! on as it arrives (`relayStream`), and when the caller hangs up (Stop) the relay ends its own call to the service,
 //! which ends the model's work there. The relay also reads what one request may use (`limitsFor`): the context
 //! window of the model behind the label and the account's output cap, so a turn is sized for the model that answers.
+//!
+//! Which label a request names is the owner's choice for each role of a turn (garrett_routing.zig). In private mode
+//! (http.App.hosted) nothing here sends anything: `resolve` offers no hosted model, and the relay refuses a request
+//! from work that was given its address earlier, such as a running swarm or a saved task.
 
 const std = @import("std");
 const httpz = @import("httpz");
@@ -23,7 +27,7 @@ const threads = @import("../threads.zig");
 const builtin = @import("builtin");
 const App = http.App;
 
-/// The model every turn runs on.
+/// The model a turn runs on unless its owner routed a role to another (garrett_routing.zig).
 pub const MODEL = "cyber-general-1";
 /// The relay's route prefix on this server; a base URL carrying it is the relay.
 pub const PATH = "/api/v1/garrett/model";
@@ -54,15 +58,15 @@ pub const Resolved = struct { base: []const u8, key: []const u8, model: []const 
 /// Browser logins share only Desk's hosted model. Conversation ownership,
 /// storage, tools and account management always use the authenticated user.
 pub fn chatHost(app: *App) ?u64 {
-    if (!app.membership_gate or app.serve_port == 0) return null;
+    if (!app.hosted() or app.serve_port == 0) return null;
     const owner = app.auth.hostId() orelse return null;
     return if (garrett_oauth.signedIn(app, owner)) owner else null;
 }
 
 /// Where a turn of `uid` sends its model requests, `arena`'s. Null on a server that is not the Agent
-/// Garrett app (a test's App), which keeps the provider the caller named.
+/// Garrett app (a test's App) or is in private mode, which keeps the provider the caller named.
 pub fn resolve(app: *App, uid: u64, arena: std.mem.Allocator) ?Resolved {
-    if (!app.membership_gate or app.serve_port == 0) return null;
+    if (!app.hosted() or app.serve_port == 0) return null;
     const base = std.fmt.allocPrint(arena, "http://127.0.0.1:{d}" ++ PATH ++ "/v1", .{app.serve_port}) catch return null;
     const key = std.fmt.allocPrint(arena, KEY_PREFIX ++ "{d}-{s}", .{ uid, bootSecret(app.io) }) catch return null;
     return .{ .base = base, .key = key, .model = MODEL };
@@ -162,9 +166,56 @@ const LIMITS_TTL_S: i64 = 900;
 const LIMITS_RETRY_S: i64 = 60;
 const LIMITS_MAX_TIME_S: u32 = 10;
 const LIMIT_SLOTS = 8;
-const LimitSlot = struct { uid: u64 = 0, until: i64 = 0, v: Limits = .{} };
-var limits_mtx: std.Io.Mutex = .init;
-var limit_slots: [LIMIT_SLOTS]LimitSlot = [_]LimitSlot{.{}} ** LIMIT_SLOTS;
+/// One model the service lists for this account, in buffers of its own (the cache outlives the answer it came from).
+pub const Listed = struct {
+    id_buf: [LABEL_MAX]u8 = undefined,
+    id_len: usize = 0,
+    note_buf: [NOTE_MAX]u8 = undefined,
+    note_len: usize = 0,
+    /// Whether this account may name it in a request now.
+    available: bool = false,
+    limits: Limits = .{},
+
+    pub fn id(m: *const Listed) []const u8 {
+        return m.id_buf[0..m.id_len];
+    }
+    pub fn note(m: *const Listed) []const u8 {
+        return m.note_buf[0..m.note_len];
+    }
+};
+
+pub const LABEL_MAX = 48;
+const NOTE_MAX = 96;
+const MODELS_MAX = 8;
+
+/// The service's model list.
+pub const Models = struct {
+    items: [MODELS_MAX]Listed = [_]Listed{.{}} ** MODELS_MAX,
+    len: usize = 0,
+
+    pub fn all(m: *const Models) []const Listed {
+        return m.items[0..m.len];
+    }
+    pub fn find(m: *const Models, label: []const u8) ?*const Listed {
+        for (m.items[0..m.len]) |*it| if (std.mem.eql(u8, it.id(), label)) return it;
+        return null;
+    }
+    pub fn offers(m: *const Models, label: []const u8) bool {
+        const it = m.find(label) orelse return false;
+        return it.available;
+    }
+};
+
+/// A model label as the service writes them; anything else never reaches a request or a file.
+pub fn validLabel(label: []const u8) bool {
+    if (label.len == 0 or label.len > LABEL_MAX) return false;
+    for (label) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '.' and ch != '_') return false;
+    return true;
+}
+
+const ModelSlot = struct { uid: u64 = 0, until: i64 = 0, v: ?Models = null };
+var models_mtx: std.Io.Mutex = .init;
+var model_slots: [LIMIT_SLOTS]ModelSlot = [_]ModelSlot{.{}} ** LIMIT_SLOTS;
 
 fn nowS(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toSeconds();
@@ -172,34 +223,50 @@ fn nowS(io: std.Io) i64 {
 
 /// A browser turn can belong to a different user from the model subscription.
 /// Take both limits and completion credentials from the same server-issued key.
-pub fn relayLimits(app: *App, key: []const u8) Limits {
+pub fn relayLimits(app: *App, key: []const u8, model: []const u8) Limits {
     const uid = callerOf(app.io, key) orelse return .{};
-    return limitsFor(app, uid);
+    return limitsFor(app, uid, model);
 }
 
-/// The limits for `uid`'s requests: from the cache while it holds, else from the service's model list (one small
-/// call on the turn's thread, at most once per LIMITS_TTL_S). Empty when the user is signed out.
-pub fn limitsFor(app: *App, uid: u64) Limits {
+/// What one of `uid`'s requests to `model` may use. Empty when the service does not list it, or was not reached.
+pub fn limitsFor(app: *App, uid: u64, model: []const u8) Limits {
+    const list = modelsFor(app, uid) orelse return .{};
+    const it = list.find(model) orelse return .{};
+    return it.limits;
+}
+
+/// The service's model list for `uid`: from the cache while it holds, else one small call on the caller's thread, at
+/// most once per LIMITS_TTL_S. Null when the user is signed out or the service could not be asked.
+pub fn modelsFor(app: *App, uid: u64) ?Models {
     const now = nowS(app.io);
-    if (cachedLimits(app.io, uid, now)) |v| return v;
-    const got = fetchLimits(app, uid);
-    rememberLimits(app.io, uid, now + if (got != null) LIMITS_TTL_S else LIMITS_RETRY_S, got orelse .{});
-    return got orelse .{};
+    if (cachedModels(app.io, uid, now)) |slot| return slot.v;
+    const got = fetchModels(app, uid);
+    rememberModels(app.io, uid, now + if (got != null) LIMITS_TTL_S else LIMITS_RETRY_S, got);
+    return got;
 }
 
-fn cachedLimits(io: std.Io, uid: u64, now: i64) ?Limits {
-    limits_mtx.lockUncancelable(io);
-    defer limits_mtx.unlock(io);
-    for (&limit_slots) |*s| if (s.until != 0 and s.uid == uid) return if (now < s.until) s.v else null;
+/// Drop what is kept for `uid`: a sign-in or a switch of mode asks the service again.
+pub fn forgetModels(io: std.Io, uid: u64) void {
+    models_mtx.lockUncancelable(io);
+    defer models_mtx.unlock(io);
+    for (&model_slots) |*s| if (s.uid == uid) {
+        s.* = .{};
+    };
+}
+
+fn cachedModels(io: std.Io, uid: u64, now: i64) ?ModelSlot {
+    models_mtx.lockUncancelable(io);
+    defer models_mtx.unlock(io);
+    for (&model_slots) |*s| if (s.until != 0 and s.uid == uid) return if (now < s.until) s.* else null;
     return null;
 }
 
 /// Keep `v` for `uid` until `until`, in its own slot, else the one that lapses first.
-fn rememberLimits(io: std.Io, uid: u64, until: i64, v: Limits) void {
-    limits_mtx.lockUncancelable(io);
-    defer limits_mtx.unlock(io);
-    var at: *LimitSlot = &limit_slots[0];
-    for (&limit_slots) |*s| {
+fn rememberModels(io: std.Io, uid: u64, until: i64, v: ?Models) void {
+    models_mtx.lockUncancelable(io);
+    defer models_mtx.unlock(io);
+    var at: *ModelSlot = &model_slots[0];
+    for (&model_slots) |*s| {
         if (s.until != 0 and s.uid == uid) {
             at = s;
             break;
@@ -210,7 +277,8 @@ fn rememberLimits(io: std.Io, uid: u64, until: i64, v: Limits) void {
 }
 
 /// Null: the service could not be asked, or did not answer with a model list.
-fn fetchLimits(app: *App, uid: u64) ?Limits {
+fn fetchModels(app: *App, uid: u64) ?Models {
+    if (!app.hosted()) return null;
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -226,60 +294,117 @@ fn fetchLimits(app: *App, uid: u64) ?Limits {
         .extra = withPreview(a, app, &.{}),
     }, "GET", url, "", creds.token, "") orelse return null;
     defer app.gpa.free(raw);
-    return parseLimits(a, raw);
+    return parseModels(a, raw);
 }
 
-/// The model list's word on MODEL. A list that does not carry it, or carries no limits, states none; a body that is
-/// not a model list (a refusal) is null.
-fn parseLimits(a: std.mem.Allocator, raw: []const u8) ?Limits {
-    const Listed = struct {
+/// The model list, each entry with the limits the service states for it. An entry whose id is not a plain label is
+/// left out, and a value that cannot be right is not believed. A body that is not a model list (a refusal) is null.
+fn parseModels(a: std.mem.Allocator, raw: []const u8) ?Models {
+    const Wire = struct {
         object: []const u8 = "",
-        data: []const struct { id: []const u8 = "", context_window: ?u32 = null, max_output_tokens: ?u32 = null } = &.{},
+        data: []const struct { id: []const u8 = "", available: bool = true, note: []const u8 = "", context_window: ?u32 = null, max_output_tokens: ?u32 = null } = &.{},
     };
-    const list = std.json.parseFromSliceLeaky(Listed, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const list = std.json.parseFromSliceLeaky(Wire, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
     if (!std.mem.eql(u8, list.object, "list")) return null;
-    for (list.data) |m| if (std.mem.eql(u8, m.id, MODEL)) return .{
-        .context_window = if (m.context_window) |w| (if (w >= 1024) w else null) else null,
-        .max_output_tokens = if (m.max_output_tokens) |o| (if (o >= 1) o else null) else null,
-    };
-    return .{};
+    var out: Models = .{};
+    for (list.data) |m| {
+        if (out.len == out.items.len) break;
+        if (!validLabel(m.id) or out.find(m.id) != null) continue;
+        const it = &out.items[out.len];
+        it.* = .{ .available = m.available, .limits = .{
+            .context_window = if (m.context_window) |w| (if (w >= 1024) w else null) else null,
+            .max_output_tokens = if (m.max_output_tokens) |o| (if (o >= 1) o else null) else null,
+        } };
+        @memcpy(it.id_buf[0..m.id.len], m.id);
+        it.id_len = m.id.len;
+        if (m.note.len <= NOTE_MAX) {
+            @memcpy(it.note_buf[0..m.note.len], m.note);
+            it.note_len = m.note.len;
+        }
+        out.len += 1;
+    }
+    return out;
 }
 
-test "the model list's limits are read for the relay's model only" {
+test "the model list keeps each model's own limits, and whether this account may name it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const both = parseLimits(a, "{\"object\":\"list\",\"data\":[{\"id\":\"cyber-advanced-2\",\"available\":false},{\"id\":\"cyber-general-1\",\"object\":\"model\",\"available\":true,\"context_window\":131072,\"max_output_tokens\":1024}]}").?;
-    try std.testing.expectEqual(@as(?u32, 131072), both.context_window);
-    try std.testing.expectEqual(@as(?u32, 1024), both.max_output_tokens);
+    const list = parseModels(a,
+        \\{"object":"list","data":[{"id":"cyber-advanced-2","available":false,"note":"By application"},
+        \\{"id":"cyber-general-1","object":"model","available":true,"context_window":131072,"max_output_tokens":1024},
+        \\{"id":"cyber-router-2","available":true,"context_window":32768,"max_output_tokens":2048},{"id":"not a label"}]}
+    ).?;
+    try std.testing.expectEqual(@as(usize, 3), list.all().len);
+    const general = list.find(MODEL).?;
+    try std.testing.expectEqual(@as(?u32, 131072), general.limits.context_window);
+    try std.testing.expectEqual(@as(?u32, 1024), general.limits.max_output_tokens);
+    try std.testing.expectEqual(@as(?u32, 32768), list.find("cyber-router-2").?.limits.context_window);
+    try std.testing.expect(list.offers("cyber-router-2") and !list.offers("cyber-advanced-2") and !list.offers("cyber-other-9"));
+    try std.testing.expectEqualStrings("By application", list.find("cyber-advanced-2").?.note());
+    const one = struct {
+        fn limits(al: std.mem.Allocator, comptime entry: []const u8) Limits {
+            return parseModels(al, "{\"object\":\"list\",\"data\":[{\"id\":\"cyber-general-1\"," ++ entry ++ "}]}").?.find(MODEL).?.limits;
+        }
+    }.limits;
     // a window the catalog does not state is left out by the service, and the turn keeps its own estimate
-    const cap_only = parseLimits(a, "{\"object\":\"list\",\"data\":[{\"id\":\"cyber-general-1\",\"max_output_tokens\":4096}]}").?;
-    try std.testing.expect(cap_only.context_window == null);
-    try std.testing.expectEqual(@as(?u32, 4096), cap_only.max_output_tokens);
+    try std.testing.expectEqual(Limits{ .max_output_tokens = 4096 }, one(a, "\"max_output_tokens\":4096"));
     // a service from before the limits states none, and an absurd value is not believed
-    try std.testing.expectEqual(Limits{}, parseLimits(a, "{\"object\":\"list\",\"data\":[{\"id\":\"cyber-general-1\",\"available\":true}]}").?);
-    try std.testing.expectEqual(Limits{}, parseLimits(a, "{\"object\":\"list\",\"data\":[{\"id\":\"cyber-general-1\",\"context_window\":12,\"max_output_tokens\":0}]}").?);
+    try std.testing.expectEqual(Limits{}, one(a, "\"available\":true"));
+    try std.testing.expectEqual(Limits{}, one(a, "\"context_window\":12,\"max_output_tokens\":0"));
     // a refusal is no answer at all
-    try std.testing.expect(parseLimits(a, "{\"error\":\"Sign in again.\"}") == null);
-    try std.testing.expect(parseLimits(a, "<html>") == null);
+    try std.testing.expect(parseModels(a, "{\"error\":\"Sign in again.\"}") == null);
+    try std.testing.expect(parseModels(a, "<html>") == null);
 }
 
-test "the limits cache keeps each user's answer until it lapses" {
+/// TEST ONLY. A list of `labels`, all of them available.
+pub fn testList(labels: []const []const u8) Models {
+    if (!builtin.is_test) @compileError("tests only");
+    var m: Models = .{ .len = labels.len };
+    for (labels, 0..) |l, i| {
+        @memcpy(m.items[i].id_buf[0..l.len], l);
+        m.items[i].id_len = l.len;
+        m.items[i].available = true;
+    }
+    return m;
+}
+
+/// TEST ONLY. Put a model list in the cache, so a test elsewhere never reaches the network.
+pub fn testModels(io: std.Io, uid: u64, v: ?Models) void {
+    if (!builtin.is_test) @compileError("tests only");
+    rememberModels(io, uid, nowS(io) + LIMITS_TTL_S, v);
+}
+
+test "the model cache keeps each user's answer until it lapses, a failed ask included" {
     const io = std.testing.io;
     // process-global slots: use user ids no test elsewhere uses
-    rememberLimits(io, 900_001, 1_000, .{ .context_window = 65536, .max_output_tokens = 2048 });
-    rememberLimits(io, 900_002, 1_000, .{ .max_output_tokens = 1024 });
-    try std.testing.expectEqual(@as(?u32, 65536), cachedLimits(io, 900_001, 999).?.context_window);
-    try std.testing.expectEqual(@as(?u32, 1024), cachedLimits(io, 900_002, 999).?.max_output_tokens);
-    try std.testing.expect(cachedLimits(io, 900_001, 1_000) == null); // lapsed
-    rememberLimits(io, 900_001, 2_000, .{ .max_output_tokens = 4096 }); // an update replaces, never duplicates
-    try std.testing.expectEqual(@as(?u32, 4096), cachedLimits(io, 900_001, 1_500).?.max_output_tokens);
+    const capped = struct {
+        fn list(cap: u32) Models {
+            var m = testList(&.{MODEL});
+            m.items[0].limits = .{ .max_output_tokens = cap };
+            return m;
+        }
+        fn of(slot: ?ModelSlot) ?u32 {
+            return slot.?.v.?.find(MODEL).?.limits.max_output_tokens;
+        }
+    };
+    rememberModels(io, 900_001, 1_000, capped.list(2048));
+    rememberModels(io, 900_002, 1_000, capped.list(1024));
+    try std.testing.expectEqual(@as(?u32, 2048), capped.of(cachedModels(io, 900_001, 999)));
+    try std.testing.expectEqual(@as(?u32, 1024), capped.of(cachedModels(io, 900_002, 999)));
+    try std.testing.expect(cachedModels(io, 900_001, 1_000) == null); // lapsed
+    rememberModels(io, 900_001, 2_000, capped.list(4096)); // an update replaces, never duplicates
+    try std.testing.expectEqual(@as(?u32, 4096), capped.of(cachedModels(io, 900_001, 1_500)));
     var n: usize = 0;
-    for (&limit_slots) |*s| {
+    for (&model_slots) |*s| {
         if (s.until != 0 and s.uid == 900_001) n += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), n);
-    try std.testing.expect(cachedLimits(io, 900_003, 1) == null);
+    try std.testing.expect(cachedModels(io, 900_003, 1) == null); // never asked
+    rememberModels(io, 900_003, 1_000, null);
+    try std.testing.expect(cachedModels(io, 900_003, 999).?.v == null); // asked, no answer: not asked again yet
+    forgetModels(io, 900_003);
+    try std.testing.expect(cachedModels(io, 900_003, 999) == null);
 }
 
 const Answer = struct { status: u16, body: []const u8 };
@@ -313,6 +438,7 @@ pub fn temporary(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.header("Cache-Control", "no-store");
     const u = http.requireUser(app, req, res) orelse return;
     if (http.viaProxy(req) or !http.isLoopbackPeer(req.address)) return refuse(res, 403, "Use the local app.");
+    if (app.cfg.private()) return refuse(res, 403, "This computer is in private mode, so nothing was sent.");
     const Ask = struct { text: []const u8 };
     const input = (req.json(Ask) catch null) orelse return refuse(res, 400, "Expected a text question.");
     const a = res.arena;
@@ -383,10 +509,56 @@ test "privacy: temporary hosted input is a single escaped user string without to
     try std.testing.expectError(error.InvalidText, temporaryBody(a, "a" ** 1537));
 }
 
+/// Marked like an account refusal: only the owner can end it, so the work stops at once with this sentence.
+const PRIVATE_MODE = "{\"error\":{\"message\":\"This computer is in private mode, so nothing was sent to Agent Garrett. Choose a model in Settings, or switch back to Agent Garrett.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"403\"}}";
+
 const SIGNED_OUT = "{\"error\":{\"message\":\"Sign in to Agent Garrett in Settings to use the model.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"401\"}}";
 
 test "a signed-out refusal carries the mark that stops the turn" {
     try std.testing.expectEqualStrings("Sign in to Agent Garrett in Settings to use the model.", llm.accountStopMessage(SIGNED_OUT).?);
+}
+
+test "private mode: the relay and the temporary route send nothing, whatever address they were given before" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(a, io, "zig-private-relay-tmp");
+    defer ta.deinit();
+    ta.app.membership_gate = true;
+    ta.app.serve_port = 8788;
+    const email = "private@example.test";
+    try ta.auth.register(email, "synthetic test password");
+    const uid = ta.auth.idForEmail(email).?;
+    ta.app.garrett_mcp_url = "http://127.0.0.1:9/mcp"; // signed in: the refusal is the mode's, not a missing sign-in
+    try ta.vault.putOAuth(uid, garrett_oauth.PROVIDER, "access", "refresh", nowS(io) + 3600, "test", ta.app.garrett_mcp_url);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const before = resolve(&ta.app, uid, arena.allocator()).?; // a saved task or a running swarm holds this
+    try ta.cfg.setPrivate(true);
+    try std.testing.expect(resolve(&ta.app, uid, arena.allocator()) == null);
+    {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.header("authorization", try std.fmt.allocPrint(arena.allocator(), "Bearer {s}", .{before.key}));
+        web.body("{\"model\":\"cyber-general-1\",\"stream\":true}");
+        try relay(&ta.app, web.req, web.res);
+        try web.expectStatus(403);
+        const said = llm.accountStopMessage(try web.getBody()).?; // the turn ends here: no retry ladder
+        try std.testing.expect(std.mem.indexOf(u8, said, "nothing was sent") != null);
+    }
+    {
+        const token = try ta.auth.login(email, "synthetic test password");
+        defer a.free(token);
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.header("cookie", try std.fmt.allocPrint(arena.allocator(), http.COOKIE ++ "={s}", .{token}));
+        web.json(.{ .text = "test" });
+        try temporary(&ta.app, web.req, web.res);
+        try web.expectStatus(403);
+    }
+    try ta.cfg.setPrivate(false); // switching back needs no restart
+    try std.testing.expect(resolve(&ta.app, uid, arena.allocator()) != null);
 }
 
 /// POST /api/v1/garrett/model/v1/chat/completions
@@ -395,6 +567,11 @@ pub fn relay(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const auth = req.header("authorization") orelse "";
     const bearer = if (std.mem.startsWith(u8, auth, "Bearer ")) auth["Bearer ".len..] else "";
     const uid = callerOf(app.io, bearer) orelse return refuse(res, 401, "This address takes only this app's own model requests.");
+    if (!app.hosted()) {
+        res.status = 403;
+        res.body = PRIVATE_MODE;
+        return;
+    }
     const body = req.body() orelse return refuse(res, 400, "Expected a request body.");
 
     var arena = std.heap.ArenaAllocator.init(app.gpa);

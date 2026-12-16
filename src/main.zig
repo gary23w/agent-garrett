@@ -36,6 +36,8 @@ const cf_oauth = @import("config/cf_oauth.zig");
 const garrett_oauth = @import("config/garrett_oauth.zig"); // the Agent Garrett browser sign-in
 const garrett_chats = @import("config/garrett_chats.zig"); // opt-in dashboard history
 const garrett_model = @import("config/garrett_model.zig"); // the relay every turn reaches the Agent Garrett model through
+const garrett_routing = @import("config/garrett_routing.zig"); // which hosted model each role of a turn runs on
+const garrett_mode = @import("config/garrett_mode.zig"); // hosted or private, and what could serve a model here
 const garrett_account = @import("config/garrett_account.zig"); // the signed-in account: plan, credits, usage
 const garrett_connection = @import("config/garrett_connection.zig"); // the connection the Settings card reads and changes
 const garrett_sentinel = @import("config/garrett_sentinel.zig"); // Sentinel for the account: status and the install command
@@ -83,7 +85,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.60";
+const VERSION = "1.1.61";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -184,6 +186,24 @@ fn tuneOllama(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.En
 /// For headless hosts, service managers, and internal auto-starts that bring up their own UI.
 fn isServerOnly(a: []const u8) bool {
     return std.mem.eql(u8, a, "--server-only") or std.mem.eql(u8, a, "--headless");
+}
+
+/// Whether these arguments start the app in PRIVATE MODE (config/garrett_mode.zig): `--private`, alone or among the
+/// other flags a start takes. Anything else beside it is not a start, so it is the text chat's (`garrett private
+/// --port P --model M`) or a misplaced flag, which is refused before any request (cli.unsupportedPrivacyFlag).
+fn startsPrivate(args: []const []const u8) bool {
+    var asked = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--private")) {
+            asked = true;
+        } else if (!isServerOnly(a) and !std.mem.eql(u8, a, "--desk") and !std.mem.eql(u8, a, "--tunnel")) return false;
+    }
+    return asked;
+}
+
+test "--private starts the app only beside a start's own flags" {
+    for ([_][]const []const u8{ &.{"--private"}, &.{ "--private", "--server-only" }, &.{ "--headless", "--private" }, &.{ "--desk", "--private" } }) |a| try std.testing.expect(startsPrivate(a));
+    for ([_][]const []const u8{ &.{}, &.{"--server-only"}, &.{"private"}, &.{ "chat", "--private" }, &.{ "--private", "a question" }, &.{ "--private", "--port", "1" }, &.{"--private=true"}, &.{"--PRIVATE"} }) |a| try std.testing.expect(!startsPrivate(a));
 }
 
 // Win32 bits for the two app-mode lifecycle behaviours below (console detach + own-the-tree shutdown). Direct
@@ -370,7 +390,12 @@ pub fn main(init: std.process.Init) !void {
     // Local text mode must exit before the updater, account, profile, data paths,
     // worker startup, server and UI are even initialized.
     const process_args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (process_args.len > 1) {
+    const private_start = blk: {
+        const given = try init.arena.allocator().alloc([]const u8, process_args.len -| 1);
+        for (given, 0..) |*g, i| g.* = process_args[i + 1];
+        break :blk startsPrivate(given);
+    };
+    if (process_args.len > 1 and !private_start) {
         const sub = process_args[1];
         if (std.mem.eql(u8, sub, "private") or std.mem.eql(u8, sub, "--private")) {
             const code = @import("private_chat.zig").run(gpa, io, process_args[2..]);
@@ -557,6 +582,12 @@ pub fn main(init: std.process.Init) !void {
             // The desk is a client and needs no server of its own: run it against the one already serving this dir
             // and leave when it closes. That server is not ours to stop; nothing here bound a port or wrote the dir.
             log.info("{s} is already served by Garrett pid {d} on {s}:{d} — opening the desk as a client of that server", .{ paths.data, h.pid, h.bindStr(), h.port });
+            // Asked for private mode, with the server already running in the other one: switch that server first. If it
+            // does not switch, nothing opens, since a window on the hosted model is not what was asked for.
+            if (private_start) {
+                var pctx = cli.Ctx{ .gpa = gpa, .io = io, .data = paths.data, .home = paths.home, .port = if (h.port != 0) h.port else cli_port, .environ = init.environ_map };
+                if (!cli.setPrivateMode(&pctx, true)) return error.PrivateModeNotSet;
+            }
             // The desk drives the holder, not whatever port its settings.json names (desk AttachTarget). A record with no
             // port (a holder between its open and its write, a garbled file) pins nothing: the desk falls back to its own.
             if (HAS_GUI) desk.runApp(paths.data, if (h.port != 0) desk.AttachTarget{ .port = h.port } else null) catch |e| {
@@ -684,6 +715,9 @@ pub fn main(init: std.process.Init) !void {
     // Admin-owned runtime settings. The env vars seed it on a fresh install; after that the admin
     // sets it from the web UI and it persists, so a stale launch script cannot undo them on restart.
     var server_cfg = server_config.ServerConfig.init(gpa, io, paths.data);
+    server_cfg.load(init.environ_map);
+    if (private_start) server_cfg.setPrivate(true) catch |e| log.warn("private mode is on, but could not be saved ({t}): the next start will need --private again", .{e});
+    if (server_cfg.private()) log.info("private mode: model requests go to the endpoints chosen on this server, not to the hosted model", .{});
 
     // Recipes are immutable once loaded. The admin API writes them to {data}/tools; a service restart picks up
     // the new registry, keeping every in-flight turn's borrowed recipe pointers stable.
@@ -858,6 +892,12 @@ pub fn main(init: std.process.Init) !void {
     router.post("/api/v1/garrett/chats/sync", garrett_chats.setSync, .{});
     router.post("/api/v1/garrett/model/v1/chat/completions", garrett_model.relay, .{});
     router.post("/api/v1/garrett/temporary", garrett_model.temporary, .{});
+    router.get("/api/v1/garrett/usage", garrett_account.usage, .{});
+    router.get("/api/v1/garrett/routing", garrett_routing.routing, .{});
+    router.post("/api/v1/garrett/routing", garrett_routing.routing, .{});
+    router.get("/api/v1/garrett/mode", garrett_mode.mode, .{});
+    router.post("/api/v1/garrett/mode", garrett_mode.mode, .{});
+    router.get("/api/v1/garrett/inference", garrett_mode.inference, .{});
     router.get("/api/v1/garrett/settings", garrett_account.settings, .{});
     router.post("/api/v1/garrett/settings", garrett_account.settings, .{});
     router.post("/api/v1/garrett/billing", garrett_account.billingLink, .{});
@@ -1078,6 +1118,8 @@ fn startupFailureText(buf: []u8, err_name: []const u8, data_dir: []const u8) []c
     // table), the one dependency a Windows machine can lack; since v1.1.26 a failed neuron run is an error.
     const hint: []const u8 = if (std.mem.eql(u8, err_name, "NeuronCommandFailed"))
         "\n\nThe memory engine (bin/neuron beside the app) did not run, or could not read the account store in the data folder. On Windows it needs the Microsoft Visual C++ runtime (VCRUNTIME140.dll): if Windows also said that file is missing, installing the Microsoft Visual C++ Redistributable (x64) fixes it."
+    else if (std.mem.eql(u8, err_name, "PrivateModeNotSet"))
+        "\n\nAgent Garrett is already running and did not switch to private mode. Quit it, then start it with --private again."
     else
         "";
     return std.fmt.bufPrint(buf, "Agent Garrett could not start: {s}.{s}\n\nThe same reason is saved in {s}/startup-error.txt, for whoever helps you with it.", .{ err_name, hint, data_dir }) catch "Agent Garrett could not start.";
@@ -2108,6 +2150,8 @@ const ROUTE_MODS = [_]struct { alias: []const u8, src: []const u8 }{
     .{ .alias = "sentinel_local", .src = @embedFile("config/sentinel_local.zig") },
     .{ .alias = "garrett_chats", .src = @embedFile("config/garrett_chats.zig") },
     .{ .alias = "garrett_model", .src = @embedFile("config/garrett_model.zig") },
+    .{ .alias = "garrett_routing", .src = @embedFile("config/garrett_routing.zig") },
+    .{ .alias = "garrett_mode", .src = @embedFile("config/garrett_mode.zig") },
     .{ .alias = "cf_r2", .src = @embedFile("config/cf_r2.zig") },
     .{ .alias = "browser_ext_api", .src = @embedFile("worker/browser/ext_api.zig") },
 };

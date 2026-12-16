@@ -21,7 +21,7 @@ const std = @import("std");
 const httpz = @import("httpz");
 const http = @import("../../gateway/http.zig");
 const cf_oauth = @import("../../config/cf_oauth.zig");
-const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett app runs every turn on its model
+const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett app runs every turn on its models
 const garrett_chats = @import("../../config/garrett_chats.zig");
 const dashboard = @import("dashboard_chat");
 const chat_engine = @import("engine.zig");
@@ -50,7 +50,7 @@ const notFound = http.notFound;
 /// A host role left unset stays blank here and falls back to coding in ModelTrio.pick, exactly as an
 /// unset USER role does — one fallback rule, not two.
 const RolePair = struct { model: []const u8, base_url: []const u8 };
-fn roleDefault(model: []const u8, base_url: []const u8, d_model: []const u8, d_base: []const u8) RolePair {
+pub fn roleDefault(model: []const u8, base_url: []const u8, d_model: []const u8, d_base: []const u8) RolePair {
     if (model.len == 0 and base_url.len == 0 and d_model.len > 0) return .{ .model = d_model, .base_url = d_base };
     return .{ .model = model, .base_url = base_url };
 }
@@ -66,7 +66,7 @@ fn roleDefault(model: []const u8, base_url: []const u8, d_model: []const u8, d_b
 /// paste it into the request; a web client must not — a key in localStorage is a key in every XSS. So the
 /// browser sends the endpoint and nothing else, and the key stays server-side in the per-user vault.
 /// A non-blank key always wins: an explicitly-supplied key is the caller's stated intent.
-fn resolveRole(app: *App, uid: u64, arena: std.mem.Allocator, base_url: []const u8, model: []const u8, api_key: []const u8) struct { base: []const u8, key: []const u8 } {
+pub fn resolveRole(app: *App, uid: u64, arena: std.mem.Allocator, base_url: []const u8, model: []const u8, api_key: []const u8) struct { base: []const u8, key: []const u8 } {
     if (api_key.len != 0) return .{ .base = base_url, .key = api_key };
 
     const looks_cf = std.mem.indexOf(u8, base_url, "api.cloudflare.com") != null and std.mem.indexOf(u8, base_url, "/ai/") != null;
@@ -126,6 +126,37 @@ fn safeSeg(id: []const u8) []const u8 {
     return t;
 }
 
+/// The file in a chat's folder that says it was made in private mode. The desk's own list of owners (garrett.Owners)
+/// covers the desk only: the browser console, the command line and a running loop come straight here.
+const PRIVATE_MARK = ".private";
+
+/// Whether this chat, or the one it branched from, was made in private mode while this server runs on the hosted
+/// models now. Such a chat is not listed and no turn of it starts, since a turn sends the chat so far.
+pub fn keptPrivate(app: *App, uid: u64, conv: []const u8) bool {
+    if (!app.hosted()) return false;
+    for ([_][]const u8{ conv, cpaths.branchRoot(conv) }) |id| {
+        var pb: [1024]u8 = undefined;
+        const p = std.fmt.bufPrint(&pb, "{s}/u{d}/_chat/convs/{s}/" ++ PRIVATE_MARK, .{ app.data, uid, id }) catch return true;
+        if (std.Io.Dir.cwd().access(app.io, p, .{})) |_| return true else |e| if (e != error.FileNotFound) return true;
+    }
+    return false;
+}
+
+/// Mark a chat whose turn is about to run at `base`, unless that is the hosted relay. Every start of a turn that does
+/// not come through postMessage calls it: a scheduled run, and a sub-chat a model opens.
+pub fn markRun(app: *App, uid: u64, conv: []const u8, base: []const u8) !void {
+    if (app.membership_gate and !garrett_model.isRelay(base)) try markPrivate(app, uid, conv);
+}
+
+/// Mark a chat that begins now. One that already has messages keeps what it is.
+fn markPrivate(app: *App, uid: u64, conv: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    var pb: [1024]u8 = undefined;
+    if (cwd.access(app.io, try std.fmt.bufPrint(&pb, "{s}/u{d}/_chat/convs/{s}/messages.jsonl", .{ app.data, uid, conv }), .{})) |_| return else |_| {}
+    _ = try cwd.createDirPathStatus(app.io, try std.fmt.bufPrint(&pb, "{s}/u{d}/_chat/convs/{s}", .{ app.data, uid, conv }), .default_dir);
+    try cwd.writeFile(app.io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/u{d}/_chat/convs/{s}/" ++ PRIVATE_MARK, .{ app.data, uid, conv }), .data = "" });
+}
+
 /// One row of the conversation list, held until the whole directory has been scanned so the wire order can be
 /// chosen instead of inherited. `id` and `title` are arena-owned/arena-backed for the life of the request:
 /// `id` is a copy (the readdir entry's name buffer is reused on the next iteration) and `title` points into
@@ -176,6 +207,7 @@ pub fn listConvs(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             if (seg_borrowed.len == 0) continue; // stray/unsafe dir name — skip it, don't surface it
             // The iterator reuses its name buffer, so the id must be copied before the next next().
             const seg = res.arena.dupe(u8, seg_borrowed) catch continue;
+            if (keptPrivate(app, u.id, seg)) continue;
             const copy = dashboard.readOnly(seg);
             // The desktop still assigns ownership to every ID while collapsed.
             // No transcript needs to be opened, statted or parsed to do this.
@@ -525,16 +557,24 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const input = (req.json(Body) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
     // A browser can still have an older client cached. Accept only chat content
     // from the session, never stale provider keys, endpoints or loop settings.
-    const b: Body = if (browser) .{ .text = input.text, .image_b64 = input.image_b64 } else input;
+    var b: Body = if (browser) .{ .text = input.text, .image_b64 = input.image_b64 } else input;
+    const private = app.private(); // the mode the checks below are made for
+    if (!app.mayNameModels(u)) inline for (.{ "", "think_", "prompt_" }) |role| inline for (.{ "base_url", "model", "api_key" }) |field| {
+        @field(b, role ++ field) = "";
+    };
     const text = std.mem.trim(u8, b.text, " \r\n\t");
     if (text.len == 0) return badReq(res, "text is required");
+    if (keptPrivate(app, u.id, seg)) {
+        res.status = 403;
+        return res.json(.{ .ok = false, .err = "This chat was made in private mode, so it is not sent to Agent Garrett. Switch to private mode to continue it." }, .{});
+    }
     const loop_mode: u8 = switch (b.loop) {
         0, 1, 2 => b.loop,
         else => 0,
     }; // only the known tiers; garbage → OFF (never the most-expensive afk tier)
 
     var model_uid = u.id;
-    if (browser and app.membership_gate) {
+    if (browser and app.hosted()) {
         // Resolve billing before claiming a turn or creating a conversation.
         // The viewer still owns the turn, its tools and all persisted files.
         model_uid = garrett_model.chatHost(app) orelse {
@@ -590,34 +630,54 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // admin's credit for a user who brought none: what you did not choose, the host chooses for you.
     const sd = app.cfg.defaults(res.arena);
     const cr = roleDefault(b.model, b.base_url, sd.model, sd.base_url);
-    const tr = roleDefault(b.think_model, b.think_base_url, sd.think_model, sd.think_base_url);
-    const pr = roleDefault(b.prompt_model, b.prompt_base_url, sd.prompt_model, sd.prompt_base_url);
-    // The Agent Garrett app runs every turn on the account's hosted model, whatever the client named.
-    const gm = garrett_model.resolve(app, model_uid, res.arena);
-    if (browser and app.membership_gate and gm == null) {
+    // In private mode the host's other two models come only with its first one. Someone who chose a model of their own
+    // chose where the whole turn goes: a planning model set here long ago must not read it as well.
+    const own_model = private and (b.model.len > 0 or b.base_url.len > 0);
+    const tr = if (own_model) RolePair{ .model = b.think_model, .base_url = b.think_base_url } else roleDefault(b.think_model, b.think_base_url, sd.think_model, sd.think_base_url);
+    const pr = if (own_model) RolePair{ .model = b.prompt_model, .base_url = b.prompt_base_url } else roleDefault(b.prompt_model, b.prompt_base_url, sd.prompt_model, sd.prompt_base_url);
+    // The Agent Garrett app runs every turn on the account's hosted models, whatever the client named: the routing
+    // table of the account that pays for them says which one answers for each role.
+    const gm = chat_engine.ModelTrio.hosted(app, model_uid, res.arena);
+    if (browser and app.hosted() and gm == null) {
         chat_engine.endTurn(app.io, seg);
         return http.serverErr(res, "The chat host is unavailable. Please try again.");
     }
-    const c_model = if (gm) |g| g.model else cr.model;
-    const c_base = if (gm) |g| g.base else cr.base_url;
+    const c_model = if (gm) |g| g.coding.model else cr.model;
+    const c_base = if (gm) |g| g.coding.base_url else cr.base_url;
     const t_model = tr.model;
     const t_base = tr.base_url;
     const p_model = pr.model;
     const p_base = pr.base_url;
 
     const cc = resolveRole(app, u.id, res.arena, c_base, c_model, b.api_key);
-    const eff_base = if (gm) |g| g.base else cc.base;
-    const eff_key = if (gm) |g| g.key else cc.key;
+    const eff_base = if (gm) |g| g.coding.base_url else cc.base;
+    const eff_key = if (gm) |g| g.coding.key else cc.key;
     const tc = resolveRole(app, u.id, res.arena, t_base, t_model, b.think_api_key);
     const pc = resolveRole(app, u.id, res.arena, p_base, p_model, b.prompt_api_key);
     // The base (coding) triple is always populated; thinking/prompting stay empty when the client didn't send
     // them and fall back to coding inside the engine (ModelTrio.pick). The local-admission gate keys on the
     // coding/base backend only (below) — a mixed setup with a local secondary role is a documented limitation.
-    const trio: chat_engine.ModelTrio = .{
+    const trio: chat_engine.ModelTrio = gm orelse .{
         .coding = .{ .base_url = eff_base, .key = eff_key, .model = c_model },
-        .thinking = if (gm != null) .{} else .{ .base_url = tc.base, .key = tc.key, .model = t_model },
-        .prompting = if (gm != null) .{} else .{ .base_url = pc.base, .key = pc.key, .model = p_model },
+        .thinking = .{ .base_url = tc.base, .key = tc.key, .model = t_model },
+        .prompting = .{ .base_url = pc.base, .key = pc.key, .model = p_model },
     };
+    if (app.private() != private) {
+        // the owner switched the mode while this was being read: what was checked above no longer holds
+        chat_engine.endTurn(app.io, seg);
+        res.status = 503;
+        return res.json(.{ .ok = false, .err = "The mode was switched while this message was being sent. Send it again.", .retry = true }, .{});
+    }
+    if (private) {
+        if (!llm.webAddress(eff_base)) {
+            chat_engine.endTurn(app.io, seg);
+            return badReq(res, "No model to answer with. This computer is in private mode: its owner chooses the model in Settings.");
+        }
+        markPrivate(app, u.id, seg) catch {
+            chat_engine.endTurn(app.io, seg);
+            return http.serverErr(res, "This chat could not be marked as private, so nothing was sent.");
+        };
+    }
 
     // LOCAL-MODEL ADMISSION: a hosted backend fans out up to MAX_ACTIVE_TURNS, but a local model is one process
     // that can't parallelize — admit at most this machine's local budget at a time. Checked AFTER the per-conv
@@ -1146,6 +1206,90 @@ test "a malformed message body is 400, not 500, and never starts a turn" {
         .ok => chat_engine.endTurn(io, "badbody"), // free: no turn was ever claimed, which is the point
         else => return error.MalformedBodyClaimedATurn,
     }
+}
+
+test "private mode: only the owner names a model server, and a chat made there stays off the hosted models" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = "zig-chatsvc-private-tmp";
+    var ta = try http.testApp(gpa, io, root);
+    defer ta.deinit();
+    ta.app.membership_gate = true;
+    ta.app.serve_port = 8788;
+    ta.auth.setAdminEmail("owner@example.test");
+    const ApiKeys = @import("../../auth/api_keys.zig").ApiKeys;
+    var keys = ApiKeys.init(gpa, ta.auth.nb);
+    defer keys.deinit();
+    ta.app.keys = &keys;
+    var bearers: [2][]u8 = undefined;
+    var ids: [2]u64 = undefined;
+    for ([_][]const u8{ "owner@example.test", "guest@example.test" }, 0..) |email, i| {
+        ta.auth.register(email, "synthetic test password") catch return error.SkipZigTest;
+        const token = ta.auth.login(email, "synthetic test password") catch return error.SkipZigTest;
+        defer gpa.free(token);
+        ids[i] = (ta.auth.whoami(token) orelse return error.TestUnexpectedResult).id;
+        const raw = try keys.create(ids[i], "test");
+        defer gpa.free(raw);
+        bearers[i] = try std.fmt.allocPrint(gpa, "Bearer {s}", .{raw});
+    }
+    defer for (bearers) |b| gpa.free(b);
+    const T = struct {
+        fn say(app: *App, bearer: []const u8, conv: []const u8, body: []const u8, status: u16, says: []const u8) !void {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("authorization", bearer);
+            web.param("id", conv);
+            web.body(body);
+            try postMessage(app, web.req, web.res);
+            try web.expectStatus(status);
+            try std.testing.expect(std.mem.indexOf(u8, try web.getBody(), says) != null);
+            switch (chat_engine.beginTurn(app.io, conv, 1)) {
+                .ok => chat_engine.endTurn(app.io, conv), // and no turn was left claimed
+                else => return error.RefusalClaimedATurn,
+            }
+        }
+        fn list(app: *App, a: std.mem.Allocator, bearer: []const u8) ![]u8 {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("authorization", bearer);
+            try listConvs(app, web.req, web.res);
+            return a.dupe(u8, try web.getBody());
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try ta.cfg.setPrivate(true);
+    const NONE = "No model to answer with.";
+    const body = "{\"text\":\"hello there, a real message\",\"model\":\"m\",\"api_key\":\"k\",\"base_url\":\"";
+    // A guest's address is dropped, so nothing is left to answer with. Neither account can name a file.
+    try T.say(&ta.app, bearers[1], "guest-a", body ++ "http://127.0.0.1:1/v1\"}", 400, NONE);
+    try T.say(&ta.app, bearers[1], "guest-a", body ++ "file:///C:/secret#\"}", 400, NONE);
+    try T.say(&ta.app, bearers[0], "owner-a", body ++ "file:///C:/secret#\"}", 400, NONE);
+    const guest = ta.auth.userById(ids[1]) orelse return error.TestUnexpectedResult;
+    const owner = ta.auth.userById(ids[0]) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ta.app.mayNameModels(owner) and !ta.app.mayNameModels(guest));
+
+    // Two of the owner's chats: one from the account, continued here, and one that began here.
+    const cwd = std.Io.Dir.cwd();
+    const line = "{\"role\":\"user\",\"content\":\"hi\",\"ts\":1}\n";
+    for ([_][]const u8{ "from-account", "made-here" }) |conv| {
+        _ = try cwd.createDirPathStatus(io, try std.fmt.allocPrint(a, "{s}/u{d}/_chat/convs/{s}", .{ root, owner.id, conv }), .default_dir);
+        if (std.mem.eql(u8, conv, "made-here")) try markPrivate(&ta.app, owner.id, conv);
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/u{d}/_chat/convs/{s}/messages.jsonl", .{ root, owner.id, conv }), .data = line });
+        try markPrivate(&ta.app, owner.id, conv); // a later turn changes nothing
+    }
+    const here = try T.list(&ta.app, a, bearers[0]);
+    try std.testing.expect(std.mem.indexOf(u8, here, "from-account") != null and std.mem.indexOf(u8, here, "made-here") != null);
+
+    try ta.cfg.setPrivate(false);
+    const hosted = try T.list(&ta.app, a, bearers[0]);
+    try std.testing.expect(std.mem.indexOf(u8, hosted, "from-account") != null and std.mem.indexOf(u8, hosted, "made-here") == null);
+    for ([_][]const u8{ "made-here", "made-here__s1" }) |conv| try T.say(&ta.app, bearers[0], conv, "{\"text\":\"hello there, a real message\"}", 403, "made in private mode");
+    try std.testing.expect(ta.app.mayNameModels(guest)); // on the hosted models the account's table decides for everyone
 }
 
 test "the sub-chat gate today: a branch of a branch and a branch of an unknown primary are 400, and neither mints a conversation" {

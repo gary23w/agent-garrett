@@ -28,15 +28,17 @@ pub const Gate = enum {
 /// The sign-in policy: the Agent Garrett account comes first for everyone. `garrett_signed_in`: a
 /// verified dashboard key is saved for this user. `cloudflare_connected` is taken so the policy can be
 /// read in one place, and does not open the gate: a Cloudflare login alone is not an account here.
-pub fn gate(garrett_signed_in: bool, cloudflare_connected: bool) Gate {
+/// `private`: the server is in private mode, so nothing here runs on the account and nobody has to have one.
+pub fn gate(garrett_signed_in: bool, cloudflare_connected: bool, private: bool) Gate {
     _ = cloudflare_connected;
-    return if (garrett_signed_in) .open else .sign_in;
+    return if (garrett_signed_in or private) .open else .sign_in;
 }
 test "the Models page asks for the Agent Garrett sign-in until a key is saved, Cloudflare login or not" {
-    try std.testing.expectEqual(Gate.sign_in, gate(false, false));
-    try std.testing.expectEqual(Gate.sign_in, gate(false, true));
-    try std.testing.expectEqual(Gate.open, gate(true, false));
-    try std.testing.expectEqual(Gate.open, gate(true, true));
+    try std.testing.expectEqual(Gate.sign_in, gate(false, false, false));
+    try std.testing.expectEqual(Gate.sign_in, gate(false, true, false));
+    try std.testing.expectEqual(Gate.open, gate(true, false, false));
+    try std.testing.expectEqual(Gate.open, gate(true, true, false));
+    for ([_]bool{ false, true }) |signed_in| try std.testing.expectEqual(Gate.open, gate(signed_in, false, true));
 }
 pub fn validKey(key: []const u8) bool {
     if (key.len != 68 or !std.mem.startsWith(u8, key, "gtt_")) return false;
@@ -124,10 +126,16 @@ pub const Account = struct {
     workspace: Text(64) = .{},
     url_billing: Text(160) = .{},
     url_chat: Text(160) = .{},
+    /// The plans a billing link can start or change to, with the service's names and prices.
+    plans: [5]Plan = [_]Plan{.{}} ** 5,
+    n_plans: usize = 0,
     /// The account's setup switches (GET /api/v1/garrett/settings), kept beside the plan.
     set: Switches = .{},
 
+    pub const Plan = struct { id: Text(16) = .{}, name: Text(32) = .{}, cents: i64 = 0 };
+
     const Wire = struct {
+        plans: []const struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0 } = &.{},
         known: bool = false,
         member: bool = false,
         active: bool = false,
@@ -171,6 +179,12 @@ pub const Account = struct {
         if (w.pack_currency.len == 3) a.pack_currency.set(w.pack_currency);
         a.email.set(w.email);
         a.workspace.set(w.workspace);
+        for (w.plans[0..@min(w.plans.len, a.plans.len)]) |plan| {
+            a.plans[a.n_plans].cents = plan.cents;
+            a.plans[a.n_plans].id.set(plan.id);
+            a.plans[a.n_plans].name.set(plan.name);
+            a.n_plans += 1;
+        }
         // Only the service's own pages are opened from here.
         if (std.mem.startsWith(u8, w.url_billing, "https://agent.garrettstimpson.ca/")) a.url_billing.set(w.url_billing);
         if (std.mem.startsWith(u8, w.url_chat, "https://agent.garrettstimpson.ca/")) a.url_chat.set(w.url_chat);
@@ -189,6 +203,19 @@ pub const Account = struct {
 
     pub fn isFamily(a: *const Account) bool {
         return a.active and std.mem.eql(u8, a.plan.str(), "family");
+    }
+
+    /// The plans this account may start or change to from here: every one but its own. None for a Family member's
+    /// or an operator's sign-in, whose plan is not changed this way.
+    pub fn planChoices(a: *const Account, buf: *[5]Plan) []const Plan {
+        if (!a.known or a.isFamily() or a.member) return &.{};
+        var n: usize = 0;
+        for (a.plans[0..a.n_plans]) |*p| {
+            if (a.active and std.mem.eql(u8, p.id.str(), a.plan.str())) continue;
+            buf[n] = p.*;
+            n += 1;
+        }
+        return buf[0..n];
     }
 
     pub fn planLabel(a: *const Account) []const u8 {
@@ -236,11 +263,12 @@ pub const Account = struct {
         return u;
     }
 
-    /// The usage counter's one line, or null while the account is unread or has no limit to count.
+    /// The usage counter's one line, or null while the account is unread. An account with no limit has nothing left
+    /// to count down, so its line counts what it used today.
     pub fn usageLine(a: *const Account, buf: []u8) ?[]const u8 {
         if (!a.known) return null;
         if (!a.active) return "No active plan";
-        const u = a.usage() orelse return null;
+        const u = a.usage() orelse return if (a.day_on) std.fmt.bufPrint(buf, "{d} request{s} today, no limit", .{ a.day_used, if (a.day_used == 1) "" else "s" }) catch null else null;
         if (u.level == .out) return if (u.monthly) "Out of credits" else "Today's requests are used up";
         if (u.left == 0 and a.wallet > 0) return std.fmt.bufPrint(buf, "Using purchased credits: {d} left", .{a.wallet}) catch null;
         if (u.limit == 0) return std.fmt.bufPrint(buf, "{d} {s} left", .{ u.left, if (u.monthly) "credits" else "requests today" }) catch null;
@@ -361,12 +389,32 @@ pub const Owners = struct {
         return .unread;
     }
 
+    /// The owner of the chats made in private mode: this computer. Not hex, so no account's key can be it. In
+    /// private mode they show whoever is signed in; in hosted mode they do not, so a chat that never left this
+    /// computer is not continued on a hosted model by accident.
+    pub const LOCAL: Key = "private-computer".*;
+
+    /// Who an unowned chat goes to: this computer in private mode, else the account the service confirmed. A
+    /// remembered account may be stale, so it takes none.
+    pub fn claimant(v: Viewer, private: bool) ?Key {
+        if (private) return LOCAL;
+        return if (v == .account) v.account else null;
+    }
+
+    /// Which list this viewer is shown, or null for none: two viewers with the same one see the same chats.
+    pub fn listId(v: Viewer, private: bool) ?Key {
+        if (v != .account) return claimant(v, private);
+        var k = v.account;
+        if (private) k[0] = 'p'; // the account's chats and this computer's together: another list than either
+        return k;
+    }
+
     pub const Verdict = enum { show, hide, claim };
 
-    /// What the list does with a chat whose recorded owner is `owner` (null: none recorded). Only an
-    /// account the service confirmed takes an unowned chat; a remembered one may be stale.
-    pub fn verdict(v: Viewer, owner: ?[]const u8) Verdict {
-        const o = owner orelse return if (v == .account) .claim else .hide;
+    /// What the list does with a chat whose recorded owner is `owner` (null: none recorded).
+    pub fn verdict(v: Viewer, private: bool, owner: ?[]const u8) Verdict {
+        const o = owner orelse return if (claimant(v, private) != null) .claim else .hide;
+        if (private and std.mem.eql(u8, &LOCAL, o)) return .show;
         return switch (v) {
             .account => |k| if (std.mem.eql(u8, &k, o)) .show else .hide,
             .remembered, .signed_out, .unread => .hide,
@@ -424,17 +472,42 @@ test "a chat is shown to its owner alone, and only a confirmed account takes an 
 
     // what each sees
     const as_bob: O.Viewer = .{ .account = bob };
-    try std.testing.expectEqual(O.Verdict.show, O.verdict(as_bob, &bob));
-    try std.testing.expectEqual(O.Verdict.hide, O.verdict(as_bob, &ann));
-    try std.testing.expectEqual(O.Verdict.claim, O.verdict(as_bob, null));
+    try std.testing.expectEqual(O.Verdict.show, O.verdict(as_bob, false, &bob));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(as_bob, false, &ann));
+    try std.testing.expectEqual(O.Verdict.claim, O.verdict(as_bob, false, null));
     const was_ann: O.Viewer = .{ .remembered = ann };
-    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, &ann));
-    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, &bob));
-    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, null));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, false, &ann));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, false, &bob));
+    try std.testing.expectEqual(O.Verdict.hide, O.verdict(was_ann, false, null));
     for ([_]O.Viewer{ .signed_out, .unread }) |v| {
-        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, &ann));
-        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, null));
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, false, &ann));
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, false, null));
     }
+}
+
+test "chats made in private mode belong to this computer, and no account's chats open with them" {
+    const O = Owners;
+    const ann = O.accountKey("ann@example.com").?;
+    const bob = O.accountKey("bob@example.com").?;
+    const as_bob: O.Viewer = .{ .account = bob };
+    for ([_]O.Viewer{ .signed_out, .unread, .{ .remembered = ann }, as_bob }) |v| {
+        try std.testing.expectEqual(O.Verdict.show, O.verdict(v, true, &O.LOCAL));
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, false, &O.LOCAL)); // hosted mode
+        try std.testing.expectEqual(O.Verdict.hide, O.verdict(v, true, &ann)); // not confirmed as ann
+        try std.testing.expectEqual(O.Verdict.claim, O.verdict(v, true, null));
+        try std.testing.expectEqualStrings(&O.LOCAL, &O.claimant(v, true).?); // never the signed-in account
+    }
+    try std.testing.expectEqual(O.Verdict.show, O.verdict(as_bob, true, &bob)); // signed in: his own as well
+    // switching the mode, signing in and signing out are each another list
+    const ids = [_]?O.Key{ O.listId(as_bob, false), O.listId(as_bob, true), O.listId(.signed_out, true), O.listId(.signed_out, false) };
+    for (ids, 0..) |a, i| for (ids[i + 1 ..]) |b| {
+        if (a != null and b != null) try std.testing.expect(!std.mem.eql(u8, &a.?, &b.?));
+    };
+    try std.testing.expect(ids[3] == null);
+    // the ledger keeps the key like any other
+    var l = O.Ledger.parse(std.testing.allocator, "c1\t" ++ O.LOCAL ++ "\n");
+    defer l.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(&O.LOCAL, l.ownerOf("c1").?);
 }
 
 test "the ledger keeps a chat's first owner and skips a line it cannot read" {
@@ -736,10 +809,11 @@ test "an install answer parses with its commands whole, and a spent run forgets 
 pub const Feature = enum { swarm, hub };
 
 /// The membership rule: these are the top plan's. An account that could not be read opens nothing, so a
-/// network fault never opens what the plan does not.
-pub fn opens(a: *const Account, feature: Feature) bool {
+/// network fault never opens what the plan does not. In private mode the work runs on the owner's own models, and
+/// no plan is asked for (the server's rule too: garrett_account.gate).
+pub fn opens(a: *const Account, feature: Feature, private: bool) bool {
     _ = feature;
-    return a.known and a.member;
+    return private or (a.known and a.member);
 }
 
 /// "$4.99" from 499.
@@ -770,13 +844,31 @@ test "the account parses, keeps unlimited apart from zero, and opens only the se
 
 test "the membership opens swarm and the hub, and an unread account opens nothing" {
     var a: Account = .{};
-    for ([_]Feature{ .swarm, .hub }) |f| try std.testing.expect(!opens(&a, f));
+    for ([_]Feature{ .swarm, .hub }) |f| try std.testing.expect(!opens(&a, f, false));
+    for ([_]Feature{ .swarm, .hub }) |f| try std.testing.expect(opens(&a, f, true)); // private mode: no account needed
     a.member = true; // claimed, but never read from the service
-    try std.testing.expect(!opens(&a, .swarm));
+    try std.testing.expect(!opens(&a, .swarm, false));
     a.known = true;
-    for ([_]Feature{ .swarm, .hub }) |f| try std.testing.expect(opens(&a, f));
+    for ([_]Feature{ .swarm, .hub }) |f| try std.testing.expect(opens(&a, f, false));
     a.member = false;
-    try std.testing.expect(!opens(&a, .hub));
+    try std.testing.expect(!opens(&a, .hub, false));
+}
+
+test "every plan but the account's own can be chosen, and a Family or operator sign-in is offered none" {
+    var a = Account.parse(std.testing.allocator,
+        \\{"known":true,"active":true,"plan":"agent","plans":[{"id":"chat","name":"Chat","cents":100},{"id":"agent","name":"Agent","cents":499},{"id":"max","name":"Max","cents":3500}]}
+    );
+    var b: [5]Account.Plan = undefined;
+    try std.testing.expectEqual(@as(usize, 2), a.planChoices(&b).len);
+    try std.testing.expectEqualStrings("Max", a.planChoices(&b)[1].name.str());
+    a.active = false; // no plan now: the last one can be started again
+    try std.testing.expectEqual(@as(usize, 3), a.planChoices(&b).len);
+    a.member = true;
+    try std.testing.expectEqual(@as(usize, 0), a.planChoices(&b).len);
+    a.member = false;
+    a.active = true;
+    a.plan.set("family");
+    try std.testing.expectEqual(@as(usize, 0), a.planChoices(&b).len);
 }
 
 test "the usage counter reads the month's credits, warns when low and says when it is out" {
@@ -786,7 +878,15 @@ test "the usage counter reads the month's credits, warns when low and says when 
     a.known = true;
     try std.testing.expectEqualStrings("No active plan", a.usageLine(&buf).?);
     a.active = true;
-    try std.testing.expect(a.usageLine(&buf) == null); // no limit reported: nothing to count
+    try std.testing.expect(a.usageLine(&buf) == null); // no counter reported
+    // An account with no limit still has its meter: what it used today, with no bar and no warning.
+    a.day_on = true;
+    a.day_used = 834;
+    try std.testing.expectEqualStrings("834 requests today, no limit", a.usageLine(&buf).?);
+    try std.testing.expect(a.usage() == null and a.canSpend());
+    a.day_used = 1;
+    try std.testing.expectEqualStrings("1 request today, no limit", a.usageLine(&buf).?);
+    a.day_on = false;
     a.month_on = true;
     a.month_limit = 1000;
     a.month_remaining = 412;

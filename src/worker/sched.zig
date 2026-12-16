@@ -33,7 +33,8 @@ const http = @import("../gateway/http.zig");
 const chat_engine = @import("chat/engine.zig");
 const cpaths = @import("chat/paths.zig"); // conv → build-tree mapping: a run builds in _sched/{task}/runs/{stamp}
 const loop_mod = @import("chat/loop.zig"); // loop mode: the /loop grammar, pace and stop rules this thread drives
-const garrett_model = @import("../config/garrett_model.zig"); // the Agent Garrett app runs every scheduled turn on its model
+const chat_service = @import("chat/service.zig"); // a role's provider when the task names none: the host's default, and its key
+const garrett_model = @import("../config/garrett_model.zig"); // the Agent Garrett app runs every scheduled turn on its models
 const cf_oauth = @import("../config/cf_oauth.zig"); // a task owner's Cloudflare login covers their scheduled runs too
 const modelcfg = @import("modelcfg"); // a MODULE (this dir's modelcfg.zig) — never a path import
 
@@ -722,8 +723,103 @@ test "ridesLogin: a Workers AI role is told by its model or its base, never by a
     try std.testing.expect(!ridesLogin("https://api.cloudflare.com/client/v4/accounts/abc/r2", "")); // not the AI surface
 }
 
+/// The models one unattended run uses. On the account's hosted models the routing table says which answers for each
+/// role, whatever the task was saved with: the bearer it was saved with ended with the server process that minted it.
+/// Otherwise coding is the blank-filled provider (resolveProvider), and thinking and prompting come from the task
+/// (empty: ModelTrio.pick falls back to coding, so an old single-model task is unchanged). A role stored keyless on
+/// Workers AI (schedule_task stores no login token) rides the login here, as coding does.
+fn trioFor(app: *App, alloc: std.mem.Allocator, uid: u64, t: *const Task) chat_engine.ModelTrio {
+    if (chat_engine.ModelTrio.hosted(app, uid, alloc)) |h| return h;
+    const own = withOwnProviders(app, alloc, uid, t);
+    const pr = resolveProvider(app, alloc, uid, &own);
+    return .{
+        .coding = .{ .base_url = pr.base, .key = pr.key, .model = pr.model },
+        .thinking = .{ .base_url = own.think_base_url, .key = roleKey(app, alloc, uid, own.think_base_url, own.think_model, own.think_api_key), .model = own.think_model },
+        .prompting = .{ .base_url = own.prompt_base_url, .key = roleKey(app, alloc, uid, own.prompt_base_url, own.prompt_model, own.prompt_api_key), .model = own.prompt_model },
+    };
+}
+
+/// `t` as private mode runs it. A task or loop saved while this server ran on the hosted model names the relay, which
+/// is no provider here: such a role is blanked, and takes the model this server's owner set for everyone, when there
+/// is one, as does a task saved with no model at all. A task with a provider of its own is returned as it is.
+fn withOwnProviders(app: *App, alloc: std.mem.Allocator, uid: u64, t: *const Task) Task {
+    var own = t.*;
+    if (garrett_model.isRelay(own.think_base_url)) {
+        own.think_base_url = "";
+        own.think_model = "";
+        own.think_api_key = "";
+    }
+    if (garrett_model.isRelay(own.prompt_base_url)) {
+        own.prompt_base_url = "";
+        own.prompt_model = "";
+        own.prompt_api_key = "";
+    }
+    const none = app.private() and own.base_url.len == 0 and own.model.len == 0;
+    if (!none and !garrett_model.isRelay(own.base_url)) return own;
+    const sd = app.cfg.defaults(alloc);
+    own.model = sd.model;
+    const r = chat_service.resolveRole(app, uid, alloc, sd.base_url, sd.model, "");
+    own.base_url = r.base; // a Workers AI model set without an address gets the login's
+    own.api_key = r.key;
+    return own;
+}
+
+test "private mode: a task saved on the hosted model runs on this server's own default, never on the relay" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(gpa, io, "zig-private-sched-tmp");
+    defer ta.deinit();
+    ta.app.membership_gate = true;
+    ta.app.serve_port = 8788;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const relay = "http://127.0.0.1:8788" ++ garrett_model.PATH ++ "/v1";
+    const saved: Task = .{ .base_url = relay, .model = garrett_model.MODEL, .api_key = "gm1-old", .think_base_url = relay, .think_model = "cyber-router-2", .think_api_key = "gm1-old" };
+    // hosted: the account's table decides, and the stale bearer is never sent
+    const hosted = trioFor(&ta.app, a, 920_001, &saved);
+    try std.testing.expect(garrett_model.isRelay(hosted.coding.base_url));
+    try std.testing.expect(!std.mem.eql(u8, hosted.coding.key, "gm1-old"));
+    try std.testing.expect(!hosted.thinking.isSet()); // no table, one model
+
+    try ta.cfg.setPrivate(true);
+    try ta.cfg.setAll("local-model", "http://127.0.0.1:11434/v1", "", "", "", "");
+    const private = trioFor(&ta.app, a, 920_001, &saved);
+    try std.testing.expectEqualStrings("local-model", private.coding.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1", private.coding.base_url);
+    try std.testing.expectEqualStrings("", private.coding.key);
+    try std.testing.expect(!private.thinking.isSet());
+    // a Workers AI default is set without an address; with no login there is none to run it at, and no relay either
+    try ta.cfg.setAll("@cf/some/model", "", "", "", "", "");
+    const cf = trioFor(&ta.app, a, 920_001, &saved);
+    try std.testing.expectEqualStrings("@cf/some/model", cf.coding.model);
+    try std.testing.expect(!garrett_model.isRelay(cf.coding.base_url));
+    // a task with a provider of its own keeps it
+    const byok: Task = .{ .base_url = "https://api.example.test/v1", .model = "own", .api_key = "sk-own" };
+    const kept = trioFor(&ta.app, a, 920_001, &byok);
+    try std.testing.expectEqualStrings("own", kept.coding.model);
+    try std.testing.expectEqualStrings("sk-own", kept.coding.key);
+    // with no default there is nowhere to run: this server's Cloudflare account does not step in
+    try ta.cfg.setAll("", "", "", "", "", "");
+    ta.app.cf_account_id = "0123456789abcdef";
+    ta.app.workers_ai_token = "cf-synthetic";
+    for ([_]Task{ saved, .{} }) |t| {
+        const nowhere = trioFor(&ta.app, a, 920_001, &t);
+        try std.testing.expectEqualStrings("", nowhere.coding.base_url);
+        try std.testing.expectEqualStrings("", nowhere.coding.key);
+    }
+    // a run on the owner's models is a private chat: once the hosted models are back it cannot be continued on them
+    try chat_service.markRun(&ta.app, 920_001, "scheduled_t_01010000", kept.coding.base_url);
+    try chat_service.markRun(&ta.app, 920_001, "scheduled_t_01010001", relay);
+    try std.testing.expect(!chat_service.keptPrivate(&ta.app, 920_001, "scheduled_t_01010000"));
+    try ta.cfg.setPrivate(false);
+    try std.testing.expect(chat_service.keptPrivate(&ta.app, 920_001, "scheduled_t_01010000"));
+    try std.testing.expect(!chat_service.keptPrivate(&ta.app, 920_001, "scheduled_t_01010001"));
+}
+
 fn resolveProvider(app: *App, alloc: std.mem.Allocator, uid: u64, t: *const Task) Provider {
-    if (garrett_model.resolve(app, uid, alloc)) |g| return .{ .base = g.base, .key = g.key, .model = g.model };
     var base = t.base_url;
     var key = t.api_key;
     var model = t.model;
@@ -738,7 +834,8 @@ fn resolveProvider(app: *App, alloc: std.mem.Allocator, uid: u64, t: *const Task
             if (model.len == 0) model = modelcfg.defaults.cf_model;
         }
     }
-    if (key.len == 0 and base.len == 0) {
+    // Not in private mode: its owner chose where requests go, so a run with no model of its own fails and says so.
+    if (key.len == 0 and base.len == 0 and !app.private()) {
         if (cf_oauth.resolveToken(app, uid, alloc)) |cf| {
             // The owner's Cloudflare login outranks the server backbone — the SAME order the cast
             // path's workers-ai branch resolves (deploy/service.zig): a user who connected their own
@@ -819,20 +916,16 @@ fn launchRun(app: *App, alloc: std.mem.Allocator, uid: u64, t: *Task, now: i64) 
     const text = buildRunMessage(app.gpa, t, run_rel) orelse return null;
     defer app.gpa.free(text);
 
-    const pr = resolveProvider(app, alloc, uid, t);
-    // The run's model trio: coding/base is the blank-filled provider above; thinking/prompting come straight
-    // from the task (empty ⇒ ModelTrio.pick falls back to coding, so an old single-model task is unchanged).
-    // This is how an unattended run's auto-loop drive + planning honor the trio the creating turn picked.
-    // A role stored keyless on Workers AI (schedule_task stores no login token) rides the login here, as coding does.
-    const trio: chat_engine.ModelTrio = .{
-        .coding = .{ .base_url = pr.base, .key = pr.key, .model = pr.model },
-        .thinking = .{ .base_url = t.think_base_url, .key = roleKey(app, alloc, uid, t.think_base_url, t.think_model, t.think_api_key), .model = t.think_model },
-        .prompting = .{ .base_url = t.prompt_base_url, .key = roleKey(app, alloc, uid, t.prompt_base_url, t.prompt_model, t.prompt_api_key), .model = t.prompt_model },
-    };
+    const trio = trioFor(app, alloc, uid, t);
 
     // Claim-before-spawn, exactly like postMessage: a `false` here means a same-named run from this minute is
     // still going, or the engine is saturated — skip WITHOUT bookkeeping so the task fires on a later tick.
     if (!chat_engine.tryBeginTurn(app.io, conv)) return null;
+    // A run on the owner's own models is a private chat like any other: it is not continued on the hosted ones.
+    chat_service.markRun(app, uid, conv, trio.coding.base_url) catch {
+        chat_engine.endTurn(app.io, conv);
+        return null;
+    };
     // loop=1 (AUTO-LOOP ON): autonomy IS the point of a scheduled run — the drive loop pushes through
     // ambiguity, waits out any hive it casts, runs the terminal build-verify, and only settles on a genuine
     // DONE (bounded by LOOP_MAX_STEPS, so a stuck task ends instead of burning forever). Never afk: an
@@ -1007,16 +1100,22 @@ pub fn loopCommand(app: *App, uid: u64, conv: []const u8, cmd: loop_mod.Cmd, pro
 /// or the engine is busy); nothing is persisted then, so the loop stays due and the next pass retries.
 /// LOCKING: callers must NOT hold sched_mtx (see launchRun).
 fn launchLoopTick(app: *App, alloc: std.mem.Allocator, uid: u64, l: loop_mod.Loop, dir: []const u8, now: i64) bool {
+    if (chat_service.keptPrivate(app, uid, l.conv)) return false; // it waits for private mode
     const text = loop_mod.tickMessage(app.gpa, l) orelse return false;
     defer app.gpa.free(text);
     // the same blank-filling and login resolution a scheduled run gets, through the same function
-    const as_task: Task = .{ .base_url = l.base_url, .model = l.model, .api_key = l.api_key };
-    const pr = resolveProvider(app, alloc, uid, &as_task);
-    const trio: chat_engine.ModelTrio = .{
-        .coding = .{ .base_url = pr.base, .key = pr.key, .model = pr.model },
-        .thinking = .{ .base_url = l.think_base_url, .key = roleKey(app, alloc, uid, l.think_base_url, l.think_model, l.think_api_key), .model = l.think_model },
-        .prompting = .{ .base_url = l.prompt_base_url, .key = roleKey(app, alloc, uid, l.prompt_base_url, l.prompt_model, l.prompt_api_key), .model = l.prompt_model },
+    const as_task: Task = .{
+        .base_url = l.base_url,
+        .model = l.model,
+        .api_key = l.api_key,
+        .think_base_url = l.think_base_url,
+        .think_model = l.think_model,
+        .think_api_key = l.think_api_key,
+        .prompt_base_url = l.prompt_base_url,
+        .prompt_model = l.prompt_model,
+        .prompt_api_key = l.prompt_api_key,
     };
+    const trio = trioFor(app, alloc, uid, &as_task);
     if (!chat_engine.tryBeginTurn(app.io, l.conv)) return false;
     // Marked sent BEFORE the spawn: the turn may hand off again (a resume that WAITs), writing a fresh loop file,
     // and a save after the spawn would stamp that new file "awaiting" and fold it away. spawnTurn can even run the

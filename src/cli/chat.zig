@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const cli = @import("../cli.zig");
+const account = @import("account.zig");
 
 const Ctx = cli.Ctx;
 
@@ -75,9 +76,17 @@ pub fn run(
     // it without a URL from us: a custom endpoint the desk names, or a Workers AI model behind the login.
     const desk_model = ctx.defModel();
     const desk_ok = desk_model.len > 0 and (ctx.defBase().len > 0 or std.mem.startsWith(u8, desk_model, "@cf/"));
-    const base_url = ctx.environ.get("NL_LLM_BASE_URL") orelse (if (desk_ok) ctx.defBase() else "http://127.0.0.1:11434/v1");
-    const model = ctx.environ.get("NL_LLM_MODEL") orelse (if (desk_ok) desk_model else "gpt-oss:20b");
-    const api_key = ctx.environ.get("NL_LLM_KEY") orelse "";
+    // In private mode, with neither, the first model found on this computer or in its settings (`garrett mode` lists
+    // them) is used, so a running local runtime needs no configuration.
+    const private = account.isPrivate(ctx);
+    var found_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer found_arena.deinit();
+    const named = ctx.environ.get("NL_LLM_BASE_URL") != null or ctx.environ.get("NL_LLM_MODEL") != null or desk_ok;
+    const found: ?account.Endpoint = if (private == true and !named) account.firstFound(ctx, found_arena.allocator()) else null;
+    const base_url = ctx.environ.get("NL_LLM_BASE_URL") orelse (if (desk_ok) ctx.defBase() else if (found) |f| f.base else "http://127.0.0.1:11434/v1");
+    const model = ctx.environ.get("NL_LLM_MODEL") orelse (if (desk_ok) desk_model else if (found) |f| f.model else "gpt-oss:20b");
+    // The key belongs to the address beside it: it never goes to a server that was only found on a local port.
+    const api_key = if (ctx.environ.get("NL_LLM_BASE_URL") != null) ctx.environ.get("NL_LLM_KEY") orelse "" else "";
     // MODEL TRIO (optional): route the calls that are not the agentic step at other models via
     // NL_LLM_THINK_* / NL_LLM_PROMPT_*. thinking = plan/reflect/compact/ctxsum/summary/lesson (planning plus
     // the mechanical transcript housekeeping); prompting = the one-line drive steps — the auto-loop's next
@@ -89,7 +98,11 @@ pub fn run(
     const prompt_base = ctx.environ.get("NL_LLM_PROMPT_BASE_URL") orelse "";
     const prompt_model = ctx.environ.get("NL_LLM_PROMPT_MODEL") orelse "";
     const prompt_key = ctx.environ.get("NL_LLM_PROMPT_KEY") orelse "";
-    cli.out("  model: Agent Garrett, on your account\n", .{});
+    if (private) |on| {
+        // In private mode the server sends the turn where this says; on the hosted models it follows the account's
+        // routing table and these settings are not used.
+        if (on) cli.out("  private mode: {s} at {s}\n", .{ model, if (base_url.len > 0) base_url else "your Cloudflare login" }) else cli.out("  model: Agent Garrett, on your account\n", .{});
+    } else cli.out("  model: chosen by the server\n", .{});
 
     var stdin_buf: [4096]u8 = undefined;
     var said = false;

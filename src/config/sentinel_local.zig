@@ -643,7 +643,7 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     {
         mu.lockUncancelable(io);
         defer mu.unlock(io);
-        try out.print(a, "{{\"ok\":true,\"found\":{},\"running\":{},\"want_on\":{},\"judge\":{},\"model_ready\":{},\"mode\":", .{ live.version_len > 0, live.running, s.want_on, s.judge, app.membership_gate and app.serve_port != 0 });
+        try out.print(a, "{{\"ok\":true,\"found\":{},\"running\":{},\"want_on\":{},\"judge\":{},\"model_ready\":{},\"mode\":", .{ live.version_len > 0, live.running, s.want_on, s.judge, app.hosted() and app.serve_port != 0 });
         try http.jstr(a, &out, s.mode);
         try out.appendSlice(a, ",\"bin\":");
         try http.jstr(a, &out, live.bin[0..live.bin_len]);

@@ -40,6 +40,7 @@ const httpc = @import("worker/httpc.zig");
 // the 2026-09-02 desk freeze a stray alert caused). kernel32 Sleep is non-alertable.
 const bu = @import("worker/browser/util.zig");
 const exec_tool = @import("cli/exec_tool.zig");
+const account = @import("cli/account.zig");
 const cync = @import("worker/chat/sync.zig");
 const toolperf = @import("worker/chat/toolperf.zig");
 
@@ -344,6 +345,12 @@ pub fn appendDeskModel(ctx: *Ctx, jb: *std.ArrayListUnmanaged(u8), given: bool) 
     if (ctx.defBase().len > 0) appendStr(ctx.gpa, jb, "base_url", ctx.defBase());
 }
 
+/// Switch the running server's mode (config/garrett_mode.zig). False when it did not take hold.
+pub fn setPrivateMode(ctx: *Ctx, on: bool) bool {
+    ctx.loadToken();
+    return account.setMode(ctx, on) != .failed;
+}
+
 /// True when `sub` is a CLI verb the dispatcher handles (so main.zig can fall through to the server boot for
 /// anything else, keeping bare `veil` = run the daemon). Kept in sync with `dispatch` below.
 pub fn isCommand(sub: []const u8) bool {
@@ -354,7 +361,8 @@ pub fn isCommand(sub: []const u8) bool {
         "help",        "--help",        "-h",        "version", "--version", "exec-tool",
         "sync-read",   "sync-manifest", "rag",       "themes",  "plugins",   "plug",
         "dataset",     "set",           "lineage",   "swarm",   "--swarm",   "configure",
-        "--configure", "goal",          "temporary",
+        "--configure", "goal",          "temporary", "usage",   "billing",   "route",
+        "mode",
     };
     for (verbs) |v| if (std.mem.eql(u8, sub, v)) return true;
     return false;
@@ -381,6 +389,10 @@ pub fn dispatch(ctx: *Ctx, sub: []const u8, args: []const []const u8) u8 {
     if (std.mem.eql(u8, sub, "version") or std.mem.eql(u8, sub, "--version"))
         return cmdVersion(ctx);
     if (std.mem.eql(u8, sub, "temporary")) return cmdTemporary(ctx, args);
+    if (std.mem.eql(u8, sub, "usage")) return account.usage(ctx, args);
+    if (std.mem.eql(u8, sub, "billing")) return account.billing(ctx, args);
+    if (std.mem.eql(u8, sub, "route")) return account.route(ctx, args);
+    if (std.mem.eql(u8, sub, "mode")) return account.mode(ctx, args);
     if (std.mem.eql(u8, sub, "cast")) return cmdCast(ctx, args);
     if (std.mem.eql(u8, sub, "deploy")) return cmdCast(ctx, args); // one-liner ≈ a continuous cast (see cmdCast)
     if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "ps"))
@@ -450,6 +462,16 @@ fn serverUp(ctx: *Ctx) bool {
         },
         else => return false,
     }
+}
+
+/// Open `url` in the default browser, detached. The caller also prints it: a machine with no browser still has it.
+pub fn openInBrowser(ctx: *Ctx, url: []const u8) void {
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
+        .macos => &.{ "open", url },
+        else => &.{ "xdg-open", url },
+    };
+    _ = spawnDetached(ctx.io, argv, ctx.data);
 }
 
 /// Start the server detached and wait (up to ~15 s) for /health. Returns true once it answers. Idempotent —
@@ -1204,10 +1226,25 @@ fn cmdHelp() u8 {
         \\  garrett temporary            one hosted question from stdin, no local chat history
         \\  garrett private --port PORT --model LOCAL_MODEL
         \\                               text-only chat with a trusted model on 127.0.0.1, no sign-in
+        \\  garrett --private            open the app in private mode: model requests go to your own models, and
+        \\                               never to the hosted one. Kept until you switch back (see `mode`)
         \\  garrett --server-only        run the server alone (headless hosts, service managers)
         \\  garrett <command> [args]     talk to the running server (auto-starts it if needed)
         \\  garrett --configure          configure the local app port and optional token in desktop settings,
         \\                               where an explicitly supplied token is stored in plain text
+        \\
+        \\ACCOUNT
+        \\  usage [--days N]             your plan, what is left of it, and what you used each day
+        \\  billing                      open the billing page in your browser
+        \\  billing credits              buy AI credits
+        \\  billing plan <name>          start or change to a plan (`garrett billing plans` lists them)
+        \\  route                        which Agent Garrett model each role runs on
+        \\  route general|balanced|economy
+        \\                               choose a ready-made routing style
+        \\  route [--coding M] [--thinking M] [--prompting M]
+        \\                               choose a model for one role or more
+        \\  mode                         hosted or private, and the models found on this computer
+        \\  mode private | mode hosted   switch the running app; signing in works in both
         \\
         \\SWARMS
         \\  --swarm "<goal>" [flags]     cast a swarm and WATCH it: every mind's step on the right, one chat line
@@ -1233,7 +1270,8 @@ fn cmdHelp() u8 {
         \\      [--budget N] [--forever] [--check "<cmd>"] [--conv id]   ends when achieved, spent, or nothing improves
         \\                               in any chat: /goal <text>   /goal   /goal stop   /goal resume
         \\
-        \\MODEL TRIO (environment, read by `garrett chat`)
+        \\MODEL TRIO (private mode only; environment, read by `garrett chat`)
+        \\  On the hosted models the roles below follow your routing table (`garrett route`) instead.
         \\  Every LLM call carries a role, and each role can run on a different model. Set what you want;
         \\  a role left blank falls back to the SERVER's model for that role if the host published one, and
         \\  to coding otherwise — a plain NL_LLM_* setup still works, but on someone else's server your

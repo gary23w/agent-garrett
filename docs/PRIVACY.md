@@ -1,12 +1,13 @@
 # Privacy and data handling in Agent Garrett
 
-These choices are available starting in Agent Garrett 1.1.57. **The desktop app and hosted service cannot promise anonymity.** A local chat command and a temporary hosted question have different privacy properties.
+These choices are available starting in Agent Garrett 1.1.57, and private mode starting in 1.1.61. **The desktop app and hosted service cannot promise anonymity.** A local chat command and a temporary hosted question have different privacy properties.
 
 | Choice | Who receives the text | What Garrett saves for chat | Features |
 | --- | --- | --- | --- |
 | `garrett private` | The model server you select on this computer | Conversation context in process memory until reset or exit. No Garrett profile or chat transcript created by this command. | Text only, without sign-in |
 | `garrett temporary` | The running app and the Garrett hosted service under your account | No new harness chat, memory entry or transcript. Hosted usage, network metadata and service records can remain. | One text question |
 | Desktop chat, tasks and swarms | The hosted model and, depending on the work, websites, connected accounts and other services | The profile can hold history, tool results, memory, files, images and logs. | Local tools, files and automation |
+| Private mode (`garrett --private`) | The model server, provider or Cloudflare account you choose and, depending on the work, websites, connected accounts and other services | The profile can hold history, tool results, memory, files, images and logs. | Local tools, files and automation on your own models |
 | Dashboard chat import | The desktop requests recent histories from the signed-in account | The service keeps the chat. The desktop saves a local copy. | Read-only preview in the desktop and local web console |
 
 ## Family accounts
@@ -30,7 +31,18 @@ Wait for the prompt, then type one line at a time. Use `/clear` to discard prior
 - This process skips startup of the Garrett desktop, updater, account, server and profile. It sends messages and the model name to numeric loopback without Garrett credentials. It offers no tools, browser, saved memory, scheduling, uploads or hosted fallback.
 - A local process can log or forward everything it receives. Check the server, model and port yourself. A local address alone says nothing about what the listening program does. Other already-running apps, including a separate Garrett instance, continue their own work.
 - Terminal scrollback, clipboard history, screen recording, OS diagnostics, paging and the local model's records are outside this command. Resetting context cannot withdraw a request or erase those records. Avoid putting a prompt on a shell command line.
-- Use the dedicated command. A misplaced `--private`, `--temporary` or `--offline` on ordinary chat or work commands is refused before submission. There is no offline swarm or private desktop toggle in this build.
+- Use the dedicated command. A misplaced `--private`, `--temporary` or `--offline` on ordinary chat or work commands is refused before submission. To run the whole app on your own models, use private mode below.
+
+## Run the app on your own models
+
+Start the app with `garrett --private`, or run `garrett mode private` while it is running. Chats and swarms then send their model requests to the endpoint you choose under **Settings > Models**. It can be a model server on this computer, a provider key or your Cloudflare login. The app does not send these requests to Garrett's hosted AI in this mode.
+
+- Private mode changes where model requests go. It is not anonymous or offline. A provider you choose receives what the app sends it. Web tools, update checks and the tools of a signed-in Garrett account still contact their services.
+- The profile saves chat history, memory, files and logs as usual. Chats made in private mode show only in private mode. After you switch back, the app does not continue them, or task runs made in private mode, on Garrett's hosted AI.
+- A task runs on the model it was saved with. One made on the hosted models has none of your own: in private mode it uses this server's default model, if one is set, and otherwise stops with an error until you edit the task and give it a model. After you switch back, every task runs on Garrett's hosted AI, including tasks you made in private mode.
+- What the app remembers (saved facts, its knowledge store and what a task noted from its earlier runs) and your tasks are shared by both modes. Something remembered in private mode can be part of a later hosted prompt. A chat from your Garrett account that you continue in private mode stays in your account's list, so continuing it there sends the whole chat.
+- Other accounts on the same local server use the model its owner set. Only the owner can name another address or start swarms in private mode.
+- The choice is kept for the next start. Switch back under **Settings > Models** or with `garrett mode hosted`. Only the owner of the local server can switch it, at that computer.
 
 ## Ask one hosted question
 

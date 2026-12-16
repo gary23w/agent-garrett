@@ -17,6 +17,7 @@ const dashboard = @import("dashboard_chat");
 const webapp = @import("webapp.zig");
 const scan = @import("scan.zig");
 const garrett_setup = @import("garrett.zig");
+const inference = @import("inference.zig"); // hosted or private, the routing table, what it used
 const poller_mod = @import("poller.zig");
 const chat_mod = @import("chat.zig");
 const llm = @import("llm.zig");
@@ -176,7 +177,7 @@ test "title bar hover follows the pointer and only a matching release clicks" {
 }
 
 const InnerTab = enum { console, details, files };
-const DdKind = enum { none, provider, model, style, minutes, stack, mode, chat_provider, chat_byok, chat_model, think_provider, think_byok, think_model, prompt_provider, prompt_byok, prompt_model, sched_model, chat_role };
+const DdKind = enum { none, provider, model, style, minutes, stack, mode, chat_provider, chat_byok, chat_model, think_provider, think_byok, think_model, prompt_provider, prompt_byok, prompt_model, sched_model, chat_role, route_coding, route_thinking, route_prompting };
 
 /// catalog.providers index of Cloudflare Workers AI — the on-login default (applyCfConnectedDefault)
 /// writes it into chat_byok. Comptime so a catalog edit that drops the
@@ -306,6 +307,7 @@ const Ui = struct {
     d_provider: usize = 0,
     d_model: usize = 0,
     d_use_default: bool = false, // deploy PROVIDER slot 0: inherit the client's configured chat LLM
+    d_private: bool = false, // the form was last drawn in private mode: entering it selects that slot once
     d_minds: i32 = 3,
     d_minutes: usize = 3, // index into catalog.minutes
     d_style: usize = 0,
@@ -384,7 +386,6 @@ const Ui = struct {
     file_list_scroll: f32 = 0, // scroll offset (px) for the swarm Files LEFT file list
     // deploy dropdowns
     open_dd: DdKind = .none,
-    gm_open: bool = false, // Settings > Models: the model list is open
     sentinel: SentinelPanel = .{},
     dd_rect: t.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     dd_scroll: f32 = 0, // scroll offset (rows) for a long dropdown list
@@ -1298,6 +1299,7 @@ fn drawTitlebar(store: *Store) void {
     store.lock();
     const online = store.server_online;
     const minds = store.fleet_minds;
+    const private = store.mode.private;
     const cf_on = store.cf_oauth_connected;
     var cfn: [96]u8 = undefined;
     var cfn_n: usize = @min(store.cf_oauth_name_len, cfn.len);
@@ -1313,7 +1315,7 @@ fn drawTitlebar(store: *Store) void {
     const poll_silent = silentNotice(&pbuf, SILENT_POLL_FMT, nap.nowMs(), store.poll_beat_ms.load(.monotonic));
     // Down is an ALARM state, not a shade of grey: the muted "offline" read as a stale-but-fine chip while
     // every request was actually failing — say "server down" in red so a dead control plane is unmissable.
-    const label = if (poll_silent) |txt| t.zs(txt) else if (online) t.z("online   {d} minds", .{minds}) else t.z("server down", .{});
+    const label = if (poll_silent) |txt| t.zs(txt) else if (online) t.z("{s}online   {d} minds", .{ if (private) "private mode   " else "", minds }) else t.z("server down", .{});
     const label_c = if (poll_silent != null) t.orange else if (online) t.green else t.red;
     const lw = t.measure(label, 12);
     const lx = sw - WindowButtons.total_width - t.PAD - @as(f32, @floatFromInt(lw));
@@ -4078,6 +4080,7 @@ const GarrettSnap = struct {
     building: bool = false,
     ready: bool = false,
     use: bool = false,
+    private: bool = false, // the server runs on its owner's own models (privateMode)
     cf: bool = false, // logged in with Cloudflare (the deployment needs it)
     url: [200]u8 = undefined,
     url_len: usize = 0,
@@ -4087,7 +4090,7 @@ const GarrettSnap = struct {
     fn read(store: *Store) GarrettSnap {
         store.lock();
         defer store.unlock();
-        var g: GarrettSnap = .{ .seen = store.garrett_seen, .managed = store.garrett_managed, .tools = store.garrett_tools, .deployed = store.garrett_deployed, .busy = store.garrett_busy, .building = store.garrett_building, .ready = store.garrett_ready, .use = store.settings.use_garrett, .cf = store.cf_oauth_connected };
+        var g: GarrettSnap = .{ .seen = store.garrett_seen, .managed = store.garrett_managed, .tools = store.garrett_tools, .deployed = store.garrett_deployed, .busy = store.garrett_busy, .building = store.garrett_building, .ready = store.garrett_ready, .use = store.settings.use_garrett, .private = store.mode.private, .cf = store.cf_oauth_connected };
         g.url_len = @min(store.garrett_url_len, g.url.len);
         @memcpy(g.url[0..g.url_len], store.garrett_url[0..g.url_len]);
         g.err_len = @min(store.garrett_err_len, g.err.len);
@@ -4111,7 +4114,7 @@ fn drawGarrettOptIn(store: *Store, r: t.Rect, on: bool) bool {
 /// drawSignIn in place of every page.
 fn appLocked(store: *Store) bool {
     const g = GarrettSnap.read(store);
-    return garrett_setup.gate(g.deployed and g.managed, g.cf) == .sign_in;
+    return garrett_setup.gate(g.deployed and g.managed, g.cf, g.private) == .sign_in;
 }
 
 /// The whole window while the app is locked: the mark, the name, and the sign-in.
@@ -4130,6 +4133,13 @@ fn drawSignIn(store: *Store) void {
         return;
     }
     y = helpPara("Sign in to open your workspace.", x, y, colw) + t.GAP;
+    y = drawBrowserSignIn(store, x, y, colw);
+    if (g.err_len > 0) _ = helpPara(g.errStr(), x, y, colw);
+}
+
+/// The browser sign-in: one button, and what it is waiting for. Returns the y below.
+fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    var y = y0;
     const pending = blk: {
         store.lock();
         defer store.unlock();
@@ -4142,102 +4152,277 @@ fn drawSignIn(store: *Store) void {
     // simply opens a fresh sign-in.
     if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, label, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_login, "", ""));
     y += bh + t.GAP;
-    y = helpPara(if (pending) "Waiting for the sign-in in your browser... (click again to retry)" else "Opens Agent Garrett in your browser. Nothing to copy or paste.", x, y, colw) + t.GAP;
-    if (g.err_len > 0) _ = helpPara(g.errStr(), x, y, colw);
+    return helpPara(if (pending) "Waiting for the sign-in in your browser... (click again to retry)" else "Opens Agent Garrett in your browser. Nothing to copy or paste.", x, y, colw) + t.GAP;
 }
 
-/// The account panel once signed in: what the sign-in found, the agent's logs, and the way out.
-/// The provider and built-in-model pages of the app this grew from. Not drawn: the model is the network's.
-const legacy_models = false;
+/// The hosted model's public name, shown until the local server has answered with the table in use.
+const GENERAL_MODEL = "cyber-general-1";
 
-const GarrettModel = struct { name: [:0]const u8, note: [:0]const u8, open: bool };
-/// The models shown on Settings > Models. The second is listed but cannot be picked here.
-const garrett_models = [_]GarrettModel{
-    .{ .name = "cyber-general-1", .note = "", .open = true },
-    .{ .name = "cyber-advanced-2", .note = "", .open = false },
-};
+/// Private mode: model requests go where the owner of the server points them, and the model settings of the app this
+/// grew from are drawn (inference.Mode, src/config/garrett_mode.zig).
+fn privateMode(store: *Store) bool {
+    store.lock();
+    defer store.unlock();
+    return store.mode.private;
+}
 
-/// The model list the name by the Send button opens: the same entries as Settings > Models, above the anchor.
-fn flushGarrettModels() void {
+fn routingSnap(store: *Store) inference.Routing {
+    store.lock();
+    defer store.unlock();
+    return store.routing;
+}
+
+/// The hosted models a turn started now runs on, for a label.
+fn hostedModels(store: *Store, buf: []u8) []const u8 {
+    const r = routingSnap(store);
+    return if (r.read) r.in_use.models(buf) else GENERAL_MODEL;
+}
+
+/// Settings > Agent, where the usage meter and the billing buttons are, read again on the way in.
+fn openUsage(store: *Store) void {
+    setTab(.settings);
+    selectSettingsPage(5);
+    store.pushCmd(store_mod.mkCmd(.garrett_usage, "", ""));
+}
+
+fn styleName(name: []const u8) [:0]const u8 {
+    return if (name.len == 0) "" else t.z("{c}{s}", .{ std.ascii.toUpper(name[0]), name[1..] });
+}
+
+/// The list the name by the Send button opens in hosted mode: the ready-made styles, and the way to the roles.
+fn flushRouteStyles(store: *Store) void {
+    const r = routingSnap(store);
     const row_h: f32 = 32;
-    const w: f32 = @max(360, ui.dd_rect.width);
-    const h = row_h * @as(f32, @floatFromInt(garrett_models.len)) + 8;
+    const rows = r.n_styles + 1;
+    const sw: f32 = @floatFromInt(rl.getScreenWidth());
+    const w: f32 = @max(1, @min(@max(560, ui.dd_rect.width), sw - ui.dd_rect.x - t.PAD));
+    const h = row_h * @as(f32, @floatFromInt(rows)) + 8;
     const box = t.Rect{ .x = ui.dd_rect.x, .y = ui.dd_rect.y - 4 - h, .width = w, .height = h };
     t.panelBordered(box, t.bg_dark, t.blue);
+    var name_w: f32 = 0;
+    for (r.styles[0..r.n_styles]) |*s| name_w = @max(name_w, @as(f32, @floatFromInt(t.measure(styleName(s.name.str()), 13))));
     var y = box.y + 4;
-    for (garrett_models, 0..) |m, i| {
+    for (0..rows) |i| {
         const row = t.Rect{ .x = box.x + 4, .y = y, .width = w - 8, .height = row_h };
-        const rhot = m.open and t.hovering(row);
-        if (i == 0) t.panel(row, t.bg_sel) else if (rhot) t.panel(row, t.bg_hl);
+        const hot = t.hovering(row);
+        const last = i == r.n_styles;
+        const current = !last and std.mem.eql(u8, r.styles[i].name.str(), r.style.str());
+        if (current) t.panel(row, t.bg_sel) else if (hot) t.panel(row, t.bg_hl);
         const ty: i32 = @intFromFloat(y + (row_h - t.textH(13)) / 2);
-        t.text(m.name, @intFromFloat(row.x + 12), ty, 13, if (m.open) t.fg else t.comment);
-        if (m.note.len > 0) t.textClip(m.note, @intFromFloat(row.x + 24 + @as(f32, @floatFromInt(t.measure(m.name, 13)))), ty + 1, 11, t.comment, @intFromFloat(@max(1, row.width - 36 - @as(f32, @floatFromInt(t.measure(m.name, 13))))));
-        if (rhot) t.wantCursor(.pointing_hand);
-        if (rhot and rl.isMouseButtonPressed(.left)) ui.open_dd = .none;
+        if (last) {
+            t.textClip(if (std.mem.eql(u8, r.style.str(), "custom")) "Custom: choose a model for each role in Settings" else "Choose a model for each role in Settings", @intFromFloat(row.x + 12), ty, 13, t.fg_dim, @intFromFloat(@max(1, row.width - 24)));
+        } else {
+            var b: [160]u8 = undefined;
+            t.text(styleName(r.styles[i].name.str()), @intFromFloat(row.x + 12), ty, 13, t.fg);
+            const what = r.styles[i].table.describe(&b);
+            t.textClip(if (r.offers(&r.styles[i].table)) what else t.z("{s} (not offered right now)", .{what}), @intFromFloat(row.x + 28 + name_w), ty + 1, 11, t.comment, @intFromFloat(@max(1, row.width - 40 - name_w)));
+        }
+        if (hot) t.wantCursor(.pointing_hand);
+        if (hot and rl.isMouseButtonPressed(.left)) {
+            ui.open_dd = .none;
+            if (last) {
+                setTab(.settings);
+                selectSettingsPage(1);
+            } else store.pushCmd(store_mod.mkCmd(.garrett_routing, "style", r.styles[i].name.str()));
+            return;
+        }
         y += row_h;
     }
     if (rl.isMouseButtonPressed(.left) and !t.hovering(box) and !t.hovering(ui.dd_rect)) ui.open_dd = .none;
 }
 
-/// The MODEL field of a form: the selected model, and under it the same list as Settings > Models while open.
-/// Returns the y below it.
-fn garrettModelField(x: f32, y0: f32, w: f32) f32 {
-    const fh: f32 = t.formRowH();
-    const anchor = t.Rect{ .x = x, .y = y0, .width = w, .height = fh };
-    const hot = t.hovering(anchor) and ui.open_dd == .none;
-    t.panelBordered(anchor, if (hot and !ui.gm_open) t.bg_hl else t.bg, if (ui.gm_open) t.blue else if (hot) t.fg_dim else t.border);
-    t.text(t.z("MODEL", .{}), @intFromFloat(x + 12), @intFromFloat(y0 + 7), 11, t.comment);
-    t.text(garrett_models[0].name, @intFromFloat(x + 12), @intFromFloat(y0 + 6 + t.textH(11) + 4), 14, t.fg);
-    t.caret(x + w - 17, y0 + fh / 2, if (ui.gm_open) .up else .down, 9, if (ui.gm_open or hot) t.blue else t.comment);
-    if (hot) t.wantCursor(.pointing_hand);
-    if (hot and rl.isMouseButtonPressed(.left)) ui.gm_open = !ui.gm_open;
-    var y = y0 + fh;
-    if (ui.gm_open) {
-        const row_h: f32 = 32;
-        for (garrett_models, 0..) |m, i| {
-            const row = t.Rect{ .x = x, .y = y, .width = w, .height = row_h };
-            const rhot = m.open and t.hovering(row);
-            t.panelBordered(row, if (rhot) t.bg_hl else t.bg_dark, t.border);
-            const ty: i32 = @intFromFloat(y + (row_h - t.textH(13)) / 2);
-            t.text(m.name, @intFromFloat(x + 12), ty, 13, if (m.open) t.fg else t.comment);
-            if (i == 0) t.text(t.z("selected", .{}), @intFromFloat(x + w - 12 - @as(f32, @floatFromInt(t.measure("selected", 11)))), ty + 1, 11, t.green);
-            if (rhot) t.wantCursor(.pointing_hand);
-            if (rhot and rl.isMouseButtonPressed(.left)) ui.gm_open = false;
-            y += row_h;
-        }
-    }
-    return y;
+fn routeKind(role: inference.Role) DdKind {
+    return switch (role) {
+        .coding => .route_coding,
+        .thinking => .route_thinking,
+        .prompting => .route_prompting,
+    };
 }
 
-fn drawGarrettModels(x: f32, y0: f32, colw: f32) f32 {
-    var y = settingSection(x, y0, colw, "MODEL");
-    y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
-    y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
-    const w = @min(colw, 420);
-    const row_h: f32 = 34;
-    const anchor = t.Rect{ .x = x, .y = y, .width = w, .height = row_h };
-    const hot = t.hovering(anchor);
-    t.panelBordered(anchor, if (hot) t.bg_hl else t.bg, t.border);
-    t.text(garrett_models[0].name, @intFromFloat(x + 12), @intFromFloat(y + (row_h - t.textH(13)) / 2), 13, t.fg);
-    t.caret(x + w - 16, y + row_h / 2, if (ui.gm_open) .up else .down, 8, if (hot) t.blue else t.comment);
-    if (hot) t.wantCursor(.pointing_hand);
-    if (hot and rl.isMouseButtonPressed(.left)) ui.gm_open = !ui.gm_open;
-    y += row_h;
-    if (ui.gm_open) {
-        for (garrett_models, 0..) |m, i| {
-            const row = t.Rect{ .x = x, .y = y, .width = w, .height = row_h };
-            const rhot = m.open and t.hovering(row);
-            t.panelBordered(row, if (rhot) t.bg_hl else t.bg_dark, t.border);
-            const ty: i32 = @intFromFloat(y + (row_h - t.textH(13)) / 2);
-            t.text(m.name, @intFromFloat(x + 12), ty, 13, if (m.open) t.fg else t.comment);
-            if (i == 0) t.text(t.z("selected", .{}), @intFromFloat(x + w - 12 - @as(f32, @floatFromInt(t.measure("selected", 11)))), ty + 1, 11, t.green);
-            if (m.note.len > 0) t.textClip(m.note, @intFromFloat(x + 24 + @as(f32, @floatFromInt(t.measure(m.name, 13)))), ty + 1, 11, t.comment, @intFromFloat(@max(1, w - 36 - @as(f32, @floatFromInt(t.measure(m.name, 13))))));
-            if (rhot) t.wantCursor(.pointing_hand);
-            if (rhot and rl.isMouseButtonPressed(.left)) ui.gm_open = false;
-            y += row_h;
+fn routeRole(kind: DdKind) ?inference.Role {
+    for (inference.ROLES) |role| if (routeKind(role) == kind) return role;
+    return null;
+}
+
+/// The open list of one role in Settings > Models. A model this account is not offered is listed and says so.
+fn flushRouteModels(store: *Store, role: inference.Role) void {
+    const r = routingSnap(store);
+    var labels: [r.list.len][]const u8 = undefined;
+    var names: [r.list.len][80]u8 = undefined;
+    var current: usize = r.n_models;
+    for (r.all(), 0..) |*m, i| {
+        labels[i] = if (m.available) m.id.str() else std.fmt.bufPrint(&names[i], "{s} (not available)", .{m.id.str()}) catch m.id.str();
+        if (std.mem.eql(u8, m.id.str(), r.chosen.get(role))) current = i;
+    }
+    const picked = drawList(ui.dd_rect, labels[0..r.n_models], current) orelse return;
+    ui.open_dd = .none;
+    const m = &r.all()[picked];
+    if (!m.available) {
+        store.pushNotif(m.id.str(), if (m.note.len > 0) m.note.str() else "This model is not available to your account.", 2);
+        return;
+    }
+    store.pushCmd(store_mod.mkCmd(.garrett_routing, @tagName(role), m.id.str()));
+}
+
+/// The MODEL field of the swarm and task forms in hosted mode: what they run on. The table is the account's, not the
+/// form's, so the field leads to it. Returns the y below.
+fn hostedModelField(store: *Store, x: f32, y0: f32, w: f32) f32 {
+    const fh: f32 = t.formRowH();
+    const r = t.Rect{ .x = x, .y = y0, .width = w, .height = fh };
+    const hot = t.hovering(r) and ui.open_dd == .none;
+    var b: [160]u8 = undefined;
+    t.panelBordered(r, if (hot) t.bg_hl else t.bg, if (hot) t.fg_dim else t.border);
+    t.text(t.z("MODEL", .{}), @intFromFloat(x + 12), @intFromFloat(y0 + 7), 11, t.comment);
+    const change_w: f32 = @floatFromInt(t.measure("Change", 12));
+    t.textClip(hostedModels(store, &b), @intFromFloat(x + 12), @intFromFloat(y0 + 6 + t.textH(11) + 4), 14, t.fg, @intFromFloat(@max(1, w - 36 - change_w)));
+    t.text("Change", @intFromFloat(x + w - 12 - change_w), @intFromFloat(y0 + (fh - t.textH(12)) / 2), 12, if (hot) t.blue else t.fg_dim);
+    if (hot) {
+        t.wantCursor(.pointing_hand);
+        t.tip(r, "Swarms and tasks use your model routing. Click to change it in Settings > Models.");
+        if (rl.isMouseButtonPressed(.left)) {
+            setTab(.settings);
+            selectSettingsPage(1);
         }
     }
-    return y + t.GAP * 2;
+    return y0 + fh;
+}
+
+/// Settings > Models in hosted mode: which Agent Garrett model answers for each role of a turn.
+fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    const r = routingSnap(store);
+    var b: [160]u8 = undefined;
+    var y = settingSection(x, y0, colw, "MODEL ROUTING");
+    y = helpPara("One message makes several model requests. Choose which Agent Garrett model answers each kind. Chats, tasks and swarms on this computer use your choice from the next message on.", x, y, colw) + t.GAP;
+    if (!r.read) {
+        y = helpPara("Reading your models from the local server...", x, y, colw) + t.GAP;
+    } else {
+        var sx = x;
+        // a table edited by role is no style: its own tab shows that, after the styles, only while it is in use
+        const custom = std.mem.eql(u8, r.style.str(), "custom");
+        for (0..r.n_styles + @intFromBool(custom)) |i| {
+            const name = if (i < r.n_styles) r.styles[i].name.str() else r.style.str();
+            const label = styleName(name);
+            const w = t.tabW(label) + 12;
+            if (sx > x and sx + w > x + colw) {
+                sx = x;
+                y += t.rowH() + 6;
+            }
+            if (t.tab(.{ .x = sx, .y = y, .width = w, .height = t.rowH() }, label, std.mem.eql(u8, name, r.style.str())) and i < r.n_styles)
+                store.pushCmd(store_mod.mkCmd(.garrett_routing, "style", name));
+            sx += w + 6;
+        }
+        y += t.rowH() + t.GAP;
+        y = helpPara(t.z("{s}: {s}.", .{ styleName(r.style.str()), r.chosen.describe(&b) }), x, y, colw) + t.GAP;
+
+        const beside = colw >= 560;
+        const fw: f32 = if (beside) 300 else colw;
+        for (inference.ROLES) |role| {
+            const want = r.chosen.get(role);
+            const now = r.in_use.get(role);
+            selector(.{ .x = x, .y = y, .width = fw, .height = 48 }, role.title(), want, routeKind(role));
+            const tx = if (beside) x + fw + 14 else x;
+            const tw = if (beside) colw - fw - 14 else colw;
+            var ty = if (beside) y + 8 else y + 52;
+            ty = helpPara(role.does(), tx, ty, tw);
+            if (r.known and !std.mem.eql(u8, want, now)) {
+                t.textClip(t.z("Not offered right now, so this runs on {s}.", .{now}), @intFromFloat(tx), @intFromFloat(ty), 11, t.orange, @intFromFloat(@max(1, tw)));
+                ty += 16;
+            }
+            y = @max(y + 58, ty + 8);
+        }
+        if (!r.known) y = helpPara(t.z("Agent Garrett could not be asked which models your account can use. Until it answers, every role runs on {s}.", .{GENERAL_MODEL}), x, y, colw) + t.GAP;
+
+        flabel(x, y + 4, "AGENT GARRETT MODELS");
+        y += 24;
+        var id_w: f32 = 0;
+        for (r.all()) |*m| id_w = @max(id_w, @as(f32, @floatFromInt(t.measure(t.zs(m.id.str()), 13))));
+        for (r.all()) |*m| {
+            t.text(t.zs(m.id.str()), @intFromFloat(x), @intFromFloat(y), 13, if (m.available) t.fg else t.comment);
+            const what = t.z("{s}{s}{s}", .{ if (m.available) "Available" else "Not available", if (m.note.len > 0) ". " else "", m.note.str() });
+            t.textClip(what, @intFromFloat(x + id_w + 20), @intFromFloat(y + 1), 11, t.comment, @intFromFloat(@max(1, colw - id_w - 20)));
+            y += t.textH(13) + 8;
+        }
+        y += 4;
+        const see = t.z("Usage and billing", .{});
+        if (t.button(.{ .x = x, .y = y, .width = t.btnW(see, t.BTN_MD) + 20, .height = t.BTN_MD }, see, t.blue, true)) openUsage(store);
+        y += t.BTN_MD + t.GAP * 2;
+    }
+    y = settingSection(x, y, colw, "WHAT LEAVES THIS COMPUTER");
+    y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
+    y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
+    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), start it with garrett --private. It stays in private mode until you switch back here.", x, y, colw) + 6;
+    return y + t.GAP;
+}
+
+/// Settings > Models in private mode, above the provider settings: the way back, and what was found to run on.
+fn drawPrivateMode(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    store.lock();
+    const m = store.mode;
+    const found = store.sources;
+    const busy = store.sources_busy;
+    const cf_on = store.cf_oauth_connected;
+    const set = store.settings;
+    store.unlock();
+    var y = settingSection(x, y0, colw, "PRIVATE MODE IS ON");
+    y = helpPara("Chats and swarms send their model requests to the model you choose below, not to Agent Garrett. A task uses the model it was saved with. Signing in, your usage and account details, and the tools of a signed-in account still reach Agent Garrett.", x, y, colw) + 6;
+    y = helpPara("Chats made in private mode show only in private mode. What the app remembers is shared by both modes, and so is any chat of your account that you continue here. Your tasks are shared too: after you switch back, they run on Agent Garrett.", x, y, colw) + t.GAP;
+    if (m.can_change) {
+        const back = t.z("Switch back to Agent Garrett", .{});
+        if (t.button(.{ .x = x, .y = y, .width = t.btnW(back, t.BTN_LG) + 20, .height = t.BTN_LG }, back, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_mode, "hosted", ""));
+        y += t.BTN_LG + 8;
+        y = helpPara("Runs everything on your Agent Garrett account again. If you are signed out, the app asks you to sign in on this computer.", x, y, colw) + t.GAP * 2;
+    } else y = helpPara("Only the owner of this server, at its own computer, can switch the mode.", x, y, colw) + t.GAP * 2;
+
+    y = settingSection(x, y, colw, "MODELS FOUND HERE");
+    const again: [:0]const u8 = if (busy) "Looking..." else "Look again";
+    if (t.button(.{ .x = x, .y = y, .width = t.btnW("Look again", t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, !busy)) {
+        store.lock();
+        store.sources_busy = true;
+        store.unlock();
+        store.pushCmd(store_mod.mkCmd(.garrett_sources, "", ""));
+    }
+    y += t.BTN_MD + t.GAP;
+    if (found.n > 0) y = helpPara("Click a model to run your chats on it.", x, y, colw) + t.GAP;
+    if (found.read and found.n == 0) y = helpPara("Nothing answered. Start your model server (Ollama, for example) and look again, or enter an address or a provider key below.", x, y, colw) + t.GAP;
+    for (found.all()) |*s| {
+        t.textClip(s.name.str(), @intFromFloat(x), @intFromFloat(y), 13, t.fg, @intFromFloat(colw));
+        y += t.textH(13) + 2;
+        t.textClip(s.base.str(), @intFromFloat(x), @intFromFloat(y), 11, t.comment, @intFromFloat(colw));
+        y += t.textH(11) + 6;
+        if (s.kind == .cloudflare) {
+            if (cf_on and t.buttonGhost(.{ .x = x, .y = y, .width = t.btnW("Use Workers AI", 24), .height = 24 }, "Use Workers AI", t.blue, true)) useSource(store, s, "");
+            y += 24 + t.GAP;
+            continue;
+        }
+        var cx = x;
+        const here = inference.seated(&set, s);
+        for (s.models()) |*id| {
+            const label = t.z("{s}", .{id.str()});
+            const w = @min(colw, t.tabW(label));
+            if (cx > x and cx + w > x + colw) {
+                cx = x;
+                y += t.rowH() + 6;
+            }
+            if (t.tab(.{ .x = cx, .y = y, .width = w, .height = t.rowH() }, label, here and std.mem.eql(u8, id.str(), set.chatModel()))) useSource(store, s, id.str());
+            cx += w + 6;
+        }
+        y += if (s.n_models > 0) t.rowH() + 6 else 0;
+        if (s.more > 0) y = helpPara(t.z("and {d} more: type its name under Custom URL below.", .{s.more}), x, y, colw);
+        if (s.n_models == 0) y = helpPara("It names no model. Enter one under Custom URL below.", x, y, colw);
+        if (s.kind == .env and s.has_key) y = helpPara("Its key stays in the environment. Paste it under API KEY below to use it in the app.", x, y, colw);
+        y += t.GAP;
+    }
+    return y + t.GAP;
+}
+
+/// Run the chat, and the swarms and tasks that follow it, on a model found here.
+fn useSource(store: *Store, s: *const inference.Sources.Source, model: []const u8) void {
+    store.lock();
+    if (s.kind == .cloudflare) applyCfDefaultLocked(store, null) else inference.seat(&store.settings, s, model);
+    store.unlock();
+    ui.s_seeded = false; // the address and model fields below show the choice
+    store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
+    store.pushNotif(if (model.len > 0) model else "Cloudflare Workers AI", "Your chats now run on this model.", 1);
 }
 
 fn accountSnap(store: *Store) garrett_setup.Account {
@@ -4248,7 +4433,7 @@ fn accountSnap(store: *Store) garrett_setup.Account {
 
 fn membershipOpens(store: *Store, feature: garrett_setup.Feature) bool {
     const a = accountSnap(store);
-    return garrett_setup.opens(&a, feature);
+    return garrett_setup.opens(&a, feature, privateMode(store));
 }
 
 // Each action, including Refresh, participates in the same row layout.
@@ -4377,9 +4562,11 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
         if (actions.button(t.zs(a.creditLabel(&label)), "Buy credits", t.green))
             store.pushCmd(store_mod.mkCmd(.garrett_billing, "credits", ""));
     }
+    var pbuf: [5]garrett_setup.Account.Plan = undefined;
+    const choices = a.planChoices(&pbuf);
     if (!a.active) {
         if (actions.button("See plans", "Plans", t.green)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
-    } else if (!a.isFamily() and !a.member and a.max_name.len > 0) {
+    } else if (choices.len == 0 and !a.isFamily() and !a.member and a.max_name.len > 0) {
         var pb: [32]u8 = undefined;
         const price = garrett_setup.money(&pb, a.max_cents);
         const up = if (price.len > 0) t.z("Move to {s} (CAD {s} a month)", .{ a.max_name.str(), price }) else t.z("Move to {s}", .{a.max_name.str()});
@@ -4388,8 +4575,20 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     if (a.isFamily()) {
         if (actions.button("Family settings", "Family", t.blue)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.dashboard ++ "#billing-panel"));
     } else if (actions.button("Manage billing", "Billing", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "manage", ""));
-    if (actions.button("Refresh", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_account, "", ""));
+    if (actions.button("Refresh", "Refresh", t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_usage, "", ""));
     y = actions.y + t.BTN_MD + t.GAP * 2;
+
+    if (choices.len > 0) {
+        flabel(x, y, if (a.active) "CHANGE PLAN" else "START A PLAN");
+        var row = AccountButtons{ .x = x, .y = y + 20, .width = colw };
+        for (choices) |*p| {
+            var pb: [32]u8 = undefined;
+            const label = t.z("{s}: CAD {s} a month", .{ p.name.str(), garrett_setup.money(&pb, p.cents) });
+            if (row.button(label, t.z("{s}", .{p.name.str()}), t.blue)) store.pushCmd(store_mod.mkCmd(.garrett_billing, "plan", p.id.str()));
+        }
+        y = helpPara("Opens in your browser. Nothing is charged or changed until you confirm there.", x, row.y + t.BTN_MD + 8, colw) + t.GAP * 2;
+    }
+    y = drawUsageHistory(store, x, y, colw) + t.GAP;
 
     // The account's own setup switches, the same three the web dashboard's setup offers.
     const s = a.set;
@@ -4412,6 +4611,86 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     const dash = t.z("Open dashboard", .{});
     if (t.button(.{ .x = x, .y = y, .width = t.btnW(dash, t.BTN_MD) + 20, .height = t.BTN_MD }, dash, t.blue, true)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.dashboard));
     return y + t.BTN_MD + t.GAP * 2;
+}
+
+/// What the plan and the credits went on: hosted requests for each of the last days, then by model. One measure in one
+/// colour; a day's other numbers are in its tooltip. `garrett usage` prints the same as a table.
+fn drawUsageHistory(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    store.lock();
+    const h = store.history;
+    store.unlock();
+    var y = y0;
+    flabel(x, y, "HOSTED REQUESTS BY DAY (UTC)");
+    y += 22;
+    if (!h.known) return helpPara(if (h.read) "Agent Garrett has no daily history to show right now." else "Reading your usage from Agent Garrett...", x, y, colw) + t.GAP;
+    const days = h.days();
+    const most = h.most();
+    if (most == 0) return helpPara(t.z("No hosted requests in the last {d} days.", .{days.len}), x, y, colw) + t.GAP;
+
+    var nb: [32]u8 = undefined;
+    const top = t.z("{s}", .{inference.grouped(&nb, most)});
+    const top_w: f32 = @floatFromInt(t.measure(top, 11));
+    const plot = t.Rect{ .x = x, .y = y, .width = @max(1, @min(480, colw - top_w - 10)), .height = 72 };
+    t.hline(@intFromFloat(plot.x), @intFromFloat(plot.y), @intFromFloat(plot.width), t.border);
+    t.text(top, @intFromFloat(plot.x + plot.width + 8), @intFromFloat(plot.y - t.textH(11) / 2), 11, t.comment);
+    const slot = plot.width / @as(f32, @floatFromInt(days.len));
+    const bar_w = @max(1, @min(24, slot - 2));
+    for (days, 0..) |*d, i| {
+        const cell = t.Rect{ .x = plot.x + slot * @as(f32, @floatFromInt(i)), .y = plot.y, .width = slot, .height = plot.height };
+        const hot = t.hovering(cell);
+        if (d.requests > 0) {
+            // whole pixels, square like the Dashboard's activity bars: the scroll offset is a fraction
+            const bh: i32 = @intFromFloat(@max(2, @round(plot.height * @as(f32, @floatFromInt(d.requests)) / @as(f32, @floatFromInt(most)))));
+            const base: i32 = @intFromFloat(plot.y + plot.height);
+            t.fillRect(@intFromFloat(cell.x + (slot - bar_w) / 2), base - bh, @intFromFloat(bar_w), bh, if (hot) t.fg_dim else t.blue);
+        }
+        if (hot) {
+            var b1: [32]u8 = undefined;
+            var b2: [32]u8 = undefined;
+            var b3: [32]u8 = undefined;
+            t.tip(cell, t.z("{s}: {s} requests{s}, {s} tokens in, {s} tokens out", .{
+                d.date.str(),
+                inference.grouped(&b1, d.requests),
+                if (d.failed > 0) t.z(" ({d} failed)", .{d.failed}) else "",
+                inference.grouped(&b2, d.input),
+                inference.grouped(&b3, d.output),
+            }));
+        }
+    }
+    y += plot.height;
+    t.hline(@intFromFloat(plot.x), @intFromFloat(y), @intFromFloat(plot.width), t.border);
+    y += 5;
+    const last = &days[days.len - 1];
+    const end = t.z("{s}", .{last.date.str()});
+    t.text(t.z("{s}", .{days[0].date.str()}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
+    t.text(end, @intFromFloat(plot.x + plot.width - @as(f32, @floatFromInt(t.measure(end, 11)))), @intFromFloat(y), 11, t.comment);
+    y += t.textH(11) + 10;
+    {
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        var b3: [32]u8 = undefined;
+        y = helpPara(t.z("{s}: {s} requests, {s} tokens in, {s} tokens out", .{ last.date.str(), inference.grouped(&b1, last.requests), inference.grouped(&b2, last.input), inference.grouped(&b3, last.output) }), x, y, colw) + t.GAP;
+    }
+
+    var total: i64 = 0;
+    var id_w: f32 = 0;
+    for (h.models()) |*m| {
+        total += m.requests;
+        if (m.requests > 0) id_w = @max(id_w, @as(f32, @floatFromInt(t.measure(t.zs(m.id.str()), 12))));
+    }
+    if (total == 0) return y;
+    flabel(x, y, t.z("BY MODEL, LAST {d} DAYS", .{days.len}));
+    y += 22;
+    const room = @max(1, @min(240, colw - id_w - 90));
+    for (h.models()) |*m| {
+        if (m.requests == 0) continue;
+        t.text(t.zs(m.id.str()), @intFromFloat(x), @intFromFloat(y), 12, t.fg);
+        const w = @max(2, room * @as(f32, @floatFromInt(m.requests)) / @as(f32, @floatFromInt(total)));
+        t.panel(.{ .x = x + id_w + 14, .y = y + (t.textH(12) - 8) / 2, .width = w, .height = 8 }, t.blue);
+        t.text(t.z("{s}", .{inference.grouped(&nb, m.requests)}), @intFromFloat(x + id_w + 14 + w + 8), @intFromFloat(y), 12, t.fg_dim);
+        y += t.textH(12) + 8;
+    }
+    return y + t.GAP;
 }
 
 /// Switching between the two sets of controls never starts, stops or installs an agent.
@@ -4549,7 +4828,9 @@ fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 
     // Show the recommendation even while the local agent is loading or missing.
     const usage = "Each AI review in Manual mode uses your hosted allowance or credits. ";
-    const advice = if (available)
+    const advice = if (privateMode(store))
+        "Private mode is on, so the hosted AI does not review cases in Manual mode. A paused program stays paused until you answer its case."
+    else if (available)
         usage ++ "We recommend using Sentinel AI for the reviews included in your plan."
     else if (!snap.service.known)
         usage ++ "If your plan doesn't include Sentinel AI, we strongly recommend upgrading."
@@ -4668,7 +4949,7 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
         if (sentinelOption(x, &y, colw, garrett_setup.local_judge, "Share cases with hosted AI", s.judge))
             store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "judge", if (s.judge) "false" else "true"));
         y = helpPara(garrett_setup.local_judge_about, x, y, colw);
-        if (s.judge and !s.model_ready) y = helpPara("No model is available to judge paused programs.", x, y, colw);
+        if (s.judge and !s.model_ready) y = helpPara(if (privateMode(store)) "The hosted AI reviews cases again after you switch back to Agent Garrett." else "No model is available to judge paused programs.", x, y, colw);
         if (s.judge and s.judge_err.len > 0) y = helpPara(s.judge_err.str(), x, y, colw);
         y += t.GAP;
     }
@@ -4735,7 +5016,9 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
 }
 
 fn drawGarrettSignedIn(store: *Store, g: *const GarrettSnap, x: f32, y0: f32, colw: f32) f32 {
-    var y = drawAccountRows(store, x, y0, colw);
+    var y = y0;
+    if (g.private) y = helpPara("Private mode is on: your own models do not use this plan or its credits.", x, y, colw) + t.GAP;
+    y = drawAccountRows(store, x, y, colw);
     y = drawSentinelRows(store, x, y, colw);
     store.lock();
     const import_on = store.garrett_web_sync;
@@ -4761,6 +5044,10 @@ fn drawGarrettRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     t.text(t.z("{s}", .{if (g.busy) "Checking connection..." else if (g.deployed and g.managed) "Signed in to your Agent Garrett account" else if (g.deployed) "Existing connection retained" else "Sign in to your Agent Garrett account"}), @intFromFloat(x), @intFromFloat(y), 14, if (g.deployed) t.green else t.fg);
     y += 26;
     if (g.deployed and g.managed) return drawGarrettSignedIn(store, &g, x, y, colw);
+    if (g.private) { // in hosted mode the window itself is this sign-in (drawSignIn)
+        y = helpPara("Signing in does not change where your chats run. To run them on your account, switch back to Agent Garrett in Settings > Models.", x, y, colw) + t.GAP;
+        y = drawBrowserSignIn(store, x, y, colw) + t.GAP;
+    }
     const dash = t.z("Open Garrett dashboard", .{});
     const dw = @min(colw, t.btnW(dash, t.BTN_MD));
     if (t.button(.{ .x = x, .y = y, .width = dw, .height = t.BTN_MD }, dash, t.blue, !g.busy)) store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.dashboard));
@@ -5604,10 +5891,15 @@ fn inputCharLimit(tier: catalog.Tier) usize {
     };
 }
 
-/// The tier the composer budgets for. Every chat runs on the Agent Garrett hosted model (garrett_models), a frontier
-/// model: the desk's own chat setting is a leftover the server overrides (a fresh install's says Ollama gpt-oss:20b),
-/// so sensing it warned at 500 characters as if a small local model would read the message.
-const COMPOSER_TIER: catalog.Tier = .large;
+/// The tier the composer budgets for. A hosted chat runs on the Agent Garrett models, frontier models: the desk's own
+/// chat setting is then a leftover the server overrides (a fresh install's says Ollama gpt-oss:20b), so sensing it
+/// warned at 500 characters as if a small local model would read the message. In private mode that setting is the model.
+fn composerTier(store: *Store) catalog.Tier {
+    store.lock();
+    defer store.unlock();
+    if (!store.mode.private) return .large;
+    return catalog.senseModel(store.settings.chatModel(), store.settings.chat_kind == 0).tier;
+}
 
 /// The horizontal-scroll offset (px) for chat table `id` — a tiny content-keyed FIFO so each wide table keeps
 /// its own scroll across frames (and across vertical scroll / stream-settle). Draw-pass only (mutates ui). A
@@ -7263,7 +7555,9 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const ltw: f32 = @floatFromInt(t.measure(ltxt, 12));
     const gtw: f32 = 0; // the Agent Garrett on/off label used to sit here
     const status_clip_w: i32 = @intFromFloat(@max(1, r.width - ltw - gtw - 32));
-    const chat_acct = accountSnap(store);
+    const private = privateMode(store);
+    // Private mode spends nothing of the account: no meter, and no refusal to explain.
+    const chat_acct: garrett_setup.Account = if (private) .{} else accountSnap(store);
     if (busy) {
         const dots: usize = @intFromFloat(@mod(rl.getTime() * 2.5, 4.0));
         const dstr = [_][]const u8{ "", ".", "..", "..." };
@@ -7473,7 +7767,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const meta_y: i32 = @intFromFloat(sendb.y + (button_h - t.textH(12)) / 2);
     const used = ui.c_input.len;
     if (used > 0 and meta_right - composer.x > 76) {
-        const limit = inputCharLimit(COMPOSER_TIER);
+        const limit = inputCharLimit(composerTier(store));
         const count = t.z("{d}/{d}", .{ used, limit });
         const count_w: f32 = @floatFromInt(t.measure(count, 11));
         const color = if (used > limit) t.red else if (used * 5 > limit * 4) t.orange else t.fg_dim;
@@ -7481,13 +7775,22 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         meta_right -= count_w + 10;
     }
     const model_x = composer.x + 14;
-    // Every chat runs on the Agent Garrett model: the name by the Send button opens that list.
-    const label: []const u8 = garrett_models[0].name;
-    // THE MODEL, PICKED IN THE CHAT: the name by the Send button is the anchor of the same MODEL list Settings
-    // shows (flushChatDropdown, role 0), so changing model no longer means leaving the conversation. The pick
-    // is saved like a Settings change and the next message is sent on it; a turn already running keeps the model
-    // it started with. Raw rl input, like `selector`, so the anchor still toggles while its own list holds the
-    // block-clicks overlay.
+    // THE MODEL, PICKED IN THE CHAT: the name by the Send button opens the routing styles (flushRouteStyles), or in
+    // private mode the same MODEL list Settings shows (flushChatDropdown, role 0), so changing model no longer means
+    // leaving the conversation. The pick is saved like a Settings change and the next message is sent on it; a turn
+    // already running keeps the model it started with. Raw rl input, like `selector`, so the anchor still toggles
+    // while its own list holds the block-clicks overlay.
+    var label_buf: [160]u8 = undefined;
+    var typed_model = false; // a custom address has no list to pick from: its model is typed in Settings
+    const label: []const u8 = if (!private) hostedModels(store, &label_buf) else own: {
+        store.lock();
+        defer store.unlock();
+        typed_model = store.settings.chat_kind == 2;
+        const m = store.settings.chatModel();
+        if (m.len == 0) break :own "choose a model";
+        @memcpy(label_buf[0..m.len], m);
+        break :own label_buf[0..m.len];
+    };
     if (meta_right > model_x) {
         const avail = meta_right - model_x;
         const pick = true;
@@ -7500,6 +7803,11 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         if (pick and lw > 24) t.caret(model_x + lw - 6, @as(f32, @floatFromInt(meta_y)) + t.textH(12) / 2, if (open) .up else .down, 8, if (open or (hot and can_toggle)) t.blue else t.comment);
         if (hot and can_toggle) t.wantCursor(.pointing_hand);
         if (hot and can_toggle and rl.isMouseButtonPressed(.left)) {
+            if (typed_model) {
+                setTab(.settings);
+                selectSettingsPage(1);
+                return;
+            }
             ui.open_dd = if (open) .none else .chat_model;
             ui.dd_rect = .{ .x = anchor.x, .y = anchor.y, .width = @max(300, anchor.width), .height = anchor.height };
             ui.dd_scroll = 0;
@@ -7521,15 +7829,41 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         if (chat_acct.usageLine(&ub)) |line| {
             const utxt = t.z("{s}", .{line});
             const uw: f32 = @floatFromInt(t.measure(utxt, 12));
-            if (uw + @as(f32, @floatFromInt(t.measure(role_label, 12))) + 40 > r.width) role_label = "+ Role";
+            const meter_w: f32 = 54;
+            if (uw + meter_w + 8 + @as(f32, @floatFromInt(t.measure(role_label, 12))) + 40 > r.width) role_label = "+ Role";
             const reserved: f32 = if (show_role) @as(f32, @floatFromInt(t.measure(role_label, 12))) + 40 else 16;
             const avail = @max(0, r.width - reserved);
-            const level: garrett_setup.Account.Level = if (chat_acct.usage()) |u| u.level else .out;
-            if (avail >= 1) t.textClip(utxt, @intFromFloat(r.x + r.width - @min(uw, avail) - 8), @intFromFloat(role_y + 2), 12, switch (level) {
-                .fine => t.comment,
-                .low => t.orange,
-                .out => t.red,
-            }, @intFromFloat(avail));
+            const left = chat_acct.usage();
+            const level: garrett_setup.Account.Level = if (left) |u| u.level else if (chat_acct.active) .fine else .out;
+            if (avail >= 1) {
+                // THE METER: what is left as a bar and in words, and the way to the page with the history, the credits
+                // and the plans. The bar is dropped first where the row is too narrow for both.
+                const tint = switch (level) {
+                    .fine => t.comment,
+                    .low => t.orange,
+                    .out => t.red,
+                };
+                const tx = r.x + r.width - @min(uw, avail) - 8;
+                const limit: i64 = if (left) |u| u.limit else 0;
+                const bar = limit > 0 and uw + meter_w + 8 <= avail;
+                const hit = t.Rect{ .x = if (bar) tx - meter_w - 8 else tx, .y = role_y - 2, .width = @min(uw, avail) + (if (bar) meter_w + 8 else 0) + 8, .height = role_h - 2 };
+                const hot = t.hovering(hit) and ui.open_dd == .none;
+                if (bar) {
+                    const by: i32 = @intFromFloat(role_y + 2 + (t.textH(12) - 6) / 2);
+                    const fill = meter_w * @as(f32, @floatFromInt(@min(left.?.left, limit))) / @as(f32, @floatFromInt(limit));
+                    t.fillRect(@intFromFloat(hit.x), by, @intFromFloat(meter_w), 6, t.border);
+                    if (fill >= 1) t.fillRect(@intFromFloat(hit.x), by, @intFromFloat(fill), 6, if (level == .fine) t.green else tint);
+                }
+                t.textClip(utxt, @intFromFloat(tx), @intFromFloat(role_y + 2), 12, if (hot) t.blue else tint, @intFromFloat(avail));
+                if (hot) {
+                    t.wantCursor(.pointing_hand);
+                    t.tip(hit, "See your usage, buy credits or change plan");
+                    if (rl.isMouseButtonPressed(.left)) {
+                        openUsage(store);
+                        return;
+                    }
+                }
+            }
         }
     }
     if (show_role) {
@@ -7904,7 +8238,7 @@ fn drawChatMemory(store: *Store, r: t.Rect) void {
     }
     var yy0: f32 = r.y + 40;
     const hw = r.width - 24;
-    yy0 += textWrapped("Saved facts may be included in hosted chats.", r.x + 12, yy0, 11, t.comment, hw);
+    yy0 += textWrapped(if (privateMode(store)) "Saved facts may be sent to the model your chats run on." else "Saved facts may be included in hosted chats.", r.x + 12, yy0, 11, t.comment, hw);
     yy0 += textWrapped(t.z("{d} saved locally. Keep passwords and codes out of memory.", .{n}), r.x + 12, yy0, 11, t.comment, hw);
     yy0 += 8;
     if (n == 0 and np == 0) {
@@ -8290,6 +8624,38 @@ const DeployCloudflare = struct {
     }
 };
 
+/// PROVIDER and MODEL of the deploy form in private mode, and the account and key a provider needs. Returns the y below.
+fn drawDeployProvider(store: *Store, prov: *const catalog.Provider, x: f32, y0: f32, cw: f32) f32 {
+    const fh: f32 = t.formRowH();
+    const gap: f32 = t.GAP;
+    const cf = DeployCloudflare.read(store);
+    const model_count = if (prov.needs_account and cf.count > 0) cf.count else prov.models.len;
+    if (ui.d_model >= model_count) ui.d_model = 0;
+    var ly = y0;
+    // "default" = inherit the CLIENT's configured chat LLM (Settings > Models): the swarm runs on whatever the user
+    // already set up, no re-entering providers and keys per deploy.
+    selector(.{ .x = x, .y = ly, .width = cw, .height = fh }, t.z("PROVIDER", .{}), if (ui.d_use_default) "default (your chat model)" else if (prov.needs_account and cf.connected) "Cloudflare (connected in Settings)" else prov.label, .provider);
+    ly += fh + gap;
+    selector(.{ .x = x, .y = ly, .width = cw, .height = fh }, t.z("MODEL", .{}), if (ui.d_use_default) "from Settings - chat model" else if (prov.needs_account and cf.count > 0) cf.model(prov, ui.d_model) else prov.models[ui.d_model].label, .model);
+    ly += fh + gap;
+    if (ui.d_use_default) return ly;
+    if (prov.needs_account and cf.connected) {
+        drawModelsHint(store, prov, x, ly);
+        return ly + 20;
+    }
+    if (prov.needs_account) {
+        flabel(x, ly, "CLOUDFLARE ACCOUNT ID (or log in with Cloudflare in Settings)");
+        textField(.{ .x = x, .y = ly + t.labelH(), .width = cw, .height = t.FIELD_H }, &ui.d_cfacct, ui.focus == .d_cfacct, "account id", .d_cfacct);
+        ly += fh + gap;
+    }
+    if (prov.needs_key) {
+        flabel(x, ly, if (prov.needs_account) "CLOUDFLARE API TOKEN" else "API KEY (blank = the key saved for this provider)");
+        textField(.{ .x = x, .y = ly + t.labelH(), .width = cw, .height = t.FIELD_H }, &ui.d_key, ui.focus == .d_key, "sk-...", .d_key);
+        ly += fh + gap;
+    }
+    return ly;
+}
+
 fn drawDeploy(store: *Store, body: t.Rect) void {
     t.setBlockClicks(ui.open_dd != .none); // same dropdown-overlay guard as Settings (cleared before flushDropdown)
     defer t.setBlockClicks(false);
@@ -8301,6 +8667,9 @@ fn drawDeploy(store: *Store, body: t.Rect) void {
     y += 40;
 
     const prov = &catalog.providers[ui.d_provider];
+    const private = privateMode(store);
+    if (private and !ui.d_private) ui.d_use_default = true; // the model the chats run on, until another is picked
+    ui.d_private = private;
 
     // two columns
     const cw = (colw - t.PAD) / 2;
@@ -8315,8 +8684,8 @@ fn drawDeploy(store: *Store, body: t.Rect) void {
     textField(.{ .x = x, .y = ly + t.labelH(), .width = cw, .height = t.FIELD_H }, &ui.d_name, ui.focus == .d_name, "swarm name", .d_name);
     ly += fh + gap;
 
-    // Every swarm runs on Agent Garrett's hosted model: the one choice is from its list.
-    ly = garrettModelField(x, ly, cw) + gap;
+    // A hosted swarm runs on the account's routing table; a private one on the chat's provider or one picked here.
+    ly = if (private) drawDeployProvider(store, prov, x, ly, cw) else hostedModelField(store, x, ly, cw) + gap;
 
     // right column: knobs
     ui.d_minds = t.stepper(.{ .x = rx, .y = ry, .width = cw, .height = fh }, t.z("MINDS", .{}), ui.d_minds, 1, 5);
@@ -8432,6 +8801,7 @@ fn flushDropdown(store: *Store) void {
         .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model => return, // owned by flushChatDropdown (Settings tab)
         .sched_model => return, // owned by flushSchedDropdown (Tasks tab) — never rendered from the deploy form
         .chat_role => return, // owned by flushChatRoleDropdown (Chat tab composer)
+        .route_coding, .route_thinking, .route_prompting => return, // owned by flushChatDropdown (Settings tab)
         else => {},
     }
     // Build the option labels + current index for the open kind. The provider and model loops below write
@@ -8497,7 +8867,7 @@ fn flushDropdown(store: *Store) void {
             }
             current = ui.d_mode;
         },
-        .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role => return,
+        .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role, .route_coding, .route_thinking, .route_prompting => return,
     }
     const chosen = drawList(ui.dd_rect, labels[0..count], current);
     if (chosen) |ci| {
@@ -8518,7 +8888,7 @@ fn flushDropdown(store: *Store) void {
             .minutes => ui.d_minutes = ci,
             .stack => ui.d_stack = ci,
             .mode => ui.d_mode = ci,
-            .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role => {},
+            .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role, .route_coding, .route_thinking, .route_prompting => {},
         }
         ui.open_dd = .none;
     }
@@ -10443,8 +10813,16 @@ fn drawSchedBuild(store: *Store, r: t.Rect) void {
     }
     y += fh + gap;
 
-    // Every task runs on Agent Garrett's hosted model: the one choice is from its list.
-    y = garrettModelField(x, y, half) + gap;
+    // A hosted task runs on the account's routing table. In private mode it can have a provider of its own; a field left
+    // blank falls back to the chat's (submitSched), and a blank key on an edit keeps the stored one.
+    if (privateMode(store)) {
+        flabel(x, y, "MODEL OVERRIDE (this task can run on its own provider)");
+        textField(.{ .x = x, .y = y + t.labelH(), .width = half, .height = t.FIELD_H }, &ui.sc_base, ui.focus == .sc_base, "base URL - blank = your chat provider's", .sc_base);
+        selector(.{ .x = x + half + gap, .y = y, .width = half, .height = fh }, t.z("MODEL", .{}), if (ui.sc_model.len > 0) ui.sc_model.str() else "blank = your chat model", .sched_model);
+        y += fh + 4;
+        textField(.{ .x = x, .y = y + t.labelH(), .width = colw, .height = t.FIELD_H }, &ui.sc_key, ui.focus == .sc_key, if (editing) "API key - blank = keep the stored key" else "API key - blank = your chat provider's", .sc_key);
+        y += fh + gap;
+    } else y = hostedModelField(store, x, y, half) + gap;
 
     if (t.checkbox(.{ .x = x, .y = y, .width = 200, .height = 30 }, t.z("enabled", .{}), ui.sc_enabled)) ui.sc_enabled = !ui.sc_enabled;
     y += 36;
@@ -10964,8 +11342,9 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         setField(&ui.s_cfacct, cfab[0..cfan]);
         ui.s_seeded = true;
     }
-    if (ui.settings_page == 1) y = drawGarrettModels(x, y, colw);
-    if (legacy_models and ui.settings_page == 1) {
+    const private = privateMode(store);
+    if (ui.settings_page == 1) y = if (private) drawPrivateMode(store, x, y, colw) else drawGarrettModels(store, x, y, colw);
+    if (private and ui.settings_page == 1) {
         y = settingSection(x, y, colw, "CHAT MODEL");
         t.text(t.z("the Chat tab talks through this provider - its swarm casts use it too", .{}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
         y += 20;
@@ -11166,7 +11545,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         // this page offers that and nothing else, and the Cloudflare login waits behind it.
         const garrett_gate = blk_gate: {
             const gs = GarrettSnap.read(store);
-            break :blk_gate garrett_setup.gate(gs.deployed and gs.managed, cf_connected);
+            break :blk_gate garrett_setup.gate(gs.deployed and gs.managed, cf_connected, gs.private);
         };
         if (garrett_gate == .sign_in) {
             y += 12;
@@ -11401,7 +11780,8 @@ fn setChatModelLocked(store: *Store, role: u8, model: []const u8) void {
 /// prompt_* = prompting). Selections apply live AND persist, and switching provider re-selects a valid model —
 /// so no role can be left pointing a cloud provider at a local model (the "BYOK breaks" trap).
 fn flushChatDropdown(store: *Store) void {
-    if (ui.open_dd == .chat_model) return flushGarrettModels();
+    if (routeRole(ui.open_dd)) |routed| return flushRouteModels(store, routed);
+    if (ui.open_dd == .chat_model and !privateMode(store)) return flushRouteStyles(store);
     const role: u8 = switch (ui.open_dd) {
         .chat_provider, .chat_byok, .chat_model => 0,
         .think_provider, .think_byok, .think_model => 1,

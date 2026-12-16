@@ -26,7 +26,7 @@ pub fn webApp(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         else => return err,
     };
     const hosted = @import("../config/garrett_model.zig");
-    const model: []const u8 = if (app.membership_gate and app.serve_port != 0) hosted.MODEL else "";
+    const model: []const u8 = if (app.hosted() and app.serve_port != 0) hosted.MODEL else "";
     res.header("Cache-Control", "no-store");
     try res.json(.{
         .users = page.users,

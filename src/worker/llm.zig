@@ -429,6 +429,7 @@ test "an account refusal is read, and never retried" {
 
 fn retryPlan(base_url: []const u8, model: []const u8, attempt: usize, err_text: []const u8) ?RetryPlan {
     if (std.mem.indexOf(u8, err_text, ACCOUNT_STOP) != null) return null;
+    if (!webAddress(base_url)) return null; // nothing was sent, and nothing would be the next time
     if (retryBudgeted(base_url)) {
         const slot = retrySlot(base_url, model);
         if (slot.left == 0) return null;
@@ -1792,6 +1793,33 @@ pub fn isLocal(base_url: []const u8) bool {
         std.mem.indexOf(u8, base_url, "[::1]") != null;
 }
 
+/// Whether `base_url` can be a model server's address. curl also reads files and speaks other protocols, and takes an
+/// argument that starts with "-" for an option, so every model request is checked here before it has a URL.
+pub fn webAddress(base_url: []const u8) bool {
+    const rest = if (std.ascii.startsWithIgnoreCase(base_url, "https://")) base_url["https://".len..] else if (std.ascii.startsWithIgnoreCase(base_url, "http://")) base_url["http://".len..] else return false;
+    if (rest.len == 0 or rest[0] == '/') return false;
+    for (base_url) |c| if (c <= ' ' or c == 0x7f) return false;
+    return true;
+}
+
+const NO_ADDRESS = "no model server address: it must start with http:// or https://";
+
+test "only a web address reaches curl: a file, an option or a bare name is refused before anything is sent" {
+    for ([_][]const u8{ "http://127.0.0.1:11434/v1", "https://api.example.test/v1", "HTTPS://api.example.test" }) |b| try std.testing.expect(webAddress(b));
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "", "file:///C:/secret#", "FILE:///etc/passwd", "-Kconfig", "example.test/x://api.openai.com/v1", "http://", "http:///etc", "http://a b/v1", "ftp://example.test", "gopher://example.test" }) |b| {
+        try std.testing.expect(!webAddress(b));
+        try std.testing.expect(retryPlan(b, "m", 0, NO_ADDRESS) == null);
+        const got = post(gpa, std.testing.io, ".", "t", b, "", "{}", 0);
+        defer gpa.free(got.content);
+        try std.testing.expect(!got.ok);
+        try std.testing.expectEqualStrings(NO_ADDRESS, got.content);
+        const native = postUrl(gpa, std.testing.io, ".", "t", b, "", "{}", false, 0);
+        defer gpa.free(native.content);
+        try std.testing.expectEqualStrings(NO_ADDRESS, native.content);
+    }
+}
+
 /// Whether `base_url` is the Agent Garrett model relay (config/garrett_model.zig PATH, which imports this file).
 pub fn onGarrettRelay(base_url: []const u8) bool {
     return std.mem.indexOf(u8, base_url, "/api/v1/garrett/model") != null;
@@ -2295,6 +2323,7 @@ fn post(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const u8
     // A STOPPED TURN SENDS NOTHING (stopRequested). Every request complete(), chat() and the heals make starts here,
     // so this one check covers the re-sends that never asked: the knob-free one, the heals, the stream's fallback.
     if (stopRequested()) return err(gpa, STOPPED);
+    if (!webAddress(base_url)) return err(gpa, NO_ADDRESS);
     const url = std.fmt.allocPrint(gpa, "{s}/chat/completions", .{trimSlash(base_url)}) catch return oom(gpa);
     defer gpa.free(url);
     // OFFLINE FAST-FAIL, hosted only. Every call below is individually well-bounded (--connect-timeout 20),
@@ -2313,6 +2342,7 @@ fn post(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const u8
 }
 
 fn postUrl(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const u8, url: []const u8, key: []const u8, body: []const u8, local: bool, budget_tokens: u32) Reply {
+    if (!webAddress(url)) return err(gpa, NO_ADDRESS); // Ollama's native calls come here without post()
     if (!reserveWorkersAiInput(url, body.len)) return err(gpa, WORKERS_AI_INPUT_LIMIT);
     // Loopback plain-http (a local Ollama): in-process socket. No curl child, none of the scratch files
     // below — the key and body never touch disk or an argv on this path. Mirrors curl semantics: any HTTP
@@ -2363,7 +2393,7 @@ fn postUrl(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []const
     // --connect-timeout bounds the DEAD-HOST case on its own: a provider that never completes a TCP/TLS
     // handshake now fails in 20s instead of riding the (now budget-sized) total cap to the wall. This is the
     // only fast-fail available here — see below for why the idle detector cannot live on this path.
-    av.appendSlice(gpa, &.{ "curl", "-sS", "--connect-timeout", "20", "--max-time", tt }) catch return oom(gpa);
+    av.appendSlice(gpa, &.{ "curl", "-sS", "--proto", "=http,https", "--connect-timeout", "20", "--max-time", tt }) catch return oom(gpa);
     // NO --speed-limit/--speed-time HERE, deliberately. This request is NON-streaming: the provider sends zero
     // body bytes for the entire generation and then the whole reply at once. An idle detector cannot tell that
     // apart from a stalled socket, so arming it here would kill exactly the long, healthy generations this
@@ -3100,6 +3130,7 @@ pub fn probeCapabilities(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8
 
     const ver_url = std.fmt.allocPrint(gpa, "{s}/api/version", .{host}) catch return;
     defer gpa.free(ver_url);
+    if (!webAddress(ver_url)) return;
     const ver: ?[]u8 = blk: {
         // loopback (the common local-Ollama case): in-process socket, no curl child
         if (httpc.parseLoopbackUrl(ver_url)) |t| {
@@ -5387,6 +5418,7 @@ fn streamAttempt(
     // complete(). The turn's predicate, not this call's should_abort: on a chat turn both read the same control.jsonl,
     // and a caller's own should_abort keeps the meaning it has always had, a kill once the stream is under way.
     if (stopRequested()) return stoppedStream(gpa);
+    if (!webAddress(base_url)) return null; // complete() refuses it too, with the reason
     const native = isOllama(base_url);
     const local = isLocal(base_url);
     // OFFLINE, hosted only: skip the streamed attempt entirely rather than spawn a curl that will spend 20s
@@ -5513,7 +5545,7 @@ fn streamAttempt(
     // false kills there.
     var av: std.ArrayListUnmanaged([]const u8) = .empty;
     defer av.deinit(gpa);
-    av.appendSlice(gpa, &.{ "curl", "-sS", "-N", "--connect-timeout", "20", "--max-time", tt }) catch return null;
+    av.appendSlice(gpa, &.{ "curl", "-sS", "-N", "--proto", "=http,https", "--connect-timeout", "20", "--max-time", tt }) catch return null;
     if (!local) av.appendSlice(gpa, &.{ "--speed-limit", "1", "--speed-time", STREAM_IDLE_ABORT_S }) catch return null;
     av.appendSlice(gpa, &.{ "-K", "-", "--data-binary", data_at, if (builtin.is_test) test_stat_flag else STAT_FLAG, STREAM_STAT ++ "%{http_code}", url }) catch return null;
     const argv: []const []const u8 = av.items;

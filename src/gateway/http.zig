@@ -95,6 +95,25 @@ pub const App = struct {
     /// loopback address (cftools.isLoopbackRoot): the belt carries the user's OAuth bearer, and a
     /// simulation stand-in on the same machine is the one place that may receive it besides Cloudflare.
     cf_api_root: []const u8 = "https://api.cloudflare.com/client/v4",
+
+    /// Whether this server's turns run on the account's hosted model and its membership opens swarms: the Agent
+    /// Garrett app, unless its owner switched it to private mode (config/server_config.zig private_on).
+    pub fn hosted(app: *const App) bool {
+        return app.membership_gate and !app.cfg.private();
+    }
+
+    /// The Agent Garrett app switched to its owner's own models.
+    pub fn private(app: *const App) bool {
+        return app.membership_gate and app.cfg.private();
+    }
+
+    /// Whether a request of `u` may say which model server it goes to. On the hosted models no request's word counts
+    /// (garrett_routing.zig decides). In private mode it does, and the address is called from this computer, by a
+    /// swarm with this computer's tools: that is its owner's to say. Everyone else here gets the model the owner set
+    /// for this server.
+    pub fn mayNameModels(app: *const App, u: User) bool {
+        return !app.private() or app.auth.isAdmin(u);
+    }
 };
 
 /// The consent this login asks for, ONE definition (main.zig's env fallback reads it too; the registered

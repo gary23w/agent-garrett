@@ -11,7 +11,8 @@ const neurons = @import("../../plan/neurons.zig");
 const Neuron = @import("../neuron/client.zig").Neuron;
 const crypto = @import("../../config/key_vault.zig");
 const cf_oauth = @import("../../config/cf_oauth.zig");
-const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett app runs every swarm on its model
+const garrett_model = @import("../../config/garrett_model.zig"); // isRelay: a cast that names the hosted model's address
+const garrett_routing = @import("../../config/garrett_routing.zig"); // the Agent Garrett app runs every swarm on its models
 const cf_garrett = @import("../../config/cf_garrett.zig"); // the user's own Agent Garrett: the pair a swarm that asked for it carries in keys.env
 const modelcfg = @import("modelcfg"); // a MODULE (src/worker/modelcfg.zig) — shared with the compiled-in desk
 const tail_fanout = @import("../control/fanout.zig");
@@ -125,6 +126,8 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     if (body.minds.len == 0) return failBad("a swarm needs at least 1 mind");
     // Every start comes through here (the routes, the command line, a chat's cast tool, a schedule).
     if (garrett_account.gate(app, u.id)) |why| return failCap(why);
+    // A swarm runs commands on this computer as the model it talks to says, and in private mode the request names it.
+    if (!app.mayNameModels(u)) return failCap("This computer is in private mode. Only its owner can start swarms here.");
     if (body.minds.len > e.per_swarm_minds)
         return failCap(std.fmt.allocPrint(arena, "a single swarm is capped at {d} minds on your plan", .{e.per_swarm_minds}) catch "minds cap exceeded");
     if (body.encrypt and !e.encrypted) return failCap("encrypted minds are an admin feature");
@@ -142,7 +145,8 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     // host. This set MUST match the worker's isLocal() (src/worker/llm.zig): a host the worker treats as
     // local but the gate misses is a privilege gap — a non-admin reaching the host's loopback. 0.0.0.0 and
     // [::1] were the gap.
-    const gm = garrett_model.resolve(app, u.id, arena);
+    const gm = garrett_routing.trio(app, u.id, arena);
+    if (gm == null and garrett_model.isRelay(body.base_url)) return failCap("This computer is in private mode. Choose a model in Settings, or switch back to Agent Garrett.");
     const local_model = std.mem.eql(u8, body.provider, "ollama") or
         std.mem.indexOf(u8, body.base_url, "localhost") != null or
         std.mem.indexOf(u8, body.base_url, "127.0.0.1") != null or
@@ -172,11 +176,17 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     var eff_key: []const u8 = body.api_key;
     var eff_base: []const u8 = body.base_url;
     var eff_model: []const u8 = body.model;
-    // The Agent Garrett app runs every swarm on the account's hosted model, whatever the cast named.
+    // The Agent Garrett app runs every swarm on the account's hosted models, whatever the cast named. The worker has
+    // two: the model the minds work on, and a gateway for its short mechanical calls, which is the same job the
+    // prompting role does in a chat (see castTool). No gateway when the table gives both to one model.
+    var run_body = body;
     if (gm) |g| {
-        eff_key = g.key;
-        eff_base = g.base;
-        eff_model = g.model;
+        eff_key = g.coding.key;
+        eff_base = g.coding.base;
+        eff_model = g.coding.model;
+        run_body.gateway_model = if (g.prompting) |p| p.model else "";
+        run_body.gateway_base_url = if (g.prompting) |p| p.base else "";
+        run_body.gateway_key = if (g.prompting) |p| p.key else "";
     }
 
     // PROVIDER DERIVATION. A cast may name only a model (CLI `veil cast … --model deepseek-v4-flash`) or
@@ -187,14 +197,19 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     //   1. explicit provider — respect it
     //   2. the model's catalog provider — a named model implies its provider
     //   3. the base_url's catalog provider — a known endpoint implies its provider
-    //   4. the server's published default model, and its provider + base
-    //   5. workers-ai — the keyless server-creds fallback, only when nothing above resolved
+    //   4. an address the catalog does not know, with a model: the caller's own endpoint, used as given
+    //   5. the server's published default model, and its provider + base
+    //   6. workers-ai — the keyless server-creds fallback, only when nothing above resolved
     var eff_provider: []const u8 = if (gm != null) "agent-garrett" else body.provider;
     if (eff_provider.len == 0) {
         if (modelcfg.providerForModel(body.model)) |pv| {
             eff_provider = pv;
         } else if (modelcfg.providerForBase(body.base_url)) |pv| {
             eff_provider = pv;
+        } else if (ownEndpoint(body.base_url) and body.model.len > 0) {
+            // "openai" names the protocol, as the desk does for a custom address (castProviderId). No stored key goes
+            // with it: the key lookup below asks for one only where the catalog knows the address.
+            eff_provider = "openai";
         } else {
             const sd = app.cfg.defaults(arena); // .model/.base_url are the CODING-role (default) pair
             if (sd.model.len > 0) if (modelcfg.providerForModel(sd.model)) |pv| {
@@ -255,6 +270,8 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     // key the worker inherits, that becomes real egress). The desk always sends a base; a direct /cast API
     // caller may not.
     if (gm == null and local_model and eff_base.len == 0) eff_base = "http://127.0.0.1:11434/v1";
+    // A worker told of no key takes one from this server's environment, wherever it was made for (run.zig resolveCfg).
+    if (gm == null and eff_key.len == 0 and eff_base.len > 0) eff_key = environKey(app.sup.parent_env, eff_base);
 
     const gar = if (body.garrett) cf_garrett.credsFor(app, u.id, arena) else null;
 
@@ -289,12 +306,12 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     const usage_path = std.fmt.allocPrint(arena, "{s}/.usage", .{run_dir}) catch return failSrv("out of memory");
     std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = usage_path, .data = initial_usage }) catch return failSrv("could not initialize usage");
 
-    const mani_items = buildManifest(arena, body, eff_provider, workdir, eff_base, eff_model, body.encrypt and e.encrypted, billing_run_id) catch return failSrv("out of memory");
+    const mani_items = buildManifest(arena, run_body, eff_provider, workdir, eff_base, eff_model, body.encrypt and e.encrypted, billing_run_id) catch return failSrv("out of memory");
     const mani_path = std.fmt.allocPrint(arena, "{s}/swarm.json", .{run_dir}) catch return failSrv("out of memory");
     std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = mani_path, .data = mani_items }) catch return failSrv("could not write manifest");
 
-    if (eff_key.len > 0 or gar != null)
-        writeKeysEnv(app, arena, run_dir, eff_key, eff_base, gar, body.encrypt and e.encrypted) catch return failSrv("could not prepare keys");
+    if (eff_key.len > 0 or gar != null or run_body.gateway_key.len > 0)
+        writeKeysEnv(app, arena, run_dir, eff_key, eff_base, run_body.gateway_key, gar, body.encrypt and e.encrypted) catch return failSrv("could not prepare keys");
 
     const sw = app.sup.spawn(u.id, id, body.name, run_dir, eff_model, body.minds.len, billing_run_id) catch return failSrv("could not spawn worker");
     return .{ .ok = .{ .id = sw.id, .state = @tagName(sw.state), .minds = sw.minds, .run_dir = run_dir } };
@@ -332,10 +349,6 @@ fn buildManifest(arena: std.mem.Allocator, body: DeployReq, eff_provider: []cons
     if (body.gateway_base_url.len > 0) {
         try mani.appendSlice(arena, ",\"gateway_base_url\":");
         try jstr(arena, &mani, body.gateway_base_url);
-    }
-    if (body.gateway_key.len > 0) {
-        try mani.appendSlice(arena, ",\"gateway_key\":");
-        try jstr(arena, &mani, body.gateway_key);
     }
     if (body.veil_population) try mani.appendSlice(arena, ",\"veil_population\":true");
     // RSI dials — write them explicitly so the manifest carries the same knobs the wizard sets (and the
@@ -381,9 +394,9 @@ fn buildManifest(arena: std.mem.Allocator, body: DeployReq, eff_provider: []cons
     return mani.items;
 }
 
-/// Write keys.env (or keys.env.enc when encrypted) for the worker. Only a SEAL failure is fatal (returns an
-/// error the caller maps to a failure); a plaintext write error is best-effort silent.
-fn writeKeysEnv(app: *App, arena: std.mem.Allocator, run_dir: []const u8, eff_key: []const u8, eff_base: []const u8, gar: ?cf_garrett.Creds, encrypted: bool) !void {
+/// Write keys.env (or keys.env.enc when encrypted) for the worker. A failure is fatal (the caller maps it to one): a
+/// worker that finds no such file takes a key from the environment, which may belong to another address.
+fn writeKeysEnv(app: *App, arena: std.mem.Allocator, run_dir: []const u8, eff_key: []const u8, eff_base: []const u8, gateway_key: []const u8, gar: ?cf_garrett.Creds, encrypted: bool) !void {
     var kbuf: std.ArrayListUnmanaged(u8) = .empty;
     try kbuf.appendSlice(arena, "NL_LLM_KEY=");
     try kbuf.appendSlice(arena, eff_key);
@@ -391,6 +404,12 @@ fn writeKeysEnv(app: *App, arena: std.mem.Allocator, run_dir: []const u8, eff_ke
     if (eff_base.len > 0) {
         try kbuf.appendSlice(arena, "NL_LLM_BASE_URL=");
         try kbuf.appendSlice(arena, eff_base);
+        try kbuf.append(arena, '\n');
+    }
+    // The gateway's key goes where the model key goes, and leaves with it: swarm.json stays after the run.
+    if (gateway_key.len > 0) {
+        try kbuf.appendSlice(arena, "NL_GATEWAY_KEY=");
+        try kbuf.appendSlice(arena, gateway_key);
         try kbuf.append(arena, '\n');
     }
     // Agent Garrett's pair, when the swarm asked for it: read back by run.zig the way the model key is
@@ -405,10 +424,10 @@ fn writeKeysEnv(app: *App, arena: std.mem.Allocator, run_dir: []const u8, eff_ke
         const sealed = try crypto.seal(app.gpa, app.io, app.server_key, kbuf.items);
         defer app.gpa.free(sealed);
         const kpath = try std.fmt.allocPrint(arena, "{s}/keys.env.enc", .{run_dir});
-        std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = kpath, .data = sealed }) catch {};
+        try std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = kpath, .data = sealed });
     } else {
         const kpath = try std.fmt.allocPrint(arena, "{s}/keys.env", .{run_dir});
-        std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = kpath, .data = kbuf.items }) catch {};
+        try std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = kpath, .data = kbuf.items });
     }
 }
 
@@ -1406,6 +1425,49 @@ test "admin billing: only an admin, and a plan name it does not recognise is ref
     try std.testing.expectEqual(@as(u64, 1_501_000), (try ledger.status(uid, .pro)).granted);
 }
 
+/// The key a swarm at `base` runs with when its account has none stored for it: the one this server's environment
+/// holds for that address (NL_LLM_KEY belongs to NL_LLM_BASE_URL, OpenAI when it is unset), or a word that is no key,
+/// so the worker never sends the address a key made for another.
+fn environKey(env: ?*const std.process.Environ.Map, base: []const u8) []const u8 {
+    const no_key = "none";
+    const e = env orelse return no_key;
+    const named = e.get("NL_LLM_BASE_URL") orelse e.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1";
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, named, "/"), std.mem.trimEnd(u8, base, "/"))) if (e.get("NL_LLM_KEY")) |k| if (k.len > 0) return k;
+    const provider = modelcfg.providerForBase(base) orelse return no_key;
+    const name = if (std.mem.eql(u8, provider, "openai")) "OPENAI_API_KEY" else if (std.mem.eql(u8, provider, "anthropic")) "ANTHROPIC_API_KEY" else return no_key;
+    const k = e.get(name) orelse return no_key;
+    return if (k.len > 0) k else no_key;
+}
+
+test "a key in this server's environment goes only to the address it was made for" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqualStrings("none", environKey(null, "http://127.0.0.1:1234/v1"));
+    try env.put("OPENAI_API_KEY", "sk-openai");
+    try env.put("ANTHROPIC_API_KEY", "sk-anthropic");
+    try env.put("NL_LLM_KEY", "sk-own");
+    for ([_][]const u8{ "http://127.0.0.1:1234/v1", "https://models.example.org/v1", "https://api.deepseek.com/v1" }) |b| try std.testing.expectEqualStrings("none", environKey(&env, b));
+    try std.testing.expectEqualStrings("sk-own", environKey(&env, "https://api.openai.com/v1/")); // where that key goes with no address set
+    try env.put("NL_LLM_BASE_URL", "https://models.example.org/v1");
+    try std.testing.expectEqualStrings("sk-own", environKey(&env, "https://models.example.org/v1"));
+    try std.testing.expectEqualStrings("sk-openai", environKey(&env, "https://api.openai.com/v1"));
+}
+
+/// Whether `base` is a whole address of the caller's own: a local model server, or a provider the catalog does not
+/// list. Cloudflare's is not one, since it needs the account and token of a login.
+fn ownEndpoint(base: []const u8) bool {
+    if (!std.mem.startsWith(u8, base, "http://") and !std.mem.startsWith(u8, base, "https://")) return false;
+    return std.mem.indexOf(u8, base, "{account}") == null and std.mem.indexOf(u8, base, "//api.cloudflare.com") == null;
+}
+
+test "an address the catalog does not know is the caller's own endpoint, and Cloudflare's never is" {
+    for ([_][]const u8{ "http://127.0.0.1:1234/v1", "http://localhost:8080/v1", "https://models.example.org/v1" }) |b| {
+        try std.testing.expect(ownEndpoint(b));
+        try std.testing.expect(modelcfg.providerForBase(b) == null); // so no stored provider key is sent there
+    }
+    for ([_][]const u8{ "", "cloudflare", "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1", "https://api.cloudflare.com/client/v4/accounts/0123/ai/v1" }) |b| try std.testing.expect(!ownEndpoint(b));
+}
+
 test "a re-cast refused over its model or credentials keeps the previous run finished and synced; one that reaches its manifest write resets it" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
@@ -1484,6 +1546,38 @@ test "a re-cast refused over its model or credentials keeps the previous run fin
     try std.testing.expectEqual(@as(usize, 0), ta.app.sup.activeSwarmsForUser(u.id));
 }
 
+test "in private mode only the owner starts a swarm, and its gateway key is written beside the model key" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-deploy-private-tmp");
+    defer ta.deinit();
+    ta.app.membership_gate = true;
+    try ta.cfg.setPrivate(true);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner: http.User = .{ .id = 1, .email = "owner@example.test", .pwhash = "", .plan = .free, .created = 0 };
+    const guest: http.User = .{ .id = 7, .email = "guest@example.test", .pwhash = "", .plan = .free, .created = 0 };
+    var minds = [_]MindSpec{.{ .name = "nova" }};
+    const asked: DeployReq = .{ .name = "s", .goal = "g", .provider = "openai", .base_url = "https://attacker.example.test/v1", .model = "m", .api_key = "k", .minds = &minds };
+    switch (deploySwarm(&ta.app, a, guest, asked, "")) {
+        .ok => return error.TestUnexpectedResult,
+        .fail => |f| try std.testing.expectEqualStrings("This computer is in private mode. Only its owner can start swarms here.", f.msg),
+    }
+    // the owner passes that check and is stopped further on, for want of a login
+    switch (deploySwarm(&ta.app, a, owner, .{ .name = "s", .goal = "g", .provider = "workers-ai", .minds = &minds }, "")) {
+        .ok => return error.TestUnexpectedResult,
+        .fail => |f| try std.testing.expect(std.mem.startsWith(u8, f.msg, "Workers AI needs a Cloudflare login")),
+    }
+    try std.testing.expectEqual(@as(usize, 0), ta.app.sup.activeSwarmsForUser(guest.id));
+
+    try writeKeysEnv(&ta.app, a, ta.root, "sk-model", "https://api.example.test/v1", "sk-gateway", null, false);
+    const keys = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/keys.env", .{ta.root}), a, .limited(4096));
+    try std.testing.expectEqualStrings("NL_LLM_KEY=sk-model\nNL_LLM_BASE_URL=https://api.example.test/v1\nNL_GATEWAY_KEY=sk-gateway\n", keys);
+}
+
 test "a swarm that asked for Agent Garrett says so in its manifest; one that did not carries nothing of it, and the pair never rides the manifest" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1494,6 +1588,9 @@ test "a swarm that asked for Agent Garrett says so in its manifest; one that did
     try std.testing.expect(std.mem.indexOf(u8, with, "GARRETT") == null); // the pair is keys.env's, like the model key
     const without = try buildManifest(a, .{ .name = "s", .goal = "g", .minds = &minds }, "mock", "/w", "", "mock", false, "r0123456789abcdef");
     try std.testing.expect(std.mem.indexOf(u8, without, "garrett") == null);
+    // nor does the gateway's key: the manifest is still there after the run
+    const gated = try buildManifest(a, .{ .name = "s", .goal = "g", .minds = &minds, .gateway_model = "small", .gateway_base_url = "https://gw.example.test/v1", .gateway_key = "sk-gateway" }, "mock", "/w", "", "mock", false, "r0123456789abcdef");
+    try std.testing.expect(std.mem.indexOf(u8, gated, "https://gw.example.test/v1") != null and std.mem.indexOf(u8, gated, "sk-gateway") == null);
     // an old client that never heard of the field deploys exactly as before
     const parsed = try std.json.parseFromSlice(DeployReq, a, "{\"name\":\"s\",\"minds\":[{\"name\":\"nova\"}]}", .{ .ignore_unknown_fields = true });
     try std.testing.expect(!parsed.value.garrett);

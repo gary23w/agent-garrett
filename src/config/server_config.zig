@@ -25,6 +25,7 @@ pub const BROWSER_MAX = 16; // "chromium" is the longest family name; this is a 
 
 pub const ServerConfig = struct {
     mu: std.Io.Mutex = .init,
+    save_mu: std.Io.Mutex = .init, // one save at a time, so an older snapshot never lands on a newer one
     io: std.Io,
     gpa: std.mem.Allocator,
     data: []const u8,
@@ -57,6 +58,12 @@ pub const ServerConfig = struct {
     // it only ever runs for a user logged in to Cloudflare, so a user gets it by logging in.
     clef_on: bool = true,
 
+    // PRIVATE MODE: model requests go to the endpoints chosen on this server (a local runtime, the owner's own
+    // provider key or Cloudflare login) and never to Agent Garrett's hosted model (http.App.hosted reads it, and
+    // garrett_model.relay refuses while it is on). An atomic, because every turn and every relayed request reads it.
+    // It is remembered: a private install opened again by a double-click stays private until its owner switches back.
+    private_on: std.atomic.Value(bool) = .init(false),
+
     pub fn init(gpa: std.mem.Allocator, io: std.Io, data: []const u8) ServerConfig {
         return .{ .io = io, .gpa = gpa, .data = data };
     }
@@ -87,6 +94,18 @@ pub const ServerConfig = struct {
         self.clef_on = on;
         self.mu.unlock(self.io);
         self.save() catch {}; // a failed persist must not fail the request; the value is already live
+    }
+
+    /// Whether this server is in private mode.
+    pub fn private(self: *const ServerConfig) bool {
+        return self.private_on.load(.acquire);
+    }
+
+    /// Switch private mode, live. An error means it is on (or off) now but could not be written down, so the next
+    /// start would come up in the other mode: the caller must say so.
+    pub fn setPrivate(self: *ServerConfig, on: bool) !void {
+        self.private_on.store(on, .release);
+        try self.save();
     }
 
     /// What NL_CLEF seeds the default with. Unset is ON. Set, it is a switch read by the rule NL_TOOL_MAP is read
@@ -218,22 +237,36 @@ pub const ServerConfig = struct {
     fn save(self: *ServerConfig) !void {
         var pb: [700]u8 = undefined;
         const p = self.path(&pb) orelse return;
+        self.save_mu.lockUncancelable(self.io);
+        defer self.save_mu.unlock(self.io);
         self.mu.lockUncancelable(self.io);
-        var body_buf: [(MODEL_MAX + BASE_MAX) * 3 + BROWSER_MAX + 256]u8 = undefined;
+        var body_buf: [(MODEL_MAX + BASE_MAX) * 3 + BROWSER_MAX + 288]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "{{\"default_model\":\"{s}\",\"default_base_url\":\"{s}\"," ++
             "\"think_model\":\"{s}\",\"think_base_url\":\"{s}\"," ++
             "\"prompt_model\":\"{s}\",\"prompt_base_url\":\"{s}\"," ++
-            "\"browser\":\"{s}\",\"clef\":{}}}\n", .{
+            "\"browser\":\"{s}\",\"clef\":{},\"private\":{}}}\n", .{
             self.model_buf[0..self.model_len],               self.base_buf[0..self.base_len],
             self.think_model_buf[0..self.think_model_len],   self.think_base_buf[0..self.think_base_len],
             self.prompt_model_buf[0..self.prompt_model_len], self.prompt_base_buf[0..self.prompt_base_len],
             self.browser_buf[0..self.browser_len],           self.clef_on,
+            self.private(),
         }) catch {
             self.mu.unlock(self.io);
             return;
         };
         self.mu.unlock(self.io);
-        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = p, .data = body });
+        // Whole or not at all: a file cut short says nothing about private mode.
+        var file = try std.Io.Dir.cwd().createFileAtomic(self.io, p, .{ .replace = true });
+        defer file.deinit(self.io);
+        try file.file.writeStreamingAll(self.io, body);
+        try file.replace(self.io);
+    }
+
+    /// The file is there and does not say which mode its owner chose. Private is the one that sends nothing anywhere
+    /// until a model is picked, and Settings switches back.
+    fn unreadable(self: *ServerConfig) void {
+        self.private_on.store(true, .release);
+        std.log.warn("server-config.json could not be read: starting in private mode. Settings > Models switches back.", .{});
     }
 
     /// Load from disk, falling back to the env vars when there is no file yet. The env is a SEED, not
@@ -253,6 +286,7 @@ pub const ServerConfig = struct {
                     prompt_base_url: []const u8 = "",
                     browser: []const u8 = "",
                     clef: ?bool = null,
+                    private: bool = false,
                 };
                 if (std.json.parseFromSlice(P, self.gpa, data, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
@@ -262,11 +296,12 @@ pub const ServerConfig = struct {
                     self.mu.lockUncancelable(self.io);
                     self.clef_on = clef_v;
                     self.mu.unlock(self.io);
+                    self.private_on.store(v.private, .release); // before setAll's save() writes the file again
                     self.applyBrowser(v.browser); // populate + publish before setAll's save() captures the full config
                     self.setAll(v.default_model, v.default_base_url, v.think_model, v.think_base_url, v.prompt_model, v.prompt_base_url) catch {};
                     return;
-                } else |_| {}
-            } else |_| {}
+                } else |_| self.unreadable();
+            } else |e| if (e != error.FileNotFound) self.unreadable();
         }
         const clef_seed = envSeed(environ.get("NL_CLEF"));
         self.mu.lockUncancelable(self.io);
@@ -337,6 +372,51 @@ test "clef mode default: on until turned off, independent of the model trio, and
     try t.expect(cfg.clef());
     for ([_]?[]const u8{ null, "1", "on" }) |v| try t.expect(ServerConfig.envSeed(v));
     for ([_]?[]const u8{ "", "0", "off", "OFF" }) |v| try t.expect(!ServerConfig.envSeed(v));
+}
+
+test "a config file that does not say which mode was chosen starts in private mode" {
+    const t = std.testing;
+    var threaded = std.Io.Threaded.init(t.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    for ([_][]const u8{ "", "{\"default_model\":\"m", "{\"private\":\"yes\"}" }) |cut| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "server-config.json", .data = cut });
+        var cfg = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        cfg.load(&env);
+        try t.expect(cfg.private());
+    }
+}
+
+test "private mode is off until chosen, is written down, and survives a model change" {
+    const t = std.testing;
+    var threaded = std.Io.Threaded.init(t.allocator, .{});
+    defer threaded.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var cfg = ServerConfig{ .io = threaded.io(), .gpa = t.allocator, .data = dir };
+    cfg.load(&env);
+    try t.expect(!cfg.private());
+    try cfg.setPrivate(true);
+    try cfg.setAll("m", "http://127.0.0.1:11434/v1", "", "", "", "");
+    var again = ServerConfig{ .io = threaded.io(), .gpa = t.allocator, .data = dir };
+    again.load(&env);
+    try t.expect(again.private());
+    try t.expectEqualStrings("m", again.defaultsRaw().model);
+    try again.setPrivate(false);
+    var back = ServerConfig{ .io = threaded.io(), .gpa = t.allocator, .data = dir };
+    back.load(&env);
+    try t.expect(!back.private());
+    try t.expectEqualStrings("m", back.defaultsRaw().model); // switching back keeps the private model choice
 }
 
 test "clearing is expressible: empty values really do empty the config" {

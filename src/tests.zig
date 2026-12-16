@@ -12,6 +12,7 @@ test {
     _ = @import("auth/auth_core.zig"); // tool_grants persistence + the admin-email predicate
     _ = @import("auth/login_guard.zig"); // per-IP fail window, lockout expiry, per-address isolation
     _ = @import("cli.zig");
+    _ = @import("cli/account.zig"); // usage, billing, route, mode: the account from the command line
     _ = @import("cli/hub.zig"); // broadcast body escaping: a pasted CRLF must not break the JSON
     _ = @import("config/cf_oauth.zig");
     _ = @import("config/datalock.zig"); // one server per data dir: the lock is exclusive across processes, stale-safe, and names its holder
@@ -22,6 +23,8 @@ test {
     _ = @import("config/garrett_sentinel.zig"); // Sentinel: the status, the checked install answer, the two commands
     _ = @import("config/sentinel_local.zig"); // the sentinel run here: gated routes, the agent's answers, cases, verdicts, the model's answer
     _ = @import("config/garrett_model.zig"); // the signed-in account, flattened for the desk
+    _ = @import("config/garrett_routing.zig"); // which hosted model each role runs on: kept per user, only what the account is offered
+    _ = @import("config/garrett_mode.zig"); // private mode: who may switch it, and what the search for local runtimes lists
     _ = @import("config/garrett_chats.zig"); // the web app's chats, mirrored into the conversation list
     _ = @import("config/garrett_seal.zig"); // another account's chats and workspaces: sealed to its key, opened by it alone
     _ = @import("config/cf_garrett.zig"); // Agent Garrett's derived pair, read back from the state file

@@ -1216,6 +1216,8 @@ pub const Chat = struct {
         }
         log.info("chat hippocampus: {s}", .{if (self.mind_bin.len > 0) "enabled" else "disabled (neuron binary not found)"});
         self.loadSettings(dd0);
+        var side_buf: [600]u8 = undefined;
+        moveCustomKey(self.io, self.gpa, sideDir(dd0, &side_buf), &self.store.settings);
         self.loadKey(dd0);
         self.refreshConvs(dd0, true);
         self.refreshMemory(dd0); // publish saved durable memories into the Memory tab at startup
@@ -1802,6 +1804,7 @@ pub const Chat = struct {
                 .select_conv => if (self.busyForSwitch()) self.store.pushNotif("Busy", "let the current reply or cast finish before switching chats", 2) else self.cmdSelectConv(dd, c.idStr()),
                 .rename_conv => self.cmdRenameConv(dd, c.idStr(), c.textStr()),
                 .delete_conv => self.cmdDeleteConv(dd, c.idStr()),
+                .relist_convs => self.refreshConvs(dd, true),
                 .toggle_dashboard => {
                     self.store.lock();
                     const opening = !self.store.dashboard_open and self.store.dashboardVisible();
@@ -5600,28 +5603,17 @@ pub const Chat = struct {
         const slot: KeySlot = if (std.mem.eql(u8, role, "think")) .think else if (std.mem.eql(u8, role, "prompt")) .prompt else .base;
         // Save under the SELECTED provider's own slot, not one shared file — otherwise a key saved while
         // DeepSeek is selected is silently reused for (and mismatched with) every other provider.
-        var kind: u8 = 0;
-        var byok: u8 = 0;
-        {
+        var slug_buf: [40]u8 = undefined;
+        const slug = blk: {
             self.store.lock();
             defer self.store.unlock();
             const s = &self.store.settings;
-            switch (slot) {
-                .base => {
-                    kind = s.chat_kind;
-                    byok = s.chat_byok;
-                },
-                .think => {
-                    kind = s.chat_think.kind;
-                    byok = s.chat_think.byok;
-                },
-                .prompt => {
-                    kind = s.chat_prompt.kind;
-                    byok = s.chat_prompt.byok;
-                },
-            }
-        }
-        const slug = keySlug(kind, byok);
+            break :blk switch (slot) {
+                .base => keySlug(&slug_buf, s.chat_kind, s.chat_byok, s.chatBase()),
+                .think => keySlug(&slug_buf, s.chat_think.kind, s.chat_think.byok, s.chat_think.baseStr()),
+                .prompt => keySlug(&slug_buf, s.chat_prompt.kind, s.chat_prompt.byok, s.chat_prompt.baseStr()),
+            };
+        };
         const ok = slug.len > 0 and secrets.saveFor(self.io, self.gpa, side, slug, key_in);
         if (ok) {
             self.store.lock();
@@ -6002,28 +5994,17 @@ pub const Chat = struct {
     /// lock — so resolveProviderFor never has to touch io while holding the lock. Only the base slot honors the
     /// one-time legacy-key migration (the two role slots are new — nothing legacy to upgrade).
     fn loadKeyInto(self: *Chat, side: []const u8, slot: KeySlot) void {
-        var kind: u8 = 0;
-        var byok: u8 = 0;
-        {
+        var slug_buf: [40]u8 = undefined;
+        const slug = blk: {
             self.store.lock();
             defer self.store.unlock();
             const s = &self.store.settings;
-            switch (slot) {
-                .base => {
-                    kind = s.chat_kind;
-                    byok = s.chat_byok;
-                },
-                .think => {
-                    kind = s.chat_think.kind;
-                    byok = s.chat_think.byok;
-                },
-                .prompt => {
-                    kind = s.chat_prompt.kind;
-                    byok = s.chat_prompt.byok;
-                },
-            }
-        }
-        const slug = keySlug(kind, byok);
+            break :blk switch (slot) {
+                .base => keySlug(&slug_buf, s.chat_kind, s.chat_byok, s.chatBase()),
+                .think => keySlug(&slug_buf, s.chat_think.kind, s.chat_think.byok, s.chat_think.baseStr()),
+                .prompt => keySlug(&slug_buf, s.chat_prompt.kind, s.chat_prompt.byok, s.chat_prompt.baseStr()),
+            };
+        };
         var kb: [192]u8 = undefined;
         var n: usize = 0;
         if (slug.len > 0) {
@@ -6307,14 +6288,17 @@ pub const Chat = struct {
         // chats records each chat's owner; a chat with none is taken by the account the service confirmed.
         // Read the account before any history, even if the ledger cannot be opened.
         const viewer = self.chatViewer(cdir);
-        if (viewer != .account) {
+        self.store.lock();
+        const private = self.store.mode.private;
+        self.store.unlock();
+        const taker = garrett.Owners.claimant(viewer, private) orelse {
             self.store.lock();
             defer self.store.unlock();
             // A newly composed draft can exist before the first status poll. Never
             // select history from disk or the server on the strength of a saved id.
             self.hideHistoryLocked(viewer != .unread or self.store.conv_count > 0);
             return;
-        }
+        };
         self.store.lock();
         const same_account = self.store.dashboardVisible();
         const expanded = self.store.dashboard_open and same_account;
@@ -6351,9 +6335,9 @@ pub const Chat = struct {
             if (std.mem.startsWith(u8, stem, "scheduled_")) continue;
             // Every unowned chat is taken here, not only one new enough to be listed: an old chat left unowned
             // would be taken by the next account once the first one's newer chats are hidden from it.
-            switch (garrett.Owners.verdict(viewer, ledger.ownerOf(stem))) {
+            switch (garrett.Owners.verdict(viewer, private, ledger.ownerOf(stem))) {
                 .hide => continue,
-                .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ stem, &viewer.account }) catch {},
+                .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ stem, &taker }) catch {},
                 .show => {},
             }
             const copy = dashboard.readOnly(stem);
@@ -6424,9 +6408,9 @@ pub const Chat = struct {
                         }
                         // A server row is another account's as much as a local one (the web chats copied down
                         // for it). A chat staged above was already let through, so only a new id is asked.
-                        if (dup == null) switch (garrett.Owners.verdict(viewer, ledger.ownerOf(row.idStr()))) {
+                        if (dup == null) switch (garrett.Owners.verdict(viewer, private, ledger.ownerOf(row.idStr()))) {
                             .hide => continue,
-                            .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ row.idStr(), &viewer.account }) catch {},
+                            .claim => claims.print(self.gpa, "{s}\t{s}\n", .{ row.idStr(), &taker }) catch {},
                             .show => {},
                         };
                         if (dup) |di| {
@@ -6477,8 +6461,9 @@ pub const Chat = struct {
         self.store.lock();
         defer self.store.unlock();
         // A list request can finish after the user disconnected or switched.
-        const current = garrett.Owners.viewer(self.store.garrett_seen, self.store.garrett_deployed and self.store.garrett_managed, &self.store.garrett_acct, null);
-        if (current != .account or !std.mem.eql(u8, &viewer.account, &current.account)) {
+        const list = garrett.Owners.listId(viewer, private);
+        const current = self.store.chatList();
+        if (current == null or !std.mem.eql(u8, &list.?, &current.?)) {
             self.hideHistoryLocked(true);
             return;
         }
@@ -6486,13 +6471,13 @@ pub const Chat = struct {
         self.store.conv_count = keep;
         @memcpy(self.store.dashboard_rows[0..copy_count], imported[0..copy_count]);
         self.store.dashboard_count = copy_count;
-        self.store.dashboard_owner = viewer.account;
+        self.store.dashboard_owner = list;
         self.store.dashboard_open = expanded and copy_count > 0;
         if (self.previewRowLocked(self.store.dashboard_preview.idStr()) == null) self.clearPreviewLocked();
         // The open chat is another account's (a different account signed in, or this one signed out): leave it,
         // the way a deleted chat is left. Its file stays where it is.
         const active = self.store.conv_active[0..self.store.conv_active_len];
-        if (active.len > 0 and (dashboard.readOnly(active) or garrett.Owners.verdict(viewer, ledger.ownerOf(active)) == .hide)) {
+        if (active.len > 0 and (dashboard.readOnly(active) or garrett.Owners.verdict(viewer, private, ledger.ownerOf(active)) == .hide)) {
             self.store.conv_active_len = 0;
             self.store.msg_count = 0;
             self.conv_epoch += 1; // a continuation of that chat must not post into the next one
@@ -12506,14 +12491,83 @@ pub fn castProviderId(kind: u8, byok: u8) []const u8 {
 
 /// The at-rest key SLOT for the current chat provider — each BYOK cloud provider keeps its OWN saved key so
 /// switching providers never reuses (or mismatches) another's key. "" = local (Ollama), which needs none.
-/// Unlike castProviderId, the custom URL gets its own "custom" slot (not aliased to "openai") so a custom
-/// endpoint's key can never collide with the OpenAI BYOK key.
-pub fn keySlug(kind: u8, byok: u8) []const u8 {
-    return switch (kind) {
-        1 => catalog.providers[@min(byok, catalog.providers.len - 1)].key,
-        2 => "custom",
-        else => "", // local — no key
-    };
+/// Unlike castProviderId, a custom URL gets a slot of its own (not aliased to "openai") so a custom endpoint's key
+/// can never collide with the OpenAI BYOK key.
+///
+/// And each custom address its own: "custom-" and a digest of the scheme, host and port. One slot for all of them sent
+/// the key of one server to the next one chosen, and Settings > Models chooses servers found on local ports.
+pub fn keySlug(buf: *[40]u8, kind: u8, byok: u8, base: []const u8) []const u8 {
+    switch (kind) {
+        1 => return catalog.providers[@min(byok, catalog.providers.len - 1)].key,
+        2 => {},
+        else => return "", // local — no key
+    }
+    const host = if (std.mem.indexOf(u8, base, "://")) |i| i + 3 else return "";
+    const origin = base[0 .. std.mem.indexOfAnyPos(u8, base, host, "/?#") orelse base.len];
+    var lower: [256]u8 = undefined;
+    if (origin.len == host or origin.len > lower.len) return "";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.ascii.lowerString(&lower, origin), &digest, .{});
+    return std.fmt.bufPrint(buf, "custom-{s}", .{std.fmt.bytesToHex(digest[0..16], .lower)}) catch unreachable;
+}
+
+/// ONE-TIME UPGRADE: one "custom" file held the key of every custom address. It goes to the address the settings name as
+/// the app starts, the one it was last used with. When they name none, nothing says whose key it is, and it is dropped:
+/// kept, it would go to the next custom address, which may be another server.
+fn moveCustomKey(io: Io, gpa: std.mem.Allocator, side: []const u8, s: *const store_mod.Settings) void {
+    var slug_buf: [40]u8 = undefined;
+    const slug: []const u8 = if (s.chat_kind == 2)
+        keySlug(&slug_buf, 2, 0, s.chatBase())
+    else if (s.chat_think.kind == 2)
+        keySlug(&slug_buf, 2, 0, s.chat_think.baseStr())
+    else if (s.chat_prompt.kind == 2)
+        keySlug(&slug_buf, 2, 0, s.chat_prompt.baseStr())
+    else
+        "";
+    var kb: [192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kb);
+    const n = secrets.loadFor(io, gpa, side, "custom", &kb);
+    if (n == 0) return;
+    if (slug.len == 0 or secrets.saveFor(io, gpa, side, slug, kb[0..n])) _ = secrets.saveFor(io, gpa, side, "custom", "");
+}
+
+test "the old shared custom key goes to the address it was used with, or to none" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = std.testing.allocator;
+    const dir = "zig-custom-key-tmp";
+    _ = Io.Dir.cwd().createDirPathStatus(io, dir, .default_dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const base = "https://models.example.org/v1";
+    var kb: [64]u8 = undefined;
+    var sb: [40]u8 = undefined;
+    for ([_]u8{ 2, 0, 1 }) |kind| {
+        var s: store_mod.Settings = .{};
+        s.chat_kind = kind;
+        @memcpy(s.chat_base[0..base.len], base);
+        s.chat_base_len = base.len;
+        try std.testing.expect(secrets.saveFor(io, gpa, dir, keySlug(&sb, 2, 0, base), ""));
+        try std.testing.expect(secrets.saveFor(io, gpa, dir, "custom", "sk-synthetic"));
+        moveCustomKey(io, gpa, dir, &s);
+        try std.testing.expectEqual(@as(usize, 0), secrets.loadFor(io, gpa, dir, "custom", &kb));
+        const n = secrets.loadFor(io, gpa, dir, keySlug(&sb, 2, 0, base), &kb);
+        try std.testing.expectEqualStrings(if (kind == 2) "sk-synthetic" else "", kb[0..n]);
+    }
+}
+
+test "each custom address keeps its own key, and one without an address has none" {
+    var a: [40]u8 = undefined;
+    var b: [40]u8 = undefined;
+    const mine = keySlug(&a, 2, 0, "https://models.example.org/v1");
+    try std.testing.expect(std.mem.startsWith(u8, mine, "custom-"));
+    try std.testing.expectEqualStrings(mine, keySlug(&b, 2, 0, "HTTPS://Models.example.org/other/"));
+    for ([_][]const u8{ "http://models.example.org/v1", "https://models.example.org:8443/v1", "http://127.0.0.1:1234/v1" }) |other| {
+        try std.testing.expect(!std.mem.eql(u8, mine, keySlug(&b, 2, 0, other)));
+    }
+    for ([_][]const u8{ "", "models.example.org", "https://" }) |none| try std.testing.expectEqualStrings("", keySlug(&b, 2, 0, none));
+    try std.testing.expectEqualStrings("", keySlug(&b, 0, 0, "http://127.0.0.1:11434/v1"));
+    try std.testing.expectEqualStrings(catalog.providers[1].key, keySlug(&b, 1, 1, "https://ignored.example.org"));
 }
 
 /// The reply minus its CAST line — the note shown to the user beside the cast.
@@ -17395,4 +17449,29 @@ test "the chat list shows an account only its own chats, and the first confirmed
     defer std.testing.allocator.free(ledger);
     try std.testing.expect(std.mem.indexOf(u8, ledger, "c4\t") == null);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ledger, "\n")); // c1, c2, c3: one line each, no repeats
+
+    // Private mode needs no account: the unowned chat becomes this computer's, and no account's chat shows.
+    store.garrett_seen = true;
+    store.garrett_deployed = false;
+    store.mode.private = true;
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 1), store.conv_count);
+    try std.testing.expect(T.listed(store, "c4"));
+
+    // signed in as ann in private mode: hers and this computer's
+    store.garrett_deployed = true;
+    store.garrett_acct.known = true;
+    store.garrett_acct.email.set("ann@example.com");
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 3), store.conv_count);
+    try std.testing.expect(T.listed(store, "c1") and T.listed(store, "c4") and !T.listed(store, "c3"));
+
+    // back in hosted mode the private chat leaves the list, also when it is the open one, and ann cannot take it
+    @memcpy(store.conv_active[0..2], "c4");
+    store.conv_active_len = 2;
+    store.mode.private = false;
+    chat.refreshConvs(dd, true);
+    try std.testing.expectEqual(@as(usize, 2), store.conv_count);
+    try std.testing.expect(!T.listed(store, "c4") and T.there(io, "c4.jsonl"));
+    try std.testing.expectEqual(@as(u8, 0), store.conv_active_len);
 }

@@ -5871,7 +5871,7 @@ fn listDir(ctx: *ToolCtx, args_json: []const u8) []u8 {
     var env = ctx.environ.clone(gpa) catch return dupe(gpa, "oom");
     prepChildEnv(gpa, ctx.io, &env);
     defer env.deinit();
-    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY" }) |k| env.put(k, "") catch {};
+    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY", "NL_GATEWAY_KEY" }) |k| env.put(k, "") catch {};
     const py = deps.pythonBin(ctx.io, &env);
     const argv = [_][]const u8{ py, "-c", LIST_DIR_PY, full };
     // bounded.run: a minute for a listing of at most 300 entries; a python stuck on a dead mount used to hold the call
@@ -5910,7 +5910,7 @@ fn runTests(ctx: *ToolCtx, args_json: []const u8) []u8 {
     var env = ctx.environ.clone(gpa) catch return dupe(gpa, "oom");
     prepChildEnv(gpa, ctx.io, &env);
     defer env.deinit();
-    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY" }) |k| env.put(k, "") catch {};
+    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY", "NL_GATEWAY_KEY" }) |k| env.put(k, "") catch {};
     const py = deps.pythonBin(ctx.io, &env);
     const argv = [_][]const u8{ py, "-c", RUN_TESTS_PY };
     // bounded.run: its two 120 s runs, plus room. Python's own timeout is no bound on Windows when the suite left a
@@ -7361,7 +7361,7 @@ fn osintScan(ctx: *ToolCtx, args_json: []const u8) []u8 {
     var env = ctx.environ.clone(gpa) catch return dupe(gpa, "oom");
     prepChildEnv(gpa, ctx.io, &env);
     defer env.deinit();
-    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY" }) |k| env.put(k, "") catch {};
+    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY", "NL_GATEWAY_KEY" }) |k| env.put(k, "") catch {};
     const py = deps.pythonBin(ctx.io, &env);
     const argv = [_][]const u8{ py, "-c", OSINT_SCAN_PY, p.value.url };
     // bounded.run: one fetch (urllib's 18 s timeout is per socket read, so a server dripping bytes never trips it) and
@@ -7400,7 +7400,7 @@ fn deepCrawl(ctx: *ToolCtx, args_json: []const u8) []u8 {
     var env = ctx.environ.clone(gpa) catch return dupe(gpa, "oom");
     prepChildEnv(gpa, ctx.io, &env);
     defer env.deinit();
-    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY" }) |k| env.put(k, "") catch {};
+    inline for (.{ "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NL_BROKER_AUTH", "NL_LLM_KEY", "NL_GATEWAY_KEY" }) |k| env.put(k, "") catch {};
     const py = deps.pythonBin(ctx.io, &env);
     const argv = [_][]const u8{ py, "-c", DEEP_CRAWL_PY, p.value.url, ds, ps, same };
     // bounded.run: up to 120 pages at 16 s a fetch had no bound at all. 240 s keeps a swarm mind's call under the

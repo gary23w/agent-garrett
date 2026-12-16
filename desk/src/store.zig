@@ -6,6 +6,7 @@
 const std = @import("std");
 const scan = @import("scan.zig");
 const garrett_account = @import("garrett.zig"); // Account: the signed-in plan and allowances
+const inference = @import("inference.zig"); // hosted or private, the routing table, what it used
 const log = @import("log.zig");
 const term = @import("term.zig");
 
@@ -25,7 +26,7 @@ const SpinLock = struct {
 const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -924,7 +925,7 @@ pub const LlmModelRow = struct {
 /// One local day of activity (the 14-day bars). `day` = local epoch-day from the server.
 pub const LlmDay = struct { day: i64 = 0, tin: u64 = 0, tout: u64 = 0, calls: u64 = 0 };
 
-pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, toggle_dashboard, preview_dashboard, stop_cast, save_settings, save_key, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
+pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, toggle_dashboard, preview_dashboard, relist_convs, stop_cast, save_settings, save_key, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
 
 // ---- SUB-CHAT id convention (LOCAL TWIN of the server's chat/paths.zig branchParts/branchRoot — kept
 // verbatim so the two mappings can never drift). A sub-chat's conv id is "<parent>__s<N>" (N = 1..5):
@@ -1367,6 +1368,11 @@ pub const Store = struct {
     sentinel_run: garrett_account.SentinelRun = .{}, // the last "Protect this computer" press and its outcome
     local_sentinel: garrett_account.LocalSentinel = .{}, // the sentinel this app runs here, as last read (poller.refreshLocalSentinel)
     sentinel_watch: bool = false, // Settings raises it every frame it draws that sentinel; the poller reads and lowers it each tick
+    mode: inference.Mode = .{}, // hosted or private, as last read (poller.refreshMode)
+    routing: inference.Routing = .{}, // the hosted models by role, as last read (poller.refreshRouting)
+    history: inference.History = .{}, // hosted requests by day, for the account in garrett_acct (poller.refreshUsage)
+    sources: inference.Sources = .{}, // what could serve a model here; looked for when asked (poller.refreshSources)
+    sources_busy: bool = false, // a search was asked for and has not ended
     garrett_tools: usize = 0,
     garrett_seen: bool = false,
     garrett_deployed: bool = false,
@@ -1430,11 +1436,17 @@ pub const Store = struct {
         s.mu.unlock();
     }
 
+    /// Which list of chats whoever is at this desk now is shown (garrett.Owners.listId). Caller holds the lock.
+    pub fn chatList(s: *const Store) ?garrett_account.Owners.Key {
+        const viewer = garrett_account.Owners.viewer(s.garrett_seen, s.garrett_deployed and s.garrett_managed, &s.garrett_acct, null);
+        return garrett_account.Owners.listId(viewer, s.mode.private);
+    }
+
     /// The snapshot may outlive a poll that switched accounts. Caller holds the lock.
     pub fn dashboardVisible(s: *const Store) bool {
         const owner = s.dashboard_owner orelse return false;
-        const viewer = garrett_account.Owners.viewer(s.garrett_seen, s.garrett_deployed and s.garrett_managed, &s.garrett_acct, null);
-        return viewer == .account and std.mem.eql(u8, &owner, &viewer.account);
+        const now = s.chatList() orelse return false;
+        return std.mem.eql(u8, &owner, &now);
     }
 
     /// UI only. The engine always uses msgs for the active conversation.

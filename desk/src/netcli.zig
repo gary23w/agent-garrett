@@ -412,6 +412,30 @@ pub fn garrettAccount(io: Io, gpa: std.mem.Allocator, port: u16, token: []const 
     return httpReq(io, gpa, "GET", port, if (refresh) "/api/v1/garrett/account?refresh=1" else "/api/v1/garrett/account", token, null, 70);
 }
 
+/// GET or POST /api/v1/garrett/mode: hosted, or private mode. `body` null only reads it.
+pub fn garrettMode(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, body: ?[]const u8) ?Resp {
+    log.trace("netcli.garrettMode port={d} set={}", .{ port, body != null });
+    return httpReq(io, gpa, if (body == null) "GET" else "POST", port, "/api/v1/garrett/mode", token, body, 20);
+}
+
+/// GET or POST /api/v1/garrett/routing: which hosted model answers for each role. `body` null only reads it.
+pub fn garrettRouting(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, body: ?[]const u8) ?Resp {
+    log.trace("netcli.garrettRouting port={d} set={}", .{ port, body != null });
+    return httpReq(io, gpa, if (body == null) "GET" else "POST", port, "/api/v1/garrett/routing", token, body, 40);
+}
+
+/// GET /api/v1/garrett/usage: the account's hosted requests and tokens by day.
+pub fn garrettUsage(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, refresh: bool) ?Resp {
+    log.trace("netcli.garrettUsage port={d} refresh={}", .{ port, refresh });
+    return httpReq(io, gpa, "GET", port, if (refresh) "/api/v1/garrett/usage?refresh=1" else "/api/v1/garrett/usage", token, null, 70);
+}
+
+/// GET /api/v1/garrett/inference: the model endpoints found on the server's computer and in its settings.
+pub fn garrettSources(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8) ?Resp {
+    log.trace("netcli.garrettSources port={d}", .{port});
+    return httpReq(io, gpa, "GET", port, "/api/v1/garrett/inference", token, null, 40);
+}
+
 /// POST /api/v1/garrett/connection verifies and securely saves a dashboard-generated key.
 pub fn garrettConnect(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, key: []const u8) ?Resp {
     const body = std.json.Stringify.valueAlloc(gpa, .{ .api_key = key }, .{}) catch return null;

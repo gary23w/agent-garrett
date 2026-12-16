@@ -12,6 +12,7 @@ const scan = @import("scan.zig");
 const netcli = @import("netcli.zig");
 const webapp = @import("webapp.zig");
 const garrett_account = @import("garrett.zig"); // Account.parse
+const inference = @import("inference.zig"); // Mode, Routing, History and Sources .parse
 const log = @import("log.zig");
 
 const Store = store_mod.Store;
@@ -110,6 +111,7 @@ pub const Poller = struct {
     last_r2_s: i64 = 0, // R2 backup snapshot throttle (only while connected; the card's "backed up 2m ago")
     last_tun_s: i64 = 0, // Cloudflare Tunnel snapshot throttle (3s while a flip is in flight, else 15s)
     last_switches_s: i64 = 0, // the account's setup switches were last read (every 5 min, or on Refresh)
+    last_routing_s: i64 = 0, // the routing table and the usage history were last read (0 = next tick)
     last_gar_s: i64 = 0, // Security tools snapshot throttle (only while connected; 3s while a deploy is in flight, else 20s)
     last_ds_s: i64 = 0, // training-set capture poll throttle (fast while recording so counts climb live)
     last_fam_s: i64 = 0, // family view poll throttle (only while a chat is on screen and NL_FAMILY_VIEW is on)
@@ -221,6 +223,13 @@ pub const Poller = struct {
                 .garrett_account => self.refreshAccount(true),
                 .garrett_setting => self.doGarrettSetting(c.idStr(), c.textStr()),
                 .garrett_billing => self.doGarrettBilling(c.idStr(), c.textStr()),
+                .garrett_mode => self.doMode(std.mem.eql(u8, c.idStr(), "private")),
+                .garrett_routing => self.doRouting(c.idStr(), c.textStr()),
+                .garrett_usage => {
+                    self.refreshAccount(true);
+                    self.refreshUsage(true);
+                },
+                .garrett_sources => self.refreshSources(),
                 .garrett_sentinel => self.refreshSentinel(),
                 .garrett_sentinel_install => self.doSentinelInstall(c.idStr()),
                 .sentinel_local => self.refreshLocalSentinel(),
@@ -839,8 +848,15 @@ pub const Poller = struct {
                 const gar_every: i64 = if (gar_busy) 3 else 20;
                 if (now_s - self.last_gar_s >= gar_every) {
                     self.last_gar_s = now_s;
+                    self.refreshMode(); // before the sign-in state: the window is not locked in private mode
                     self.refreshGarrett();
                     self.refreshAccount(false);
+                }
+                // Both answers are kept by the server for a while too (garrett_model, garrett_account FRESH_S).
+                if (now_s - self.last_routing_s >= ROUTING_EVERY_S) {
+                    self.last_routing_s = now_s;
+                    self.refreshRouting();
+                    self.refreshUsage(false);
                 }
             }
         }
@@ -1201,6 +1217,121 @@ pub const Poller = struct {
         self.refreshGarrett();
     }
 
+    const ROUTING_EVERY_S = 60;
+
+    /// Hosted or private. An answer that could not be read keeps the last one: one dropped poll must not lock the
+    /// window, or show one mode while the server is in the other.
+    fn refreshMode(self: *Poller) void {
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettMode(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), null) orelse {
+            self.last_gar_s = 0; // on the next tick, not in 20 s: until it is read the window may be wrongly locked
+            return;
+        };
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status == 404) return self.keepMode(.{}); // a server from before private mode
+        if (resp.status == 200) self.keepMode(inference.Mode.parse(self.gpa, resp.body));
+    }
+
+    fn keepMode(self: *Poller, got: inference.Mode) void {
+        self.store.lock();
+        const changed = got.private != self.store.mode.private;
+        self.store.mode = got;
+        self.store.unlock();
+        if (!changed) return;
+        self.last_routing_s = 0;
+        self.store.pushChatCmd(store_mod.mkChatCmd(.relist_convs, "", "")); // another list of chats (garrett.Owners)
+        if (got.private) self.refreshSources();
+    }
+
+    /// Switch the mode. The server does it at once and remembers it; only its owner may, at that computer.
+    fn doMode(self: *Poller, private: bool) void {
+        const title = if (private) "Private mode" else "Agent Garrett";
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettMode(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), if (private) "{\"private\":true}" else "{\"private\":false}") orelse {
+            self.store.pushNotif(title, "the local server is not answering yet - try again in a moment", 2);
+            return;
+        };
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        const got = inference.Mode.parse(self.gpa, resp.body);
+        if (resp.status != 200 or !got.known) {
+            self.store.pushNotif(title, "The mode was not changed. Only the owner of this server can, at its own computer.", 2);
+            return;
+        }
+        self.keepMode(got);
+        self.last_gar_s = 0;
+        self.store.pushNotif(title, if (!got.saved)
+            "Switched, but the choice could not be saved, so the next start comes up in the old mode."
+        else if (private)
+            "Pick your model in Settings > Models."
+        else
+            "Your chats run on your account again.", if (got.saved) 1 else 2);
+    }
+
+    fn refreshRouting(self: *Poller) void {
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettRouting(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), null) orelse return;
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status == 200) self.keepRouting(inference.Routing.parse(self.gpa, resp.body));
+    }
+
+    fn keepRouting(self: *Poller, got: inference.Routing) void {
+        if (!got.read) return;
+        self.store.lock();
+        defer self.store.unlock();
+        self.store.routing = got;
+    }
+
+    /// `what` is "style" or a role, `value` the style or the model picked for it.
+    fn doRouting(self: *Poller, what: []const u8, value: []const u8) void {
+        var bb: [160]u8 = undefined;
+        const body = routingBody(&bb, what, value) orelse return;
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettRouting(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), body) orelse {
+            self.store.pushNotif("Model routing", "the local server is not answering yet - try again in a moment", 2);
+            return;
+        };
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status == 200) return self.keepRouting(inference.Routing.parse(self.gpa, resp.body));
+        var eb: [240]u8 = undefined;
+        const why = valueForKey(resp.body, "err", &eb);
+        self.store.pushNotif("Model routing", if (why.len > 0) why else "the change was refused", 2);
+    }
+
+    /// The account's requests by day. Cleared with the account (refreshAccount), so one sign-in never shows another's.
+    fn refreshUsage(self: *Poller, now: bool) void {
+        const signed_in = blk: {
+            self.store.lock();
+            defer self.store.unlock();
+            break :blk self.store.garrett_deployed and self.store.garrett_managed;
+        };
+        if (!signed_in) return;
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettUsage(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), now) orelse return;
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status != 200) return;
+        const got = inference.History.parse(self.gpa, resp.body);
+        self.store.lock();
+        defer self.store.unlock();
+        if (got.known or !self.store.history.known) self.store.history = got;
+    }
+
+    /// Look for models on the server's computer. It dials local ports, so only when asked or when private mode starts.
+    fn refreshSources(self: *Poller) void {
+        defer {
+            self.store.lock();
+            self.store.sources_busy = false;
+            self.store.unlock();
+        }
+        var tbuf: [128]u8 = undefined;
+        const resp = netcli.garrettSources(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf)) orelse return;
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status != 200) return;
+        const got = inference.Sources.parse(self.gpa, resp.body);
+        self.store.lock();
+        defer self.store.unlock();
+        if (got.read) self.store.sources = got;
+    }
+
     /// The signed-in account (plan, allowances, prices), read after every status poll while signed in.
     /// Signed out, the store's copy is cleared so nothing of the last account stays on screen.
     fn refreshAccount(self: *Poller, now: bool) void {
@@ -1213,6 +1344,7 @@ pub const Poller = struct {
             self.store.lock();
             defer self.store.unlock();
             self.store.garrett_acct = .{};
+            self.store.history = .{};
             self.store.garrett_sentinel = .{};
             self.store.sentinel_run.wipe();
             self.store.sentinel_run = .{};
@@ -1226,6 +1358,10 @@ pub const Poller = struct {
         const acct = garrett_account.Account.parse(self.gpa, resp.body);
         self.store.lock();
         defer self.store.unlock();
+        if (acct.known and !std.mem.eql(u8, acct.email.str(), self.store.garrett_acct.email.str())) {
+            self.store.history = .{}; // another account, or the first one read: its history and models are read next tick
+            self.last_routing_s = 0;
+        }
         // A read that failed keeps the last good account: one dropped poll must not lock the membership tabs.
         const switches = self.store.garrett_acct.set;
         if (acct.known or !self.store.garrett_acct.known) self.store.garrett_acct = acct;
@@ -2240,6 +2376,23 @@ fn famNoteTitle(buf: []u8, note: FamSeen.Note) []const u8 {
     const word: []const u8 = if (note.failed) "failed" else "finished";
     if (note.slot == 0) return std.fmt.bufPrint(buf, "Main chat {s}", .{word}) catch "Main chat";
     return std.fmt.bufPrint(buf, "Sub-chat s{d} {s}", .{ note.slot, word }) catch "Sub-chat";
+}
+
+/// The POST body of one routing change, or null for a value that is not a plain word: nothing here is escaped.
+fn routingBody(buf: []u8, what: []const u8, value: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, what, "style") and std.meta.stringToEnum(inference.Role, what) == null) return null;
+    if (value.len == 0) return null;
+    for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return null;
+    return std.fmt.bufPrint(buf, "{{\"{s}\":\"{s}\"}}", .{ what, value }) catch null;
+}
+
+test "a routing change names one style or one role, and nothing that would need escaping" {
+    var b: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"style\":\"economy\"}", routingBody(&b, "style", "economy").?);
+    try std.testing.expectEqualStrings("{\"prompting\":\"cyber-router-2\"}", routingBody(&b, "prompting", "cyber-router-2").?);
+    for ([_][2][]const u8{ .{ "api_key", "x" }, .{ "coding", "" }, .{ "coding", "a\",\"style\":\"x" }, .{ "style", "a b" } }) |bad| {
+        try std.testing.expect(routingBody(&b, bad[0], bad[1]) == null);
+    }
 }
 
 /// Copy the string value of a top-level `"key":"..."` from a flat JSON object into `buf` (unescaping only \/

@@ -22,6 +22,7 @@ const tools = @import("../tools.zig");
 const search_scope = @import("../search_scope.zig");
 const cf_oauth = @import("../../config/cf_oauth.zig"); // per-turn Cloudflare credentials for the cf_ tool family
 const garrett_model = @import("../../config/garrett_model.zig"); // the Agent Garrett relay: its window and output cap
+const garrett_routing = @import("../../config/garrett_routing.zig"); // which hosted model each role runs on
 const cftools = @import("../cftools.zig"); // and the belt entries those tools are advertised by
 const cf_garrett = @import("../../config/cf_garrett.zig"); // the user's own Agent Garrett: where it answers, the derived bearer
 const garrett = @import("../garrett.zig"); // and the two verbs that put it on a turn's belt
@@ -45,6 +46,7 @@ const loop_mod = @import("loop.zig"); // loop mode: /loop re-sends one prompt in
 const cync = @import("sync.zig");
 const toolperf = @import("toolperf.zig"); // per-machine tool latency/reliability learning (dynamic, emergent)
 const deploy_service = @import("../deploy/service.zig");
+const chat_service = @import("service.zig"); // private mode: which chats stay off the hosted models
 const HostClock = @import("host_clock").Snapshot;
 const sched = @import("../sched.zig"); // mutual import (sched spawns turns here); Zig resolves it lazily
 const metrics = @import("../metrics.zig"); // per-turn LLM usage lines behind the desk Dashboard
@@ -2926,7 +2928,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     defer turn_uid = 0;
     // The coding model's real window when the Workers AI catalog states one - see workingBudgetBytes. Through the Agent
     // Garrett relay the label names no model, so the service states the window, and the account's output cap with it.
-    const relay_limits: garrett_model.Limits = if (garrett_model.isRelay(trio.coding.base_url)) garrett_model.relayLimits(app, trio.coding.key) else .{};
+    const relay_limits: garrett_model.Limits = if (garrett_model.isRelay(trio.coding.base_url)) garrett_model.relayLimits(app, trio.coding.key, trio.coding.model) else .{};
     const win_hint: ?usize = if (relay_limits.context_window) |w| @as(usize, w) else if (cf_oauth.windowTokensFor(app, uid, trio.coding.model)) |w| @as(usize, w) else null;
     turn_win_hint = win_hint;
     defer turn_win_hint = null;
@@ -3129,8 +3131,10 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     defer if (cf_acct.len > 0) gpa.free(cf_acct);
     // CLEF MODE: on only for a turn that asked for it (or, when the turn did not choose, a server whose admin
     // turned it on: config/server_config.zig, seeded by NL_CLEF) AND whose user is logged in to Cloudflare, since
-    // the calls run on that login. Off, nothing below changes.
-    if (cf_tok.len > 0 and cf_acct.len > 0 and (clef_req orelse app.cfg.clef()))
+    // the calls run on that login. Off, nothing below changes. In private mode the chat goes only to the model its
+    // owner chose, so Cloudflare's decision model reads it when that model is Cloudflare's too.
+    const clef_may_read = !app.private() or std.mem.startsWith(u8, trio.coding.base_url, "https://api.cloudflare.com/");
+    if (cf_tok.len > 0 and cf_acct.len > 0 and clef_may_read and (clef_req orelse app.cfg.clef()))
         turn_clef = .{ .gpa = gpa, .io = app.io, .scratch = conv_dir, .api_root = app.cf_api_root, .account = cf_acct, .token = cf_tok };
     defer turn_clef = null;
     var gar_url: []const u8 = "";
@@ -7757,6 +7761,23 @@ pub const ModelTrio = struct {
     thinking: Provider = .{},
     prompting: Provider = .{},
 
+    /// The trio of a turn that runs on the account's hosted models, as its owner routed them (garrett_routing.zig);
+    /// null when this server does not run on them, and the caller builds the trio from the providers it was given.
+    /// Every turn the server starts asks here: a message, a scheduled run, a loop's tick.
+    pub fn hosted(app: *App, uid: u64, arena: std.mem.Allocator) ?ModelTrio {
+        const t = garrett_routing.trio(app, uid, arena) orelse return null;
+        const provider = struct {
+            fn of(r: garrett_model.Resolved) Provider {
+                return .{ .base_url = r.base, .key = r.key, .model = r.model };
+            }
+        }.of;
+        return .{
+            .coding = provider(t.coding),
+            .thinking = if (t.thinking) |r| provider(r) else .{},
+            .prompting = if (t.prompting) |r| provider(r) else .{},
+        };
+    }
+
     /// The provider a role should use, resolving an unset thinking/prompting back to the coding base.
     pub fn pick(self: ModelTrio, role: Role) Provider {
         return switch (role) {
@@ -11247,6 +11268,11 @@ fn openSubchatTool(app: *App, uid: u64, conv: []const u8, conv_dir: []const u8, 
         endTurn(app.io, bid);
         return orchErr(gpa, "the local model has no free concurrency for a parallel sub-chat turn — work the idea inline, or switch to a hosted model for parallel branches");
     }
+    chat_service.markRun(app, uid, bid, trio.coding.base_url) catch {
+        endTurn(app.io, bid);
+        if (llm.isLocal(trio.coding.base_url)) releaseLocal(app.io);
+        return orchErr(gpa, "open_subchat: the sub-chat could not be marked as private, so it was not opened");
+    };
     // A sub-chat runs on the DEFAULTS, exactly as this call site already does for loop and tool_client:
     // it works unattended on a branch nobody is watching, which is precisely where advanced reasoning
     // earns its cost. The parent's fast-mode choice was about the parent's own latency.
@@ -11480,6 +11506,7 @@ fn messageSubchatTool(app: *App, uid: u64, ctx: *tools.ToolCtx, conv: []const u8
     const bdir = std.fmt.allocPrint(gpa, "{s}{s}", .{ root, bid }) catch return emptyRes();
     defer gpa.free(bdir);
     std.Io.Dir.cwd().access(app.io, bdir, .{}) catch return orchErr(gpa, "message_subchat: there is no such sub-chat; open_subchat opens one");
+    if (chat_service.keptPrivate(app, uid, bid)) return orchErr(gpa, "message_subchat: that sub-chat was made in private mode, so it cannot run on Agent Garrett's hosted models; nothing was sent. The user can switch to private mode to continue it");
     // a dir with no first message is no conversation yet (POST /control makes one): nothing there to steer or ask, and
     // the record would name no epoch
     var teb: [family.EPOCH_LEN]u8 = undefined;
@@ -14387,7 +14414,7 @@ fn contextPlan(app: *App, uid: u64, trio: ModelTrio, tools_bytes: usize, win_hin
     const think = trio.pick(.thinking);
     const c = windowOf(trio.coding.base_url, trio.coding.model, win_hint);
     const s_hint: ?usize = if (garrett_model.isRelay(think.base_url))
-        (if (garrett_model.relayLimits(app, think.key).context_window) |w| @as(usize, w) else null)
+        (if (garrett_model.relayLimits(app, think.key, think.model).context_window) |w| @as(usize, w) else null)
     else if (cf_oauth.windowTokensFor(app, uid, think.model)) |w| @as(usize, w) else null;
     const s = windowOf(think.base_url, think.model, s_hint);
     return planCore(c.tokens, c.cap, tools_bytes, s.tokens, s.cap);

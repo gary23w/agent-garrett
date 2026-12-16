@@ -721,6 +721,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envir
     defer gpa.free(base_url);
     const key = resolveCfg(gpa, io, environ, run_dir, &.{ "NL_LLM_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY" }) orelse try gpa.dupe(u8, "");
     defer gpa.free(key);
+    const gateway_key = resolveCfg(gpa, io, environ, run_dir, &.{"NL_GATEWAY_KEY"}) orelse try gpa.dupe(u8, m.gateway_key); // a manifest from an older version holds it
+    defer gpa.free(gateway_key);
     // AGENT GARRETT: the pair the deploy wrote into keys.env when the swarm asked for it (deploy/service.zig),
     // read the way the model key is; a manifest that never asked reads nothing, whatever the file holds.
     const garrett_url = if (m.garrett) (resolveCfg(gpa, io, environ, run_dir, &.{"GARRETT_MCP_URL"}) orelse try gpa.dupe(u8, "")) else try gpa.dupe(u8, "");
@@ -971,7 +973,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envir
     if (w.publish_on) w.act("engine", 0, "publish", if (w.post_on) "telegraph: post" else "telegraph: grounded-only", if (w.post_on) "NEWS DESK on: each briefing is grounded in fetched sources, fair-reporting-screened, and (if it passes) posted to a public Telegraph page" else "NEWS DESK on (grounded, NOT posting): each briefing is grounded in fetched sources + screened + written to disk; Telegraph posting is OFF");
     w.gateway_model = if (m.gateway_model.len > 0) m.gateway_model else model;
     w.gw_base = if (m.gateway_base_url.len > 0) m.gateway_base_url else base_url;
-    w.gw_key = if (m.gateway_key.len > 0) m.gateway_key else if (m.gateway_base_url.len > 0) "gateway-local" else key;
+    w.gw_key = if (gateway_key.len > 0) gateway_key else if (m.gateway_base_url.len > 0) "gateway-local" else key;
     if (m.gateway_model.len > 0) {
         const gw_note = std.fmt.allocPrint(gpa, "mechanical engine calls (digest/retro/gap/flare/classify/screen) routed through the gateway model{s}{s}; the reasoning minds keep the main model", .{ if (m.gateway_base_url.len > 0) " @ " else "", if (m.gateway_base_url.len > 0) m.gateway_base_url else "" }) catch null;
         defer if (gw_note) |s| gpa.free(s);

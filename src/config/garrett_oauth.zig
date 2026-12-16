@@ -24,6 +24,7 @@ const cf_oauth = @import("cf_oauth.zig"); // the one curl transport, and the PKC
 const cf_garrett = @import("cf_garrett.zig");
 const garrett_account = @import("garrett_account.zig"); // its kept answer is dropped on sign-in and sign-out
 const garrett_seal = @import("garrett_seal.zig");
+const garrett_model = @import("garrett_model.zig");
 const App = http.App;
 
 /// The authorization server, as its metadata names it (/.well-known/oauth-authorization-server/oauth/desktop).
@@ -251,6 +252,7 @@ pub fn callback(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return page(res, false, "The sign-in could not be saved on this computer.");
     garrett_seal.forget(app.io);
     garrett_account.forget(app.io);
+    garrett_model.forgetModels(app.io, flow.uid); // which models may be named is this account's, asked again
     @import("cf_r2.zig").revoke(app.io, flow.uid);
     return page(res, true, "You can close this tab and return to the app.");
 }
@@ -338,6 +340,7 @@ pub fn forget(app: *App, uid: u64) void {
     app.vault.del(uid, PROVIDER);
     garrett_seal.forget(app.io);
     garrett_account.forget(app.io);
+    garrett_model.forgetModels(app.io, uid);
     @import("cf_r2.zig").revoke(app.io, uid);
 }
 
