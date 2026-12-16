@@ -265,6 +265,7 @@ const Ui = struct {
     msg_thumbs: [8]MsgThumb = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} }, // path-keyed transcript-image texture cache (FIFO)
     pane_drag: PaneDrag = .none, // which side-panel divider is being dragged (drag-to-resize)
     prefer_right_pane: bool = false, // last opened sidebar wins when both cannot fit
+    right_tab_picked: bool = false, // the user chose a right-pane tab: a starting task no longer switches it
     right_tab: RightTab = .activity, // right pane: Swarm activity | Memory (durable keys/logins/prefs)
     mem_scroll: f32 = 0, // scroll offset for the Memory tab list
     conv_scroll: f32 = 0, // scroll offset for the Chats list (left pane)
@@ -3131,8 +3132,9 @@ fn drawChat(store: *Store, body: t.Rect) void {
     defer t.setBlockClicks(false); // never let it leak into the next tab's frame
     if (left_open) drawChatLeft(store, left, if (dashboard_open) copies[0..copy_n] else convs[0..conv_n], if (dashboard_open) preview.idStr() else active[0..active_n], now_s, copy_n, dashboard_open);
     // A task starting is worth a look: the first one to appear surfaces the Tasks tab, unless a live cast is
-    // being watched in Activity. Never switched back by itself — the tab the user picks is theirs.
-    if (task_n > 0 and ui.tasks_seen == 0 and ui.right_tab == .activity and !cast_live) ui.right_tab = .tasks;
+    // being watched in Activity. Never after the user has picked a tab: a turn runs its tools one after another,
+    // so the count falls to zero between them and every next tool would look like the first.
+    if (tasksTabDue(task_n, ui.tasks_seen, ui.right_tab, ui.right_tab_picked, cast_live)) ui.right_tab = .tasks;
     ui.tasks_seen = task_n;
     // the RUNNING foreground task, for the status line's own "cancel"
     ui.run_task_len = 0;
@@ -8031,6 +8033,24 @@ fn drawChatTasks(store: *Store, r: t.Rect, tasks: []const store_mod.TaskRow) voi
     }
 }
 
+/// Whether a starting task brings the Tasks tab forward by itself.
+fn tasksTabDue(now: usize, seen: usize, shown: RightTab, picked: bool, cast_live: bool) bool {
+    return now > 0 and seen == 0 and shown == .activity and !picked and !cast_live;
+}
+
+test "a starting task never moves the right pane off a tab the user picked" {
+    try std.testing.expect(tasksTabDue(1, 0, .activity, false, false));
+    try std.testing.expect(!tasksTabDue(1, 0, .activity, true, false)); // the next tool of the same turn
+    try std.testing.expect(!tasksTabDue(1, 0, .memory, false, false));
+    try std.testing.expect(!tasksTabDue(1, 1, .activity, false, false));
+    try std.testing.expect(!tasksTabDue(1, 0, .activity, false, true));
+}
+
+fn pickRightTab(which: RightTab) void {
+    ui.right_tab = which;
+    ui.right_tab_picked = true;
+}
+
 fn drawChatRight(store: *Store, r: t.Rect, casts: []const store_mod.CastRow, tail: []const scan.Ev, plan: []const store_mod.PlanRow, tasks: []const store_mod.TaskRow) void {
     t.panelBordered(r, t.bg_dark, t.border);
     // collapse chevron + the "Activity | Tasks | Memory" tab strip (Tasks = programs running on this machine for a
@@ -8044,11 +8064,11 @@ fn drawChatRight(store: *Store, r: t.Rect, casts: []const store_mod.CastRow, tai
     var tw = [3]f32{ t.tabW(tl_act), t.tabW(tl_tasks), t.tabW(tl_mem) };
     t.fitTabs(&tw, 6, r.width - 8 - 36);
     var tx = r.x + 8;
-    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[0], .height = 24 }, tl_act, ui.right_tab == .activity)) ui.right_tab = .activity;
+    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[0], .height = 24 }, tl_act, ui.right_tab == .activity)) pickRightTab(.activity);
     tx += tw[0] + 6;
-    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[1], .height = 24 }, tl_tasks, ui.right_tab == .tasks)) ui.right_tab = .tasks;
+    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[1], .height = 24 }, tl_tasks, ui.right_tab == .tasks)) pickRightTab(.tasks);
     tx += tw[1] + 6;
-    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[2], .height = 24 }, tl_mem, ui.right_tab == .memory)) ui.right_tab = .memory;
+    if (t.tab(.{ .x = tx, .y = r.y + 7, .width = tw[2], .height = 24 }, tl_mem, ui.right_tab == .memory)) pickRightTab(.memory);
     // Everything under the tab strip stays inside the panel. Dragging the console taller, or the centre wider,
     // shrinks this pane, and a hint or a card past its edge drew over the console and kept its clicks there.
     // The Memory list and the hive console narrow this clip to their own viewports.
