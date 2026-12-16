@@ -172,6 +172,8 @@ if [ "$OS" = linux ]; then
       v1.1.59-linux-arm64) NATIVE_SHA=db5ec18c6a0b1e17728758083dd730a9aa0453465c685ab1abf0e10dc50d8383 ;;
       v1.1.60-linux-x86_64) NATIVE_SHA=11583825037ba9927976551e4e6b216de08432dd2946e18873c7e7b495773ee2 ;;
       v1.1.60-linux-arm64) NATIVE_SHA=4a842402abfb24bd73f1c99a6e48ddd363891a26294e5bde495b49b7be4bd1cd ;;
+      v1.1.61-linux-x86_64) NATIVE_SHA=7199da2520b6f9a51f3e04a091722224902ca10984c64fd3fddbe29093b4eda5 ;;
+      v1.1.61-linux-arm64) NATIVE_SHA=1a4d6b0fed3bbf26fd6be48069068e0086e6c869fb1d0082dbba82b827eb8e5e ;;
       *) die "This installer has no verified build for $TAG and $PLATFORM. See https://gary23w.github.io/agent-garrett/#linux" ;;
     esac
   fi

@@ -7,11 +7,11 @@
       platforms = {
         x86_64-linux = {
           cpu = "x86_64";
-          sha256 = "11583825037ba9927976551e4e6b216de08432dd2946e18873c7e7b495773ee2";
+          sha256 = "7199da2520b6f9a51f3e04a091722224902ca10984c64fd3fddbe29093b4eda5";
         };
         aarch64-linux = {
           cpu = "arm64";
-          sha256 = "4a842402abfb24bd73f1c99a6e48ddd363891a26294e5bde495b49b7be4bd1cd";
+          sha256 = "1a4d6b0fed3bbf26fd6be48069068e0086e6c869fb1d0082dbba82b827eb8e5e";
         };
       };
     in {
@@ -20,7 +20,7 @@
           pkgs = nixpkgs.legacyPackages.${system};
           payload = pkgs.stdenvNoCC.mkDerivation rec {
             pname = "agent-garrett";
-            version = "1.1.60";
+            version = "1.1.61";
             src = pkgs.fetchurl {
               url = "https://github.com/gary23w/agent-garrett/releases/download/v${version}/agent-garrett-${version}-linux-${source.cpu}.tar.gz";
               inherit (source) sha256;
