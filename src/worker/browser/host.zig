@@ -59,7 +59,7 @@ pub fn runDaemon(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
 }
 
 fn writeDiscovery(gpa: std.mem.Allocator, io: std.Io, path: []const u8, port: u16, token: []const u8) void {
-    const pid: u32 = if (builtin.os.tag == .windows) std.os.windows.GetCurrentProcessId() else @intCast(std.os.linux.getpid());
+    const pid: u32 = if (builtin.os.tag == .windows) std.os.windows.GetCurrentProcessId() else @intCast(std.c.getpid()); // libc, not os.linux: on a Mac that is a Linux call number, and the kernel kills the process
     const body = std.fmt.allocPrint(gpa, "{{\"port\":{d},\"token\":\"{s}\",\"pid\":{d}}}", .{ port, token, pid }) catch return;
     defer gpa.free(body);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = body }) catch {};

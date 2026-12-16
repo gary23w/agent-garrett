@@ -7442,8 +7442,9 @@ test "a declared check that hangs printing nothing is cut at its bound with ever
     // The measured failure's shape: the row's real work runs a level below the shell and nothing reaches the pipes
     // (ping's output goes to held.txt, which it holds open; the POSIX loop grows it). Only a natural end, ~30 s out,
     // writes end.txt. The old std.process.run waited that out on Windows; its 240 s silence timer would have too.
+    // On Windows taskkill can stop ping before cmd, and an unconditional '&' would then let cmd write end.txt anyway.
     const hang = if (builtin.os.tag == .windows)
-        "ping -n 30 127.0.0.1 >held.txt 2>&1 & echo natural>end.txt"
+        "ping -n 30 127.0.0.1 >held.txt 2>&1 && echo natural>end.txt"
     else
         "sh -c 'i=0; while [ $i -lt 300 ]; do echo x >> held.txt; i=$((i+1)); sleep 0.1; done'; echo natural > end.txt";
     w.checks_str = hang ++ "\necho second-row-ran";

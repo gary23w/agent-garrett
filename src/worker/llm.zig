@@ -2281,6 +2281,11 @@ test "runCurl hands curl its config over stdin, and a reply past the limit ends 
 /// files: it goes to curl's stdin once curl runs.
 var test_before_curl: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
+/// TEST SEAM: the flag streamAttempt puts before its end marker. A test names one no curl has, so curl exits while it
+/// reads its command line: after its config, before it dials, and without a byte on its stdout.
+const STAT_FLAG = "-w";
+var test_stat_flag: if (builtin.is_test) []const u8 else void = if (builtin.is_test) STAT_FLAG else {};
+
 /// POST a fully-formed request body to {base_url}/chat/completions. Returns the raw response JSON (caller
 /// frees) or an error message (ok=false). The key rides the config curl reads from its stdin (keyToCurl), never
 /// the argv and never a file. Scratch belongs to the call and is removed on return.
@@ -5510,7 +5515,7 @@ fn streamAttempt(
     defer av.deinit(gpa);
     av.appendSlice(gpa, &.{ "curl", "-sS", "-N", "--connect-timeout", "20", "--max-time", tt }) catch return null;
     if (!local) av.appendSlice(gpa, &.{ "--speed-limit", "1", "--speed-time", STREAM_IDLE_ABORT_S }) catch return null;
-    av.appendSlice(gpa, &.{ "-K", "-", "--data-binary", data_at, "-w", STREAM_STAT ++ "%{http_code}", url }) catch return null;
+    av.appendSlice(gpa, &.{ "-K", "-", "--data-binary", data_at, if (builtin.is_test) test_stat_flag else STAT_FLAG, STREAM_STAT ++ "%{http_code}", url }) catch return null;
     const argv: []const []const u8 = av.items;
 
     var sink = std.Io.Dir.cwd().createFile(io, outpath, .{ .truncate = true }) catch return null;
@@ -7995,35 +8000,12 @@ test "a streamed call whose curl exits before its transfer falls back at once, n
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
 
-    // At the seam the call has written its request body and its sink, and its curl has not started. With the body
-    // gone, `--data-binary @file` cannot open it: curl exits 26 without dialing and without a byte on stdout (curl
-    // 8.5, 8.17 and 8.21, measured 2026-09-17; ~40 ms from spawn to exit on Windows).
-    const DropBody = struct {
-        var io_: std.Io = undefined;
-        var dropped: u32 = 0;
-        fn run() void {
-            var dir = std.Io.Dir.cwd().openDir(io_, root, .{ .iterate = true }) catch return;
-            defer dir.close(io_);
-            var name: [128]u8 = undefined;
-            var len: usize = 0;
-            var it = dir.iterate();
-            while (it.next(io_) catch null) |ent| {
-                if (ent.kind != .file or !std.mem.startsWith(u8, ent.name, STREAM_BODY ++ "-") or !isCallBodyName(ent.name)) continue;
-                if (ent.name.len > name.len) continue;
-                @memcpy(name[0..ent.name.len], ent.name);
-                len = ent.name.len;
-            }
-            if (len == 0) return;
-            dir.deleteFile(io_, name[0..len]) catch return;
-            dropped += 1;
-        }
-    };
-    DropBody.io_ = io;
-    DropBody.dropped = 0;
-    test_before_curl = DropBody.run;
-    defer test_before_curl = null;
+    // An option no curl has: every version exits 2 on it without dialing and without a byte on stdout. (A missing
+    // request body will not do: curl 7.81, Ubuntu 22.04's, only warns about one and sends an empty POST.)
+    test_stat_flag = "--nl-veil-no-such-option";
+    defer test_stat_flag = STAT_FLAG;
 
-    // Every request gets the plain answer. The streamed curl has no body to send and never dials, so a request that
+    // Every request gets the plain answer. The streamed curl never dials, so a request that
     // arrives is the fallback's.
     var srv: fakehttp.Server = undefined;
     try srv.start(io, fakehttp.wire("{\"choices\":[{\"message\":{\"content\":\"fell back\"}}]}"));
@@ -8055,8 +8037,6 @@ test "a streamed call whose curl exits before its transfer falls back at once, n
     defer step.deinit(gpa);
     srv.stop(); // joins the serve thread; request() is only safe after it
 
-    // the call's own body went before its curl started, or no curl died here
-    try std.testing.expectEqual(@as(u32, 1), DropBody.dropped);
     // The call went on to complete(): exactly one request reached the stand-in, and it was the plain call's.
     if (srv.conns.load(.monotonic) != 1 or !std.mem.eql(u8, step.content, "fell back")) {
         std.debug.print("\nthe call returned \"{s}\" after {d} laps of its tail loop (cap {d}); {d} requests reached the stand-in\n", .{ step.content, probe.laps, LAP_CAP, srv.conns.load(.monotonic) });

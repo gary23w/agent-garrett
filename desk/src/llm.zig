@@ -234,10 +234,11 @@ pub fn sweepKeyCfgs(io: Io, gpa: std.mem.Allocator, dir_path: []const u8, now_ns
 const CURL = "curl";
 var test_curl: []const u8 = CURL;
 
-/// TEST ONLY: start() runs this right before it spawns curl, once the request body and the stream sink are on disk.
-/// A test can take the body away there, so curl fails at startup: exit 26, and nothing on its stdout, not even -w's
-/// end marker. A shipped build never reads it.
-var test_before_curl: ?*const fn () void = null;
+/// The flag start() puts before its end marker. TEST ONLY: under `zig build test` start() passes `test_stat_flag`
+/// instead, so a test can name one no curl has: curl then exits while it reads its command line, after its config,
+/// before it dials, and with nothing on its stdout, not even the end marker. A shipped build always passes STAT_FLAG.
+const STAT_FLAG = "-w";
+var test_stat_flag: []const u8 = STAT_FLAG;
 
 // MUST equal the engine's NATIVE_CTX (src/worker/llm.zig). In Ollama a different num_ctx is a different
 // runner: without parity every chat↔swarm alternation forces a full model reload (measured tens of
@@ -340,11 +341,10 @@ pub fn start(s: *Stream, io: Io, gpa: std.mem.Allocator, dir: []const u8, prov: 
         return false;
     };
     defer sink.close(io);
-    if (builtin.is_test) if (test_before_curl) |f| f();
 
     // -w appends STAT_MARK + the HTTP code after the transfer (000 on a failed connect) so poll() can see
     // curl exit; --connect-timeout bounds a black-hole endpoint even when nothing is listening slowly.
-    const argv: []const []const u8 = &.{ if (builtin.is_test) test_curl else CURL, "-sS", "-N", "--connect-timeout", "20", "--max-time", tt, "-K", "-", "--data-binary", data_at, "-w", STAT_MARK ++ "%{http_code}", url };
+    const argv: []const []const u8 = &.{ if (builtin.is_test) test_curl else CURL, "-sS", "-N", "--connect-timeout", "20", "--max-time", tt, "-K", "-", "--data-binary", data_at, if (builtin.is_test) test_stat_flag else STAT_FLAG, STAT_MARK ++ "%{http_code}", url };
     s.child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
@@ -1626,39 +1626,20 @@ test "the key sweep knows every config name older desk builds wrote, and its age
 // ---- a call whose curl dies ends when curl does ----
 //
 // Every transfer curl runs ends in -w's end marker, a failed one included (a refused connect leaves code 000). A curl
-// that fails before its transfer writes nothing at all: a request body it cannot open exits 26 with an empty stdout
-// (curl 8.5, 8.17 and 8.21, measured 2026-09-17). A curl killed from outside never writes the marker either. These
+// that fails before its transfer writes nothing at all: one that cannot read its command line exits 2 with an empty
+// stdout, whatever its version. (A missing request body is no such case everywhere: curl 7.81, Ubuntu 22.04's, only
+// warns about it and sends an empty POST.) A curl killed from outside never writes the marker either. These
 // tests drive the real curl child into both, against a stand-in on 127.0.0.1, and hand poll() a clock that never
 // moves past the call's start, so no ceiling can end the call.
 
 /// How a DeadCurl test's curl ends without writing its end marker.
 const DeadCurl = enum {
-    /// the call's request body is gone before its curl starts, so curl exits at startup without dialing
-    body_gone,
+    /// curl is given an option it does not have, so it exits at startup without dialing
+    bad_option,
     /// curl is killed while the endpoint has the call and is still working on it
     killed_waiting,
     /// curl is killed after part of the reply has streamed
     killed_streaming,
-};
-
-/// TEST ONLY. The `test_before_curl` hook of a DeadCurl.body_gone call: deletes the call's request body, and counts
-/// the deletes, so a test can show the body really went.
-const DropBody = struct {
-    var io_: Io = undefined;
-    var path_buf: [256]u8 = undefined;
-    var path: []const u8 = "";
-    var dropped: u32 = 0;
-
-    /// Aims the hook at the request body start() writes into `root`.
-    fn arm(io: Io, root: []const u8) !void {
-        io_ = io;
-        path = try std.fmt.bufPrint(&path_buf, "{s}/.chatreq.json", .{root});
-        dropped = 0;
-    }
-    fn run() void {
-        Io.Dir.cwd().deleteFile(io_, path) catch return;
-        dropped += 1;
-    }
 };
 
 /// TEST ONLY. Ends the call's curl the way something outside the desk would (an antivirus, the OOM killer, Task
@@ -1677,28 +1658,27 @@ fn killCurlOutside(s: *const Stream) void {
 fn expectDeadCurlCallEnds(gpa: std.mem.Allocator, io: Io, root: []const u8, how: DeadCurl) !void {
     const reply: []const u8 = switch (how) {
         // curl never dials: if it did after all, this clean answer comes back and the call does not fail
-        .body_gone => TEST_ANSWER,
+        .bad_option => TEST_ANSWER,
         .killed_waiting => "",
         // no Content-Length, so the body runs until the connection closes, and the stand-in holds it open
         .killed_streaming => "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n",
     };
     var sv: Standin = undefined;
-    try sv.start(io, reply, how != .body_gone);
+    try sv.start(io, reply, how != .bad_option);
     var sv_up = true;
     defer if (sv_up) sv.stop();
     var s: Stream = .{};
     defer s.deinit(gpa);
     defer abort(&s, io); // an expectation that fails below must not leave curl running
 
-    try DropBody.arm(io, root);
-    if (how == .body_gone) test_before_curl = DropBody.run;
-    defer test_before_curl = null;
+    if (how == .bad_option) test_stat_flag = "--nl-veil-no-such-option";
+    defer test_stat_flag = STAT_FLAG;
 
     var ub: [64]u8 = undefined;
     const base = try std.fmt.bufPrint(&ub, "http://127.0.0.1:{d}/v1", .{sv.port});
     try std.testing.expect(start(&s, io, gpa, root, .{ .base_url = base, .key = TEST_KEY, .model = "deadcurl-model" }, TEST_MSGS, 16, 0));
     switch (how) {
-        .body_gone => {},
+        .bad_option => {},
         .killed_waiting => {
             try sv.awaitSeen(1);
             killCurlOutside(&s);
@@ -1726,11 +1706,7 @@ fn expectDeadCurlCallEnds(gpa: std.mem.Allocator, io: Io, root: []const u8, how:
         return error.WrongEnding;
     }
     switch (how) {
-        .body_gone => {
-            // the call's own body went before its curl started, and curl never sent the call
-            try std.testing.expectEqual(@as(u32, 1), DropBody.dropped);
-            try std.testing.expectEqual(@as(u32, 0), sv.seen.load(.acquire));
-        },
+        .bad_option => try std.testing.expectEqual(@as(u32, 0), sv.seen.load(.acquire)), // curl never sent the call
         .killed_waiting => try std.testing.expectEqual(@as(u32, 1), sv.seen.load(.acquire)),
         .killed_streaming => {
             try std.testing.expectEqual(@as(u32, 1), sv.seen.load(.acquire));
@@ -1751,7 +1727,7 @@ test "a desk call whose curl dies without its end marker ends when curl does, no
 
     // Every case runs, so one red run shows each way curl can die.
     var red: u32 = 0;
-    for ([_]DeadCurl{ .body_gone, .killed_waiting, .killed_streaming }) |how| {
+    for ([_]DeadCurl{ .bad_option, .killed_waiting, .killed_streaming }) |how| {
         expectDeadCurlCallEnds(gpa, io, root, how) catch |e| {
             std.debug.print("\n[{t}] {t}\n", .{ how, e });
             red += 1;
