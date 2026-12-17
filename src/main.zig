@@ -85,7 +85,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.61";
+const VERSION = "1.1.62";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -657,6 +657,7 @@ pub fn main(init: std.process.Init) !void {
     sup.ledger = &ledger;
     sup.budget_auth = &auth;
     sup.budget_production = production;
+    sup.owner_only = true;
     const readopted = sup.reattach(paths.data);
     const retention_days: u32 = if (init.environ_map.get("NL_RETENTION_DAYS")) |v| (std.fmt.parseInt(u32, std.mem.trim(u8, v, " \r\n\t"), 10) catch 14) else 14;
     // BYOK rate limiter: optional per-provider requests/min cap. Unset/0 = unlimited (the 429 cooldown is always

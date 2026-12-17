@@ -3,7 +3,7 @@
 //! Chat turns, scheduled tasks and swarm workers all speak chat-completions to a base URL with a bearer.
 //! The hosted model takes the account's sign-in token, which lasts an hour and is replaced on renewal, so
 //! a token handed to a long run would stop working partway through. Instead every turn is pointed at
-//! this server's own relay (`PATH`) with a per-boot bearer, and the relay attaches the live sign-in token
+//! this server's own relay (`PATH`) with a per-user, per-boot bearer, and the relay attaches the live sign-in token
 //! to each request as it passes it on. The tools a turn calls still run on this computer; only the model
 //! request leaves it, and it goes to the Agent Garrett service, where it is metered against the account.
 //!
@@ -53,6 +53,18 @@ fn bootSecret(io: std.Io) []const u8 {
     return &secret;
 }
 
+const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+
+/// The secret half of `uid`'s bearer: this boot's secret keyed over the user, so a bearer is worth its own user and
+/// nobody else's.
+fn userSecret(io: std.Io, uid: u64) [2 * Hmac.mac_length]u8 {
+    var nb: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&nb, "{d}", .{uid}) catch unreachable; // a u64 is at most 20 digits
+    var mac: [Hmac.mac_length]u8 = undefined;
+    Hmac.create(&mac, name, bootSecret(io));
+    return std.fmt.bytesToHex(mac, .lower);
+}
+
 pub const Resolved = struct { base: []const u8, key: []const u8, model: []const u8 };
 
 /// Browser logins share only Desk's hosted model. Conversation ownership,
@@ -68,7 +80,7 @@ pub fn chatHost(app: *App) ?u64 {
 pub fn resolve(app: *App, uid: u64, arena: std.mem.Allocator) ?Resolved {
     if (!app.hosted() or app.serve_port == 0) return null;
     const base = std.fmt.allocPrint(arena, "http://127.0.0.1:{d}" ++ PATH ++ "/v1", .{app.serve_port}) catch return null;
-    const key = std.fmt.allocPrint(arena, KEY_PREFIX ++ "{d}-{s}", .{ uid, bootSecret(app.io) }) catch return null;
+    const key = std.fmt.allocPrint(arena, KEY_PREFIX ++ "{d}-{s}", .{ uid, &userSecret(app.io, uid) }) catch return null;
     return .{ .base = base, .key = key, .model = MODEL };
 }
 
@@ -77,14 +89,14 @@ pub fn isRelay(base_url: []const u8) bool {
     return std.mem.indexOf(u8, base_url, PATH) != null;
 }
 
-/// The user a relay bearer names, when it carries this boot's secret.
+/// The user a relay bearer names, when it carries that user's secret for this boot.
 fn callerOf(io: std.Io, bearer: []const u8) ?u64 {
     if (!std.mem.startsWith(u8, bearer, KEY_PREFIX)) return null;
     const rest = bearer[KEY_PREFIX.len..];
     const dash = std.mem.indexOfScalar(u8, rest, '-') orelse return null;
     const uid = std.fmt.parseInt(u64, rest[0..dash], 10) catch return null;
     const got = rest[dash + 1 ..];
-    const want = bootSecret(io);
+    const want = userSecret(io, uid);
     if (got.len != want.len) return null;
     var diff: u8 = 0;
     for (got, want) |g, w| diff |= g ^ w;
@@ -992,11 +1004,17 @@ test "browser chat uses the configured host for model access even when a member 
     try std.testing.expect(chatHost(&ta.app) == null);
 }
 
-test "a relay bearer names its user only with this boot's secret" {
+test "a relay bearer names its user only with that user's secret for this boot" {
     const io = std.testing.io;
     var buf: [80]u8 = undefined;
-    const good = try std.fmt.bufPrint(&buf, "gm7-{s}", .{bootSecret(io)});
+    const good = try std.fmt.bufPrint(&buf, "gm7-{s}", .{&userSecret(io, 7)});
     try std.testing.expectEqual(@as(?u64, 7), callerOf(io, good));
+    // the same secret under another user's number is nobody's bearer, and neither is the boot secret itself
+    for ([_][]const u8{ "gm8-", "gm1-", "gm77-" }) |other| {
+        const forged = try std.fmt.bufPrint(&buf, "{s}{s}", .{ other, &userSecret(io, 7) });
+        try std.testing.expectEqual(@as(?u64, null), callerOf(io, forged));
+    }
+    try std.testing.expectEqual(@as(?u64, null), callerOf(io, try std.fmt.bufPrint(&buf, "gm7-{s}", .{bootSecret(io)})));
     try std.testing.expectEqual(@as(?u64, null), callerOf(io, "gm7-00000000000000000000000000000000"));
     try std.testing.expectEqual(@as(?u64, null), callerOf(io, "gm7-"));
     try std.testing.expectEqual(@as(?u64, null), callerOf(io, "gmx-abc"));

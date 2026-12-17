@@ -138,6 +138,9 @@ pub const Supervisor = struct {
     ledger: ?*NeuronLedger = null,
     budget_auth: ?*Auth = null,
     budget_production: bool = false,
+    /// Only the server's owner may run swarms (http.App.mayStartSwarms), so one anybody else still has running, from a
+    /// build that let them start it, is stopped. The running server turns this on.
+    owner_only: bool = false,
     bg_stop: std.atomic.Value(bool) = .init(false),
     gc_data_dir: []const u8 = "",
     gc_days: u32 = 0,
@@ -969,7 +972,7 @@ pub const Supervisor = struct {
     }
 
     /// This runs on the maintenance thread even when no client polls the swarm list.
-    /// Banned/deleted owners are stopped in every mode; production also enforces
+    /// Banned/deleted owners, and with `owner_only` anyone but the server's owner, are stopped in every mode; production also enforces
     /// balances and pauses non-admin runs when a charge cannot be confirmed.
     pub fn enforceBudget(self: *Supervisor) void {
         const auth = self.budget_auth orelse return;
@@ -986,6 +989,11 @@ pub const Supervisor = struct {
             if (identity.banned) {
                 const paused = self.pauseUserSwarms(uid);
                 if (paused > 0) log.warn("paused {d} swarm(s) for banned uid {d}", .{ paused, uid });
+                continue;
+            }
+            if (self.owner_only and !identity.admin) {
+                const paused = self.pauseUserSwarms(uid);
+                if (paused > 0) log.warn("paused {d} swarm(s) for uid {d} — only the owner of this computer can run swarms", .{ paused, uid });
                 continue;
             }
             if (!self.budget_production or identity.admin) continue;
@@ -2414,6 +2422,25 @@ test "background maintenance stops an over-budget swarm without a list request" 
     // Account revocation is independent of production metering. Beta workers
     // must also stop when their owner is banned or deleted.
     sup.budget_production = false;
+
+    // So is the rule that only the server's owner runs swarms: one a member had running from before it is stopped, and
+    // without the rule it is left alone, as the owner's own always is.
+    const operator = auth.idForEmail("operator@example.test").?;
+    auth.setAdminEmail("operator@example.test");
+    for ([_]struct { uid: u64, rule: bool, state: State }{
+        .{ .uid = uid, .rule = false, .state = .running },
+        .{ .uid = operator, .rule = true, .state = .running },
+        .{ .uid = uid, .rule = true, .state = .stopped },
+    }) |c| {
+        sw.uid = c.uid;
+        sw.state = .running;
+        sup.owner_only = c.rule;
+        std.Io.Dir.cwd().deleteFile(io, root ++ "/STOP") catch {};
+        sup.enforceBudget();
+        try std.testing.expectEqual(c.state, sw.state);
+    }
+    sup.owner_only = false;
+
     try std.testing.expect(try auth.setBanned("metered@example.test", true));
     sw.state = .running;
     try std.Io.Dir.cwd().deleteFile(io, root ++ "/STOP");

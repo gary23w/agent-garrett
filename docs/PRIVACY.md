@@ -41,7 +41,7 @@ Start the app with `garrett --private`, or run `garrett mode private` while it i
 - The profile saves chat history, memory, files and logs as usual. Chats made in private mode show only in private mode. After you switch back, the app does not continue them, or task runs made in private mode, on Garrett's hosted AI.
 - A task runs on the model it was saved with. One made on the hosted models has none of your own: in private mode it uses this server's default model, if one is set, and otherwise stops with an error until you edit the task and give it a model. After you switch back, every task runs on Garrett's hosted AI, including tasks you made in private mode.
 - What the app remembers (saved facts, its knowledge store and what a task noted from its earlier runs) and your tasks are shared by both modes. Something remembered in private mode can be part of a later hosted prompt. A chat from your Garrett account that you continue in private mode stays in your account's list, so continuing it there sends the whole chat.
-- Other accounts on the same local server use the model its owner set. Only the owner can name another address or start swarms in private mode.
+- Other accounts on the same local server use the model its owner set. Only the owner can name another address. Only the owner can start swarms, in either mode.
 - The choice is kept for the next start. Switch back under **Settings > Models** or with `garrett mode hosted`. Only the owner of the local server can switch it, at that computer.
 
 ## Ask one hosted question

@@ -114,6 +114,12 @@ pub const App = struct {
     pub fn mayNameModels(app: *const App, u: User) bool {
         return !app.private() or app.auth.isAdmin(u);
     }
+
+    /// Whether `u` may start a swarm. Its minds run commands on this computer with full tools, whichever model they
+    /// talk to and whoever's plan pays, so in the Agent Garrett app only the computer's owner may.
+    pub fn mayStartSwarms(app: *const App, u: User) bool {
+        return !app.membership_gate or app.auth.isAdmin(u);
+    }
 };
 
 /// The consent this login asks for, ONE definition (main.zig's env fallback reads it too; the registered

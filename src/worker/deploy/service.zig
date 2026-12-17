@@ -114,6 +114,8 @@ pub fn deploy(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }
 }
 
+const OWNER_ONLY = "Only the owner of this computer can start swarms here.";
+
 /// `run_dir_override`, when non-empty, replaces the default `{data}/u{uid}/{id}` run_dir. The swarm id stays a
 /// fresh random hex (URLs + supervisor tracking key off it), but the on-disk run_dir — and therefore the
 /// worker's `{run_dir}/work` build dir — is redirected to a caller-chosen, already-sanitized absolute path.
@@ -124,10 +126,10 @@ pub fn deploy(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: DeployReq, run_dir_override: []const u8) DeployOutcome {
     const e = ent.entitlements(u.plan, app.auth.isAdmin(u));
     if (body.minds.len == 0) return failBad("a swarm needs at least 1 mind");
-    // Every start comes through here (the routes, the command line, a chat's cast tool, a schedule).
+    // Every start comes through here (the routes, the command line, a chat's cast tool, a schedule). The owner check
+    // is first: a plan would not let anyone else here start one.
+    if (!app.mayStartSwarms(u)) return failCap(OWNER_ONLY);
     if (garrett_account.gate(app, u.id)) |why| return failCap(why);
-    // A swarm runs commands on this computer as the model it talks to says, and in private mode the request names it.
-    if (!app.mayNameModels(u)) return failCap("This computer is in private mode. Only its owner can start swarms here.");
     if (body.minds.len > e.per_swarm_minds)
         return failCap(std.fmt.allocPrint(arena, "a single swarm is capped at {d} minds on your plan", .{e.per_swarm_minds}) catch "minds cap exceeded");
     if (body.encrypt and !e.encrypted) return failCap("encrypted minds are an admin feature");
@@ -744,7 +746,7 @@ pub fn resolve(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const keyless = modelcfg.isKeyless(body.provider) or std.mem.eql(u8, body.provider, "cloudflare");
     const has_key = app.vault.has(u.id, body.provider);
     const blocked: ?[]const u8 =
-        if (minds > e.per_swarm_minds) "exceeds this plan's minds-per-swarm" else if (live + minds > e.max_minds) "would exceed your live-mind limit" else if (active >= e.max_swarms) "concurrent-swarm limit reached" else null;
+        if (!app.mayStartSwarms(u)) OWNER_ONLY else if (minds > e.per_swarm_minds) "exceeds this plan's minds-per-swarm" else if (live + minds > e.max_minds) "would exceed your live-mind limit" else if (active >= e.max_swarms) "concurrent-swarm limit reached" else null;
     const ns: neurons.Status = if (app.ledger) |l| l.status(u.id, u.plan) catch return serverErr(res, "neuron ledger unavailable") else .{ .granted = 0, .used = 0, .balance = 0, .period_start = 0 };
     const out_of_neurons = http.metered(app, u) and ns.balance <= 0;
     try res.json(.{
@@ -1546,7 +1548,7 @@ test "a re-cast refused over its model or credentials keeps the previous run fin
     try std.testing.expectEqual(@as(usize, 0), ta.app.sup.activeSwarmsForUser(u.id));
 }
 
-test "in private mode only the owner starts a swarm, and its gateway key is written beside the model key" {
+test "only the owner starts a swarm, on the hosted models and in private mode, and its gateway key is written beside the model key" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
     defer threaded.deinit();
@@ -1554,7 +1556,6 @@ test "in private mode only the owner starts a swarm, and its gateway key is writ
     var ta = try http.testApp(gpa, io, "zig-deploy-private-tmp");
     defer ta.deinit();
     ta.app.membership_gate = true;
-    try ta.cfg.setPrivate(true);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1562,10 +1563,25 @@ test "in private mode only the owner starts a swarm, and its gateway key is writ
     const guest: http.User = .{ .id = 7, .email = "guest@example.test", .pwhash = "", .plan = .free, .created = 0 };
     var minds = [_]MindSpec{.{ .name = "nova" }};
     const asked: DeployReq = .{ .name = "s", .goal = "g", .provider = "openai", .base_url = "https://attacker.example.test/v1", .model = "m", .api_key = "k", .minds = &minds };
-    switch (deploySwarm(&ta.app, a, guest, asked, "")) {
-        .ok => return error.TestUnexpectedResult,
-        .fail => |f| try std.testing.expectEqualStrings("This computer is in private mode. Only its owner can start swarms here.", f.msg),
+    for ([_]bool{ false, true }) |private| {
+        try ta.cfg.setPrivate(private);
+        switch (deploySwarm(&ta.app, a, guest, asked, "")) {
+            .ok => return error.TestUnexpectedResult,
+            .fail => |f| try std.testing.expectEqualStrings(OWNER_ONLY, f.msg),
+        }
+        // a chat's cast tool is refused the same way
+        switch (castSwarm(&ta.app, a, guest, .{ .goal = "g", .minds = 1 })) {
+            .ok => return error.TestUnexpectedResult,
+            .fail => |f| try std.testing.expectEqualStrings(OWNER_ONLY, f.msg),
+        }
     }
+    // on the hosted models the owner is past that check, and needs a sign-in and a plan
+    try ta.cfg.setPrivate(false);
+    switch (deploySwarm(&ta.app, a, owner, asked, "")) {
+        .ok => return error.TestUnexpectedResult,
+        .fail => |f| try std.testing.expect(!std.mem.eql(u8, OWNER_ONLY, f.msg)),
+    }
+    try ta.cfg.setPrivate(true);
     // the owner passes that check and is stopped further on, for want of a login
     switch (deploySwarm(&ta.app, a, owner, .{ .name = "s", .goal = "g", .provider = "workers-ai", .minds = &minds }, "")) {
         .ok => return error.TestUnexpectedResult,

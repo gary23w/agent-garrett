@@ -23,7 +23,8 @@ Website and accounts: <https://agent.garrettstimpson.ca>
   account are available in the same chat.
 - **Dashboard chats.** Enable **Import recent web chats on this computer** in account settings to save read-only copies. Open **Dashboard chats** in the sidebar to read them without switching your active chat. Start and reply to dashboard chats on the [dashboard](https://agent.garrettstimpson.ca/chat). Importing stops at sign-out or restart. Existing copies remain.
 - **Tasks.** Give a prompt a schedule and the app runs it for you.
-- **Swarms.** Several agents working one goal together. Swarms need the Max plan.
+- **Swarms.** Several agents working one goal together. Swarms need the Max plan, and only
+  the owner of the computer can start them.
 - **Your account in Settings.** Plan, usage, purchased credits and account settings are read from your
   account and can be changed from the app. Buying credits and changing plan open your billing page in
   the browser.
@@ -43,8 +44,9 @@ desktop window on top of it.
 - **Hosted chat requires an active plan.** Without one, or with the allowance and credits used up, the chat
   stops and says so, and Settings shows where to buy credits or change plan.
 
-Models: `cyber-general-1` is the model every account uses. `cyber-advanced-2` is listed and is given
-by application.
+Models: `cyber-general-1` is the default. In **Settings > Models** you can choose the model for coding,
+thinking and prompting. `cyber-router-2` uses fewer credits. `cyber-advanced-2` is listed and is given by
+application.
 
 ## Install
 
