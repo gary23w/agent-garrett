@@ -29,6 +29,9 @@
     <keyword>nl-veil</keyword>
   </keywords>
   <releases>
+    <release version="1.1.62" date="2026-12-16">
+      <url>https://github.com/gary23w/agent-garrett/releases/tag/v1.1.62</url>
+    </release>
     <release version="1.1.61" date="2026-12-16">
       <url>https://github.com/gary23w/agent-garrett/releases/tag/v1.1.61</url>
     </release>
