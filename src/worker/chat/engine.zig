@@ -199,9 +199,9 @@ const CONTINUE_SEGMENT_MSG = "Continue this work from the CONTINUATION STATE abo
 /// wording states the mechanism and that the work is intact, which is true whether the reader is a person, the
 /// desk's idle re-prompt, or a scheduled driver.
 const TOKEN_CEILING_NOTE = "engine: the working context for this stretch was COMPACTED.";
-/// What the spend ceiling writes under NL_CONTEXT=net once the turn's allowance is spent. Nothing was compacted —
-/// every request is unfolded from the store — so it says what did happen, in the engine's voice, and where the
-/// work is.
+/// What the spend ceiling writes under NL_CONTEXT=net once mayRoll stops the turn. It heads the same row as the
+/// segment's 4tope carry (when there is one), so the next turn sees why the turn stopped and where the work stands
+/// in one engine row; only the newest engine row survives replay.
 const NET_CEILING_NOTE = "engine: this turn reached its spend ceiling and stopped. Everything it did is in this conversation's store and is laid out again from there on the next turn.";
 /// The least room the store's net gets in a request (NL_CONTEXT=net), however much the newest rounds take: enough
 /// for the asks, the failures and the nearest results of the work so far.
@@ -304,6 +304,28 @@ fn segmentCeiling(token_cap: u64, prefix_bytes: usize, span_bytes: usize, explic
     if (token_cap == 0 or explicit) return token_cap;
     const fullest_tokens: u64 = @intCast((prefix_bytes + span_bytes) / 3);
     return @max(token_cap, CEILING_MIN_INFERENCES * fullest_tokens);
+}
+
+/// Whether a turn that just crossed its spend ceiling rolls on into another segment, folded with Gary's 4tope.
+/// One rule for both context paths (net and fold). Every crossing folds the turn, so the ceiling is the fold's
+/// cadence; this decides only whether the turn goes on after it.
+///
+///   rolled      segments this turn has already rolled past the ceiling (0 at the first crossing)
+///   productive  segments so far, the one that just ended included, that wrote a file or made a new call
+///   metered     the turn's working model is the Agent Garrett relay (garrett_model.isRelay)
+///   base        NL_TURN_CONTINUE_MAX (default 3); 0 has always meant "never roll, settle for the human"
+///   hard_max    NL_TURN_CONTINUE_HARD_MAX (default 10)
+///
+/// THE SERVER PUNCHES THROUGH. A metered turn's every request is admitted and charged by the Agent Garrett service
+/// against the account's plan, credits and daily calls, and the service refuses the request that would overspend
+/// them (llm.ACCOUNT_STOP: the turn ends in the service's words; a scheduled run pauses). That is the spend limit
+/// for such a turn, so the harness keeps it working instead of stopping it at a local count. A turn on the owner's
+/// own key or a local model has no meter but this one, so it keeps the bound: base rolls plus one per productive
+/// segment, never past hard_max. Stop and the loop guard end either kind; the caller checks both.
+fn mayRoll(rolled: u32, productive: u32, metered: bool, base: u32, hard_max: u32) bool {
+    if (base == 0) return false;
+    if (metered) return true;
+    return rolled < @min(base + productive, hard_max);
 }
 
 /// What a turn has SPENT, in input tokens weighted the way providers bill them: uncached tokens in full, cached
@@ -3384,7 +3406,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             familyMapKeep(gpa, &map_core, &map_walk, def);
         };
     }
-    if (net_on) emitKV(app, conv_dir, "trace", "text", "context: every request is unfolded from the conversation's store (Gary's 4tope); nothing is folded or carried (NL_CONTEXT=fold restores the fold)");
+    if (net_on) emitKV(app, conv_dir, "trace", "text", "context: every request is unfolded from the conversation's store (Gary's 4tope); at the spend ceiling the turn folds its span with the same net and rolls on (NL_CONTEXT=fold restores the fold-and-carry path)");
     conv_buf.appendSlice(gpa, "{\"role\":\"system\",\"content\":") catch return;
     // Tier-paired with the belt: the compact belt gets the compact prompt. One decides WHAT is advertised, the
     // other WHAT is taught — a small model must never be taught a verb its belt doesn't advertise (the
@@ -4071,11 +4093,14 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     else
         TURN_CONTINUE_MAX_DEFAULT;
     var continues: u32 = 0;
-    // Continue allowance EARNED by segments that produced something, and the marks the next boundary compares
-    // against to decide that. Files written and distinct network calls are the two signals that survive a
-    // segment reset — both are turn-scoped ledgers, so a segment that only re-read its own context moves
+    // What the segments of this turn PRODUCED, for mayRoll: how many wrote something, and the marks the next
+    // boundary compares against to decide that. Files written and distinct network calls are the two signals that
+    // survive a segment reset — both are turn-scoped ledgers, so a segment that only re-read its own context moves
     // neither and earns nothing.
-    var earned: u32 = 0;
+    var productive: u32 = 0;
+    // The working model is the Agent Garrett relay: the service meters every request, so the server's refusal, not
+    // the local roll count, ends the turn (mayRoll).
+    const metered = garrett_model.isRelay(trio.coding.base_url);
     var seg_files: usize = 0;
     var seg_calls: usize = 0;
     const continue_hard_max: u32 = if (ctx.environ.get("NL_TURN_CONTINUE_HARD_MAX")) |v|
@@ -4406,37 +4431,12 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 // asked to stop SPENDING; buying them another 90-second inference is the opposite of that, and
                 // the stopRequestedSince re-check covers a Stop that landed in the microseconds since the cut
                 // (llm.complete blocks and has no abort hook, unlike the streamed turn call).
-                // NO CARRY (NL_CONTEXT=net): every request is unfolded from the store, so the context did not grow
-                // and there is nothing to distil, drop or re-seed. The spend ceiling is what the design keeps it as —
-                // a runaway backstop: the turn goes on under the same earned allowance, and settles with a plain
-                // engine note once that is spent. The loop guard keeps its own path below (repetition is not cured by
-                // more of the same).
-                if (net_on and inner.engine_note.len > 0 and !std.mem.eql(u8, inner.engine_note, LOOP_STOP_NOTE)) {
-                    const seg_progress = file_ledger.files.items.len > seg_files or call_ledger.items.len > seg_calls;
-                    if (seg_progress and max_continues + earned < continue_hard_max) earned += 1;
-                    seg_files = file_ledger.files.items.len;
-                    seg_calls = call_ledger.items.len;
-                    const allowance: u32 = if (max_continues == 0) 0 else @min(max_continues + earned, continue_hard_max);
-                    if (continues < allowance and !stopRequestedSince(app, conv_dir, steer_cursor)) {
-                        if (token_cap != 0) token_ceiling = spendOf(llm.tokensSnapshot()) + token_cap;
-                        max_steps = @max(max_steps, drive + 1 + LOOP_MAX_STEPS);
-                        continues += 1;
-                        var sb3: [192]u8 = undefined;
-                        emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb3, "spend ceiling reached — continuing (pass {d}/{d}); nothing is carried, every request is unfolded from the store", .{ continues, allowance }) catch "spend ceiling reached — continuing");
-                        gpa.free(inner.content);
-                        gpa.free(inner.engine_note);
-                        continue :outer;
-                    }
-                    appendMsg(app, conv_dir, "system", NET_CEILING_NOTE, "engine", nowSecs(app.io));
-                    emitEngineNote(app, conv_dir, NET_CEILING_NOTE);
-                    // the spend ceiling's continues are used up for this turn; an armed loop goes on in a new one
-                    if (may_handoff and !stopRequestedSince(app, conv_dir, steer_cursor))
-                        _ = autoLoopHandoff(app, uid, conv, conv_dir, goal_text, user_text, BUDGET_RESUME_STEP, loop_mod.MIN_S, handoff_tier, .budget, trio, fast);
-                    gpa.free(inner.content);
-                    gpa.free(inner.engine_note);
-                    finishTurn(app, conv_dir, usage_t0);
-                    return;
-                }
+                // NL_CONTEXT=net TAKES THIS PATH TOO. Every request of the turn is already unfolded from the store, but
+                // the spend ceiling used to end a net turn with nothing carried once its allowance was spent — and a
+                // scheduled run opens a fresh conv_dir, so "laid out again from the store" reached no next run at all.
+                // So the ceiling folds the segment with Gary's 4tope here as well: the carry is the net's own unfolding
+                // of the span (no model call; net mode never falls back to one), banked under the work's memory scope,
+                // and the turn rolls on from it for as long as mayRoll allows.
                 if (inner.engine_note.len > 0) {
                     var handoff: []u8 = &[_]u8{};
                     defer if (handoff.len > 0) gpa.free(handoff);
@@ -4477,7 +4477,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                                 } else |_| {}
                             }
                         }
-                        if (handoff.len == 0) handoff = turnHandoff(app, llm_dir, think.base_url, think.key, think.model, search_intent, ground.items, conv_buf.items, assembled_len, hcap) orelse &[_]u8{};
+                        // Net mode spends no model call on a carry: the store already lays the turn out, so a span the
+                        // net finds nothing in rolls on without one (below) instead of paying for a written state.
+                        if (handoff.len == 0 and !net_on) handoff = turnHandoff(app, llm_dir, think.base_url, think.key, think.model, search_intent, ground.items, conv_buf.items, assembled_len, hcap) orelse &[_]u8{};
                         // AND DURABLY, under the conversation's own memory scope. The fused row above serves
                         // the next turn of THIS transcript, which is enough right up until the next unit of
                         // work reads a different one — and a scheduled run always does, because sched hands
@@ -4502,12 +4504,31 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                         hf.appendSlice(gpa, std.fmt.bufPrint(&fb2, "FACTS LEDGER: {s} in the workdir holds {d} lines of concrete values already established (ids, amounts, tokens, statuses). read_file it BEFORE re-querying anything.\n", .{ FACTS_LEDGER_NAME, fl }) catch "") catch {};
                         hf.appendSlice(gpa, handoff) catch {};
                     }
-                    const row = handoffRow(gpa, inner.engine_note, if (fl > 0) hf.items else handoff, hcap, &hrow);
+                    const ceiling_cut = !std.mem.eql(u8, inner.engine_note, LOOP_STOP_NOTE);
+                    // Did the segment that just ended actually produce anything? Written files and
+                    // never-before-made calls are progress; burning the ceiling re-reading what it already had
+                    // is not. mayRoll weighs it.
+                    const seg_progress = file_ledger.files.items.len > seg_files or
+                        call_ledger.items.len > seg_calls;
+                    if (seg_progress) productive += 1;
+                    seg_files = file_ledger.files.items.len;
+                    seg_calls = call_ledger.items.len;
+                    // DECIDED BEFORE THE ROW IS WRITTEN: only the newest engine row survives replay, so a net turn
+                    // that settles must say so in the same row that carries its 4tope net, not in a second row that
+                    // would push the carry out of the next turn's view. A net turn with no carry rolls on the store
+                    // alone (it lays the work out every request), which the fold path cannot do.
+                    const will_roll = ceiling_cut and (handoff.len > 0 or net_on) and
+                        mayRoll(continues, productive, metered, max_continues, continue_hard_max) and
+                        !stopRequestedSince(app, conv_dir, steer_cursor);
+                    const row_note: []const u8 = if (net_on and ceiling_cut and !will_roll) NET_CEILING_NOTE else inner.engine_note;
+                    const row = handoffRow(gpa, row_note, if (fl > 0) hf.items else handoff, hcap, &hrow);
                     // Best-effort, like every summary in this file: a Stop, an empty span, a refused, degenerate
-                    // or markup completion, or any OOM leaves `row` bound to inner.engine_note and these two
-                    // lines commit exactly the row they commit today.
-                    appendMsg(app, conv_dir, "system", row, "engine", nowSecs(app.io));
-                    emitEngineNote(app, conv_dir, row);
+                    // or markup completion, or any OOM leaves `row` bound to the note and these two lines commit
+                    // just the note. A net roll with nothing carried commits nothing: there is no fold to show.
+                    if (!(net_on and will_roll and handoff.len == 0)) {
+                        appendMsg(app, conv_dir, "system", row, "engine", nowSecs(app.io));
+                        emitEngineNote(app, conv_dir, row);
+                    }
 
                     // ROLL ON. The spend ceiling settles a SEGMENT, not the conversation: with budget left it
                     // re-grounds the turn on what it just established and keeps working, instead of parking a
@@ -4524,49 +4545,40 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                     // calls returning the same results — and handing that a fresh context to repeat itself in
                     // is the one response guaranteed not to help. It still settles for the human, as today.
                     //
-                    // A failed distillation does NOT roll (handoff.len == 0): rolling on with nothing to
-                    // re-ground from is just the restart-from-scratch this whole change exists to stop, only
-                    // now without a human in the loop to notice it happening.
-                    const ceiling_cut = !std.mem.eql(u8, inner.engine_note, LOOP_STOP_NOTE);
-                    // Did the segment that just ended actually produce anything? Written files and
-                    // never-before-made calls are progress; burning the ceiling re-reading what it already had
-                    // is not. Only the former extends the allowance.
-                    const seg_progress = file_ledger.files.items.len > seg_files or
-                        call_ledger.items.len > seg_calls;
-                    if (seg_progress and max_continues + earned < continue_hard_max) earned += 1;
-                    seg_files = file_ledger.files.items.len;
-                    seg_calls = call_ledger.items.len;
-                    // 0 still restores the old settle-and-wait behaviour exactly, earned or not.
-                    const allowance: u32 = if (max_continues == 0) 0 else @min(max_continues + earned, continue_hard_max);
-                    if (ceiling_cut and continues < allowance and handoff.len > 0 and
-                        !stopRequestedSince(app, conv_dir, steer_cursor))
-                    roll: {
-                        // Built COMPLETE in scratch first, and only then spliced. Every failure here breaks
-                        // :roll and falls into the settle-and-return below — today's exact behaviour — so a
-                        // half-written re-seed can never be dispatched, and `inner` is freed on one path only.
-                        var seed: std.ArrayListUnmanaged(u8) = .empty;
-                        defer seed.deinit(gpa);
-                        // The state as a SYSTEM turn (an engine record, never the model's own voice — the
-                        // LOOP_STOP_NOTE rule), then one user turn telling it to carry on from there. The
-                        // same shape the next turn would have been handed, minus the wait for a human.
-                        seed.appendSlice(gpa, ",{\"role\":\"system\",\"content\":") catch break :roll;
-                        http.jstr(gpa, &seed, row) catch break :roll;
-                        seed.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch break :roll;
-                        http.jstr(gpa, &seed, CONTINUE_SEGMENT_MSG) catch break :roll;
-                        seed.appendSlice(gpa, "}") catch break :roll;
-                        // Drop the span that tripped the ceiling. The seed is orders of magnitude smaller than
-                        // what was just dropped, so the append reuses retained capacity rather than growing.
-                        if (store) |*s| s.capture(conv_buf.items); // the store keeps what the roll drops
-                        conv_buf.shrinkRetainingCapacity(cutEdge(app, conv_dir, conv_buf.items, assembled_len));
-                        conv_buf.appendSlice(gpa, seed.items) catch break :roll;
-                        if (store) |*s| s.resync(conv_buf.items); // the re-seed is the engine's, not the work's
+                    // A failed distillation does NOT roll on the fold path (handoff.len == 0): rolling on with
+                    // nothing to re-ground from is just the restart-from-scratch this whole change exists to stop,
+                    // only now without a human in the loop to notice it happening. Net mode rolls anyway, because
+                    // its store re-grounds every request.
+                    if (will_roll) roll: {
+                        // THE 4TOPE FOLD, when there is a carry: built COMPLETE in scratch first, and only then
+                        // spliced. Every failure here breaks :roll and falls into the settle-and-return below, so
+                        // a half-written re-seed can never be dispatched, and `inner` is freed on one path only.
+                        if (handoff.len > 0) {
+                            var seed: std.ArrayListUnmanaged(u8) = .empty;
+                            defer seed.deinit(gpa);
+                            // The state as a SYSTEM turn (an engine record, never the model's own voice — the
+                            // LOOP_STOP_NOTE rule), then one user turn telling it to carry on from there. The
+                            // same shape the next turn would have been handed, minus the wait for a human.
+                            seed.appendSlice(gpa, ",{\"role\":\"system\",\"content\":") catch break :roll;
+                            http.jstr(gpa, &seed, row) catch break :roll;
+                            seed.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch break :roll;
+                            http.jstr(gpa, &seed, CONTINUE_SEGMENT_MSG) catch break :roll;
+                            seed.appendSlice(gpa, "}") catch break :roll;
+                            // Drop the span that tripped the ceiling. The seed is orders of magnitude smaller than
+                            // what was just dropped, so the append reuses retained capacity rather than growing.
+                            if (store) |*s| s.capture(conv_buf.items); // the store keeps what the roll drops
+                            conv_buf.shrinkRetainingCapacity(cutEdge(app, conv_dir, conv_buf.items, assembled_len));
+                            conv_buf.appendSlice(gpa, seed.items) catch break :roll;
+                            if (store) |*s| s.resync(conv_buf.items); // the re-seed is the engine's, not the work's
+                        }
                         // A fresh allowance for the fresh context, and room in the drive loop to spend it —
                         // a plain turn's DRIVE_MAX of 6 would otherwise end the roll before the budget does.
                         if (token_cap != 0) token_ceiling = spendOf(llm.tokensSnapshot()) + token_cap;
                         max_steps = @max(max_steps, drive + 1 + LOOP_MAX_STEPS);
                         continues += 1;
-                        var sb2: [192]u8 = undefined;
-                        emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb2, "context compacted — carrying forward what is established and continuing (pass {d}/{d})", .{ continues, allowance }) catch "continuing from the compacted state");
+                        var sb2: [200]u8 = undefined;
+                        const how: []const u8 = if (handoff.len > 0) "context folded with Gary's 4tope — carrying the net forward and continuing" else "spend ceiling reached — continuing from the store";
+                        emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb2, "{s} (pass {d}, {d} productive)", .{ how, continues, productive }) catch how);
                         gpa.free(inner.content);
                         gpa.free(inner.engine_note);
                         continue :outer;
@@ -4574,8 +4586,11 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                     // THE NET OUTLIVES THE TURN: a settle (no roll) banks this carry to {conv}/net.jsonl as well,
                     // where later turns' assembleHistory projects it once the engine row has scrolled out of the
                     // recency window (netRecordAppend / injectNets; while the row is in the window it is replayed
-                    // verbatim and the record is skipped).
-                    if (ceiling_cut and handoff.len > 0) netRecordAppend(app, conv_dir, "cut", user_text, handoff);
+                    // verbatim and the record is skipped). Net mode's store already holds the work.
+                    if (ceiling_cut and handoff.len > 0 and !net_on) netRecordAppend(app, conv_dir, "cut", user_text, handoff);
+                    // the spend ceiling's rolls are spent for this turn; an armed loop goes on in a new one
+                    if (net_on and ceiling_cut and may_handoff and !stopRequestedSince(app, conv_dir, steer_cursor))
+                        _ = autoLoopHandoff(app, uid, conv, conv_dir, goal_text, user_text, BUDGET_RESUME_STEP, loop_mod.MIN_S, handoff_tier, .budget, trio, fast);
                 }
                 gpa.free(inner.content);
                 gpa.free(inner.engine_note);
@@ -18321,6 +18336,28 @@ test "rolling past the spend ceiling stays bounded, and hands the next segment a
     try std.testing.expect(std.mem.indexOf(u8, row, "NEXT: write notes.md.") != null);
     // ...and the row is what a LATER pass finds its EARLIER lines in (net.zig earlierLines matches this mark)
     try std.testing.expect(std.mem.indexOf(u8, HANDOFF_HEADER, dag.CARRY_MARK) != null);
+}
+
+test "a turn the Agent Garrett service meters rolls past every local count; an unmetered one keeps the bound" {
+    const base = TURN_CONTINUE_MAX_DEFAULT;
+    const hard = TURN_CONTINUE_HARD_MAX_DEFAULT;
+    // Metered (the relay): the service refuses the request that would overspend the account, so the harness keeps
+    // the turn working long past where an unmetered turn settles, productive or not.
+    try std.testing.expect(mayRoll(0, 0, true, base, hard));
+    try std.testing.expect(mayRoll(hard, 0, true, base, hard));
+    try std.testing.expect(mayRoll(1000, 0, true, base, hard));
+    // Unmetered (the owner's own key, a local model): exactly the old bound. A spinning turn settles at base...
+    try std.testing.expect(mayRoll(base - 1, 0, false, base, hard));
+    try std.testing.expect(!mayRoll(base, 0, false, base, hard));
+    // ...a productive one earns a roll per productive segment, never past the hard max.
+    try std.testing.expect(mayRoll(base, 1, false, base, hard));
+    try std.testing.expect(!mayRoll(hard, 1000, false, base, hard));
+    // NL_TURN_CONTINUE_MAX=0 is still "never roll, settle for the human", metered or not.
+    try std.testing.expect(!mayRoll(0, 0, true, 0, hard));
+    try std.testing.expect(!mayRoll(0, 5, false, 0, hard));
+    // The relay is what makes a turn metered; a provider's own URL is not.
+    try std.testing.expect(garrett_model.isRelay("http://127.0.0.1:8787/api/v1/garrett/model/v1"));
+    try std.testing.expect(!garrett_model.isRelay("https://api.openai.com/v1"));
 }
 
 test "the spend ceiling is a dozen of the FULLEST prompt a turn may send, with cached tokens at a quarter" {
