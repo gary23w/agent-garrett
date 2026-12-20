@@ -16,7 +16,7 @@ mkdir -p "$profile"
 echo saved > "$profile/preserved"
 export NL_PORT=18764 NL_TUNNEL=0
 snap run agent-garrett --build-version > "$RUNNER_TEMP/build-version"
-grep -qx 1.1.63 "$RUNNER_TEMP/build-version"
+grep -qx 1.1.64 "$RUNNER_TEMP/build-version"
 snap run agent-garrett --server-only &
 app=$!
 trap 'kill "$app" 2>/dev/null || true' EXIT
@@ -25,7 +25,7 @@ for _ in {1..45}; do
   kill -0 "$app"
   sleep 1
 done
-curl -fsS http://127.0.0.1:18764/api/v1/health | python3 -c 'import json,sys; h=json.load(sys.stdin);assert h.get("ok") and h.get("version")=="1.1.63"'
+curl -fsS http://127.0.0.1:18764/api/v1/health | python3 -c 'import json,sys; h=json.load(sys.stdin);assert h.get("ok") and h.get("version")=="1.1.64"'
 test -s "$profile/auth.sqlite"
 grep -qx saved "$profile/preserved"
 kill "$app"
