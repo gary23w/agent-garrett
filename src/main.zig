@@ -2172,7 +2172,7 @@ const PUBLIC_ROUTES = [_]struct { path: []const u8, why: []const u8 }{
     .{ .path = "/api/v1/oauth/garrett/callback", .why = "Agent Garrett redirects the browser here; the state ties it to a sign-in this server started" },
     .{ .path = "/api/v1/garrett/model/v1/chat/completions", .why = "this server's own turns and swarm workers call it with a per-boot bearer that names the user; it answers nothing without that bearer" },
     .{ .path = "/api/v1/browser/ext/hello", .why = "the extension's discovery probe: it must answer before any credential exists. Reports the app name and protocol version, nothing else" },
-    .{ .path = "/api/v1/browser/ext/pair", .why = "mints the extension's relay token; gated on the SOCKET being loopback instead of on a session, because the browser offering itself has no account" },
+    .{ .path = "/api/v1/browser/ext/pair", .why = "mints the extension's relay token; gated on the SOCKET being loopback and the request carrying a browser extension's Origin instead of on a session, because the browser offering itself has no account" },
 };
 
 /// `ext` is the browser extension's own credential (the loopback-issued relay token, checked by

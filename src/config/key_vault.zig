@@ -7,6 +7,84 @@ const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const NL = Aes256Gcm.nonce_length;
 const TL = Aes256Gcm.tag_length;
 
+/// Windows user-scoped data protection (DPAPI), the same calls desk/src/secrets.zig makes for the desktop's keys.
+/// Referenced only behind a comptime Windows check, so other targets never see these declarations.
+const dpapi = struct {
+    const DATA_BLOB = extern struct { cbData: u32, pbData: ?[*]u8 };
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    extern "crypt32" fn CryptProtectData(input: *const DATA_BLOB, description: ?[*:0]const u16, entropy: ?*const DATA_BLOB, reserved: ?*anyopaque, prompt: ?*anyopaque, flags: u32, output: *DATA_BLOB) callconv(.winapi) i32;
+    extern "crypt32" fn CryptUnprotectData(pDataIn: *const DATA_BLOB, ppszDataDescr: ?*?[*:0]u16, pOptionalEntropy: ?*const DATA_BLOB, pvReserved: ?*anyopaque, pPromptStruct: ?*anyopaque, dwFlags: u32, pDataOut: *DATA_BLOB) callconv(.winapi) i32;
+    extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+    /// How every DPAPI blob starts: version 1, then the provider GUID {df9d8cd0-1501-11d1-8c7a-00c04fc297eb}.
+    const HEADER = [_]u8{ 0x01, 0x00, 0x00, 0x00, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0x00, 0xc0, 0x4f, 0xc2, 0x97, 0xeb };
+};
+
+/// Windows only: write `key` to `path` sealed with DPAPI for the current user. Whole or not at all, so a failed
+/// write never leaves a half file where the only copy of the key was.
+fn sealKeyFile(io: std.Io, path: []const u8, key: *const [32]u8) !void {
+    const input = dpapi.DATA_BLOB{ .cbData = 32, .pbData = @constCast(key) };
+    var out: dpapi.DATA_BLOB = .{ .cbData = 0, .pbData = null };
+    if (dpapi.CryptProtectData(&input, null, null, null, null, dpapi.CRYPTPROTECT_UI_FORBIDDEN, &out) == 0) return error.ProtectFailed;
+    defer _ = dpapi.LocalFree(out.pbData);
+    const blob = (out.pbData orelse return error.ProtectFailed)[0..out.cbData];
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, blob);
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
+/// Windows only: open a DPAPI-sealed key file's contents into `key`. False when this Windows account cannot open
+/// it or it does not hold exactly 32 bytes.
+fn openSealedKey(raw: []u8, key: *[32]u8) bool {
+    const input = dpapi.DATA_BLOB{ .cbData = @intCast(raw.len), .pbData = raw.ptr };
+    var out: dpapi.DATA_BLOB = .{ .cbData = 0, .pbData = null };
+    if (dpapi.CryptUnprotectData(&input, null, null, null, null, dpapi.CRYPTPROTECT_UI_FORBIDDEN, &out) == 0) return false;
+    defer _ = dpapi.LocalFree(out.pbData);
+    const plain = (out.pbData orelse return false)[0..out.cbData];
+    defer std.crypto.secureZero(u8, plain);
+    if (plain.len != 32) return false;
+    @memcpy(key, plain);
+    return true;
+}
+
+/// The key as older builds (and every build on other platforms) store it: standard base64 of the 32 bytes.
+fn decodePlainKey(raw: []const u8, key: *[32]u8) bool {
+    const dec = std.base64.standard.Decoder;
+    const b64 = std.mem.trim(u8, raw, " \r\n\t");
+    // Both gates have to pass, and the decode has to SUCCEED. calcSizeForSlice only measures length and
+    // trailing padding — it never looks at the alphabet — so a file with one bad character still sizes as
+    // 32 and then fails to decode with InvalidCharacter. The old `!= error.InvalidPadding` spelling read
+    // that failure as a pass and returned `key` still holding undefined stack bytes: an at-rest key nobody
+    // generated and nobody persisted, which seals this boot's writes and cannot open the last boot's.
+    // A file we cannot decode must fall through and be regenerated.
+    if ((dec.calcSizeForSlice(b64) catch 0) != 32) return false;
+    dec.decode(key[0..], b64) catch return false;
+    return true;
+}
+
+/// Write a newly generated key. Windows seals it with DPAPI; other platforms store plain base64. Should DPAPI
+/// itself refuse, the key is stored plain rather than lost: an unsaved key makes everything sealed this run
+/// unreadable after a restart, and a plain key is sealed in place by the next start that can.
+fn persistKey(io: std.Io, path: []const u8, key: *const [32]u8) !void {
+    if (comptime builtin.os.tag == .windows) {
+        if (sealKeyFile(io, path, key)) |_| {
+            return;
+        } else |e| {
+            if (e != error.ProtectFailed) return e;
+        }
+        log.warn("Windows data protection could not seal the at-rest key, so {s} holds it unprotected until a later start seals it.", .{path});
+    }
+    const enc = std.base64.standard.Encoder;
+    var b64buf: [64]u8 = undefined;
+    const b64 = b64buf[0..enc.calcSize(32)];
+    _ = enc.encode(b64, key);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = b64 });
+}
+
+/// The server's at-rest key, which seals what the vault stores. With NL_SECRET set it is derived from that and
+/// nothing is stored. Otherwise it lives in {data_dir}/.server.key: on Windows sealed with DPAPI for the current
+/// user (a plain key left by an older build is sealed in place on the first start), elsewhere as plain base64.
 pub fn deriveServerKey(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, data_dir: []const u8) [32]u8 {
     var key: [32]u8 = undefined;
     if (environ.get("NL_SECRET")) |s| {
@@ -20,32 +98,42 @@ pub fn deriveServerKey(gpa: std.mem.Allocator, io: std.Io, environ: *const std.p
         return key;
     };
     defer gpa.free(path);
-    const enc = std.base64.standard.Encoder;
-    const dec = std.base64.standard.Decoder;
-    if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(128))) |b64raw| {
-        defer gpa.free(b64raw);
-        const b64 = std.mem.trim(u8, b64raw, " \r\n\t");
-        // Both gates have to pass, and the decode has to SUCCEED. calcSizeForSlice only measures length and
-        // trailing padding — it never looks at the alphabet — so a file with one bad character still sizes as
-        // 32 and then fails to decode with InvalidCharacter. The old `!= error.InvalidPadding` spelling read
-        // that failure as a pass and returned `key` still holding undefined stack bytes: an at-rest key nobody
-        // generated and nobody persisted, which seals this boot's writes and cannot open the last boot's.
-        // A file we cannot decode must fall through and be regenerated below.
-        if ((dec.calcSizeForSlice(b64) catch 0) == 32) {
-            if (dec.decode(key[0..], b64)) |_| return key else |_| {}
+    if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096))) |raw| {
+        defer gpa.free(raw);
+        defer std.crypto.secureZero(u8, raw);
+        if (comptime builtin.os.tag == .windows) {
+            if (openSealedKey(raw, &key)) return key;
+            if (std.mem.startsWith(u8, raw, &dpapi.HEADER)) {
+                // Sealed, but not for this Windows account: copied from another account or computer, or the
+                // account's protection is unavailable right now. Replacing it would lose everything sealed under
+                // it for good, so it stays, and this run gets a key that lasts only as long as the process.
+                io.random(&key);
+                log.warn(
+                    "{s} is sealed by Windows data protection and this account cannot open it. It was left as it is. This run uses a temporary at-rest key, so provider keys and logins saved now will not be readable after a restart. Move the file away to start a new key, or set NL_SECRET.",
+                    .{path},
+                );
+                return key;
+            }
+        }
+        if (decodePlainKey(raw, &key)) {
+            if (comptime builtin.os.tag == .windows) {
+                if (sealKeyFile(io, path, &key)) |_| {
+                    log.info("sealed the at-rest key in {s} with Windows data protection", .{path});
+                } else |e| {
+                    log.warn("could not seal the at-rest key in {s} with Windows data protection ({t}); it stays unprotected until a later start seals it", .{ path, e });
+                }
+            }
+            return key;
         }
     } else |_| {}
     io.random(&key);
-    var b64buf: [64]u8 = undefined;
-    const b64 = b64buf[0..enc.calcSize(32)];
-    _ = enc.encode(b64, &key);
     // A swallowed failure here is the worst kind: this boot seals every BYOK key with a key that was
     // never written down, so the NEXT boot generates a different one and nothing sealed today can be
     // opened again — permanently, with no error anywhere. The function still returns the key (the
     // server must run), but the operator has to be TOLD, because the damage accrues silently for as
     // long as the process lives and only surfaces after a restart, far from the cause. (Ledger 0070;
     // the swallow itself was found by sweeping for writes whose failure goes unreported.)
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = b64 }) catch |e| {
+    persistKey(io, path, &key) catch |e| {
         // warn, not err, on this repo's own precedent: `seedDefaultAdmin` logs the default-password
         // condition at warn — serious, security-relevant, operator-fixable, server keeps running.
         // Same shape. It also keeps the case testable: Zig's runner fails any test that logs an err,
@@ -643,18 +731,95 @@ test "deriveServerKey: NL_SECRET is the whole input — same secret same key, di
 
 /// TEST ONLY. The invariant every deriveServerKey path owes the vault: the key it hands back is the key the
 /// NEXT boot will read out of {data_dir}/.server.key. The moment those two differ, every secret this process
-/// sealed becomes permanently unopenable — the vault survives a restart or it is not a vault.
+/// sealed becomes permanently unopenable — the vault survives a restart or it is not a vault. On Windows the
+/// file must also be DPAPI-sealed, with the key's plain base64 nowhere in it.
 fn expectPersistedKeyMatches(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, key: [32]u8) !void {
     var pb: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "{s}/.server.key", .{dir});
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(128));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096));
     defer gpa.free(raw);
-    const b64 = std.mem.trim(u8, raw, " \r\n\t");
-    const dec = std.base64.standard.Decoder;
-    try std.testing.expectEqual(@as(usize, 32), dec.calcSizeForSlice(b64) catch 0);
     var disk: [32]u8 = undefined;
-    try dec.decode(disk[0..], b64);
+    if (comptime builtin.os.tag == .windows) {
+        try std.testing.expect(std.mem.startsWith(u8, raw, &dpapi.HEADER));
+        var b64buf: [64]u8 = undefined;
+        const b64 = b64buf[0..std.base64.standard.Encoder.calcSize(32)];
+        _ = std.base64.standard.Encoder.encode(b64, &key);
+        try std.testing.expect(std.mem.indexOf(u8, raw, b64) == null);
+        try std.testing.expect(openSealedKey(raw, &disk));
+    } else {
+        const b64 = std.mem.trim(u8, raw, " \r\n\t");
+        const dec = std.base64.standard.Decoder;
+        try std.testing.expectEqual(@as(usize, 32), dec.calcSizeForSlice(b64) catch 0);
+        try dec.decode(disk[0..], b64);
+    }
     try std.testing.expectEqualSlices(u8, &key, &disk);
+}
+
+test "deriveServerKey: a plain key from an older build keeps working, and on Windows is sealed in place" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const root = "zig-keyvault-migrate-tmp";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
+    var env = std.process.Environ.Map.init(gpa); // no NL_SECRET: the on-disk path
+    defer env.deinit();
+
+    // What every earlier build wrote: base64 of the key, readable by anything that can read the file.
+    const old: [32]u8 = @splat(0x33);
+    const enc = std.base64.standard.Encoder;
+    var obuf: [64]u8 = undefined;
+    const plain = obuf[0..enc.calcSize(32)];
+    _ = enc.encode(plain, &old);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/.server.key", .data = plain });
+
+    // The first start hands back the SAME key, or everything sealed under it would be lost by the upgrade.
+    const k1 = deriveServerKey(gpa, io, &env, root);
+    try std.testing.expectEqualSlices(u8, &old, &k1);
+    if (comptime builtin.os.tag == .windows) {
+        // ...and the file now holds it sealed, with the plain text gone. The next start opens the sealed file.
+        try expectPersistedKeyMatches(gpa, io, root, old);
+        const k2 = deriveServerKey(gpa, io, &env, root);
+        try std.testing.expectEqualSlices(u8, &old, &k2);
+    } else {
+        // Other platforms keep the file exactly as it was.
+        const after = try std.Io.Dir.cwd().readFileAlloc(io, root ++ "/.server.key", gpa, .limited(4096));
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(plain, after);
+    }
+}
+
+test "deriveServerKey: a sealed key this Windows account cannot open is never overwritten" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const root = "zig-keyvault-foreign-tmp";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+
+    // A DPAPI blob's header over bytes no account sealed: what a key copied from another account looks like here.
+    var foreign: [dpapi.HEADER.len + 160]u8 = undefined;
+    @memcpy(foreign[0..dpapi.HEADER.len], &dpapi.HEADER);
+    for (foreign[dpapi.HEADER.len..], 0..) |*b, i| b.* = @intCast((i * 29 + 7) % 256);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/.server.key", .data = &foreign });
+
+    // The server still gets a usable key, but a temporary one: a different key each start...
+    const k1 = deriveServerKey(gpa, io, &env, root);
+    const k2 = deriveServerKey(gpa, io, &env, root);
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
+    // ...because the sealed file, possibly the only copy of the real key, is left byte for byte.
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, root ++ "/.server.key", gpa, .limited(4096));
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, &foreign, after);
 }
 
 test "deriveServerKey: the key it returns is the key it persisted — for a fresh, a corrupt and a short file" {

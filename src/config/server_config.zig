@@ -54,9 +54,13 @@ pub const ServerConfig = struct {
     browser_len: usize = 0,
 
     // CLEF MODE's server default (worker/chat/clef.zig): what a chat turn gets when its client did not choose.
-    // Orthogonal to the models and the browser, like the browser: setClef() touches nothing else. ON by default:
-    // it only ever runs for a user logged in to Cloudflare, so a user gets it by logging in.
-    clef_on: bool = true,
+    // Orthogonal to the models and the browser, like the browser: setClef() touches nothing else. OFF unless
+    // NL_CLEF turns it on or the admin chose it: while on, a Cloudflare-logged-in user's turn text goes to
+    // Workers AI on that user's Cloudflare account.
+    clef_on: bool = false,
+    // Whether clef_on is an admin's choice (setClef, or a saved `clef_opt_in`) rather than NL_CLEF's seed. Only a
+    // choice is written down, so a value seeded from the environment is not kept once the variable is gone.
+    clef_chosen: bool = false,
 
     // PRIVATE MODE: model requests go to the endpoints chosen on this server (a local runtime, the owner's own
     // provider key or Cloudflare login) and never to Agent Garrett's hosted model (http.App.hosted reads it, and
@@ -78,7 +82,7 @@ pub const ServerConfig = struct {
         prompt_model: []const u8 = "",
         prompt_base_url: []const u8 = "",
         browser: []const u8 = "", // "" | "chrome" | "edge" | "chromium"; blank = Edge-first default order
-        clef: bool = true, // clef mode for a turn whose client did not choose
+        clef: bool = false, // clef mode for a turn whose client did not choose
     };
 
     /// The server's clef mode default. Read on every chat turn that did not choose for itself.
@@ -88,10 +92,12 @@ pub const ServerConfig = struct {
         return self.clef_on;
     }
 
-    /// Set the server's clef mode default, live. It leaves every model value and the browser untouched.
+    /// Set the server's clef mode default, live, as the admin's choice. It leaves every model value and the browser
+    /// untouched.
     pub fn setClef(self: *ServerConfig, on: bool) void {
         self.mu.lockUncancelable(self.io);
         self.clef_on = on;
+        self.clef_chosen = true;
         self.mu.unlock(self.io);
         self.save() catch {}; // a failed persist must not fail the request; the value is already live
     }
@@ -108,10 +114,10 @@ pub const ServerConfig = struct {
         try self.save();
     }
 
-    /// What NL_CLEF seeds the default with. Unset is ON. Set, it is a switch read by the rule NL_TOOL_MAP is read
-    /// with: on when non-empty, not starting with `0` and not `off`. So `NL_CLEF=0` is how a launch turns it off.
+    /// What NL_CLEF seeds the default with. Unset is OFF. Set, it is a switch read by the rule NL_TOOL_MAP is read
+    /// with: on when non-empty, not starting with `0` and not `off`. So `NL_CLEF=1` is how a launch turns it on.
     fn envSeed(value: ?[]const u8) bool {
-        const v = value orelse return true;
+        const v = value orelse return false;
         return v.len > 0 and v[0] != '0' and !std.ascii.eqlIgnoreCase(v, "off");
     }
 
@@ -241,14 +247,17 @@ pub const ServerConfig = struct {
         defer self.save_mu.unlock(self.io);
         self.mu.lockUncancelable(self.io);
         var body_buf: [(MODEL_MAX + BASE_MAX) * 3 + BROWSER_MAX + 288]u8 = undefined;
+        // Clef is written only as a choice, under `clef_opt_in`. The `clef` key older builds wrote on every save
+        // recorded their ON default, not a choice, so it is no longer written and an old `true` is not read back.
+        const clef_kv: []const u8 = if (!self.clef_chosen) "" else if (self.clef_on) ",\"clef_opt_in\":true" else ",\"clef_opt_in\":false";
         const body = std.fmt.bufPrint(&body_buf, "{{\"default_model\":\"{s}\",\"default_base_url\":\"{s}\"," ++
             "\"think_model\":\"{s}\",\"think_base_url\":\"{s}\"," ++
             "\"prompt_model\":\"{s}\",\"prompt_base_url\":\"{s}\"," ++
-            "\"browser\":\"{s}\",\"clef\":{},\"private\":{}}}\n", .{
+            "\"browser\":\"{s}\"{s},\"private\":{}}}\n", .{
             self.model_buf[0..self.model_len],               self.base_buf[0..self.base_len],
             self.think_model_buf[0..self.think_model_len],   self.think_base_buf[0..self.think_base_len],
             self.prompt_model_buf[0..self.prompt_model_len], self.prompt_base_buf[0..self.prompt_base_len],
-            self.browser_buf[0..self.browser_len],           self.clef_on,
+            self.browser_buf[0..self.browser_len],           clef_kv,
             self.private(),
         }) catch {
             self.mu.unlock(self.io);
@@ -285,16 +294,20 @@ pub const ServerConfig = struct {
                     prompt_model: []const u8 = "",
                     prompt_base_url: []const u8 = "",
                     browser: []const u8 = "",
-                    clef: ?bool = null,
+                    clef_opt_in: ?bool = null,
+                    clef: ?bool = null, // written by older builds on every save; see save()
                     private: bool = false,
                 };
                 if (std.json.parseFromSlice(P, self.gpa, data, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
                     const v = parsed.value;
-                    // A file from before clef mode says nothing about it: NL_CLEF seeds it, as on a fresh install.
-                    const clef_v = v.clef orelse envSeed(environ.get("NL_CLEF"));
+                    // A saved choice wins. An older file's `clef:false` is kept as a choice to stay off; its
+                    // `clef:true` was the old default, so it is not consent and NL_CLEF seeds it like a fresh install.
+                    const legacy_off: ?bool = if (v.clef) |on| (if (on) null else false) else null;
+                    const chosen: ?bool = v.clef_opt_in orelse legacy_off;
                     self.mu.lockUncancelable(self.io);
-                    self.clef_on = clef_v;
+                    self.clef_on = chosen orelse envSeed(environ.get("NL_CLEF"));
+                    self.clef_chosen = chosen != null;
                     self.mu.unlock(self.io);
                     self.private_on.store(v.private, .release); // before setAll's save() writes the file again
                     self.applyBrowser(v.browser); // populate + publish before setAll's save() captures the full config
@@ -355,23 +368,94 @@ test "browser preference normalizes and round-trips independently of the model t
     try t.expectEqual(@as(usize, 0), cfg.defaultsRaw().browser.len);
 }
 
-test "clef mode default: on until turned off, independent of the model trio, and only a set NL_CLEF turns the seed off" {
+test "clef mode default: off until turned on, independent of the model trio, and only a set NL_CLEF turns the seed on" {
     const t = std.testing;
     var threaded = std.Io.Threaded.init(t.allocator, .{});
     defer threaded.deinit();
-    var cfg = ServerConfig{ .io = threaded.io(), .gpa = t.allocator, .data = "." };
-    try t.expect(cfg.clef());
-    try cfg.setAll("m", "b", "", "", "", "");
-    cfg.setClef(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var cfg = ServerConfig{ .io = threaded.io(), .gpa = t.allocator, .data = dir };
     try t.expect(!cfg.clef());
     try t.expect(!cfg.defaultsRaw().clef);
-    try cfg.setAll("m2", "b2", "", "", "", ""); // re-setting the models must not turn it back on
-    try t.expect(!cfg.clef());
-    try t.expectEqualStrings("m2", cfg.defaultsRaw().model);
+    try cfg.setAll("m", "b", "", "", "", "");
     cfg.setClef(true);
     try t.expect(cfg.clef());
-    for ([_]?[]const u8{ null, "1", "on" }) |v| try t.expect(ServerConfig.envSeed(v));
-    for ([_]?[]const u8{ "", "0", "off", "OFF" }) |v| try t.expect(!ServerConfig.envSeed(v));
+    try t.expect(cfg.defaultsRaw().clef);
+    try cfg.setAll("m2", "b2", "", "", "", ""); // re-setting the models must not turn it back off
+    try t.expect(cfg.clef());
+    try t.expectEqualStrings("m2", cfg.defaultsRaw().model);
+    cfg.setClef(false);
+    try t.expect(!cfg.clef());
+    for ([_]?[]const u8{ "1", "on" }) |v| try t.expect(ServerConfig.envSeed(v));
+    for ([_]?[]const u8{ null, "", "0", "off", "OFF" }) |v| try t.expect(!ServerConfig.envSeed(v));
+}
+
+test "clef mode on disk: an old file's ON default is not consent, NL_CLEF seeds an unchosen install, a choice is kept" {
+    const t = std.testing;
+    var threaded = std.Io.Threaded.init(t.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var unset = std.process.Environ.Map.init(t.allocator);
+    defer unset.deinit();
+    var seeded = std.process.Environ.Map.init(t.allocator);
+    defer seeded.deinit();
+    try seeded.put("NL_CLEF", "1");
+
+    const Case = struct { file: ?[]const u8, env: *const std.process.Environ.Map, on: bool };
+    for ([_]Case{
+        // No file: the environment decides, and unset is off.
+        .{ .file = null, .env = &unset, .on = false },
+        .{ .file = null, .env = &seeded, .on = true },
+        // Every earlier build wrote "clef":true on any save. That was its default, so it stays off...
+        .{ .file = "{\"default_model\":\"m\",\"clef\":true}", .env = &unset, .on = false },
+        // ...unless NL_CLEF turns it on now.
+        .{ .file = "{\"default_model\":\"m\",\"clef\":true}", .env = &seeded, .on = true },
+        // An old "clef":false stays off even when NL_CLEF is set: it may be an admin's choice.
+        .{ .file = "{\"default_model\":\"m\",\"clef\":false}", .env = &seeded, .on = false },
+        // A saved choice wins over the environment both ways.
+        .{ .file = "{\"default_model\":\"m\",\"clef_opt_in\":true}", .env = &unset, .on = true },
+        .{ .file = "{\"default_model\":\"m\",\"clef_opt_in\":false}", .env = &seeded, .on = false },
+    }) |c| {
+        tmp.dir.deleteFile(io, "server-config.json") catch {};
+        if (c.file) |f| try tmp.dir.writeFile(io, .{ .sub_path = "server-config.json", .data = f });
+        var cfg = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        cfg.load(c.env);
+        try t.expectEqual(c.on, cfg.clef());
+    }
+
+    // A seeded value is not written down: with NL_CLEF gone, the next start is off again.
+    tmp.dir.deleteFile(io, "server-config.json") catch {};
+    {
+        var cfg = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        cfg.load(&seeded);
+        try t.expect(cfg.clef());
+        try cfg.setAll("m", "", "", "", "", "");
+        const saved = try tmp.dir.readFileAlloc(io, "server-config.json", t.allocator, .limited(8 << 10));
+        defer t.allocator.free(saved);
+        try t.expect(std.mem.indexOf(u8, saved, "clef") == null);
+        var next = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        next.load(&unset);
+        try t.expect(!next.clef());
+    }
+    // The admin's choice is written down and survives a restart without NL_CLEF.
+    {
+        var cfg = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        cfg.load(&unset);
+        cfg.setClef(true);
+        var next = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        next.load(&unset);
+        try t.expect(next.clef());
+        next.setClef(false);
+        var after = ServerConfig{ .io = io, .gpa = t.allocator, .data = dir };
+        after.load(&seeded);
+        try t.expect(!after.clef());
+    }
 }
 
 test "a config file that does not say which mode was chosen starts in private mode" {

@@ -1,19 +1,20 @@
 //! The five routes the browser extension speaks, plus one status route for the desk/web UI.
 //!
 //!   GET  /api/v1/browser/ext/hello   — unauthenticated identity probe; how the extension FINDS the server.
-//!   POST /api/v1/browser/ext/pair    — loopback-only; mints/returns the relay token.
-//!   GET  /api/v1/browser/ext/poll    — long-poll for the next CDP command batch (token).
-//!   POST /api/v1/browser/ext/result  — deliver one command's reply (token).
-//!   POST /api/v1/browser/ext/bye     — the extension is going away (token).
+//!   POST /api/v1/browser/ext/pair    — loopback + extension origin only; mints/returns the relay token.
+//!   GET  /api/v1/browser/ext/poll    — long-poll for the next CDP command batch (token; no web page origin).
+//!   POST /api/v1/browser/ext/result  — deliver one command's reply (token + extension origin).
+//!   POST /api/v1/browser/ext/bye     — the extension is going away (token + extension origin).
 //!   GET  /api/v1/browser/ext/status  — authenticated; is a browser connected, and which one.
 //!
 //! AUTH MODEL, and why it is not the app's normal one. The extension is not a user — it is the user's own
 //! browser offering itself as a peripheral, and it has no session cookie and no API key. So these routes carry
-//! their own bearer: a per-process token handed out ONLY to a caller on loopback (`pair`). That is the real
-//! boundary. A remote attacker cannot pair, because the request has to originate on the machine; a page in the
-//! user's browser cannot pair either, because it cannot read the response of a cross-origin POST it isn't
-//! allowed to make — and even if pairing leaked, the relay's blast radius is one tab the extension itself
-//! opened. The token is compared in full and never logged.
+//! their own bearer: a token handed out ONLY to a caller on loopback whose Origin is a browser extension's
+//! (`pair`). A remote attacker cannot pair, because the request has to originate on the machine; a page in the
+//! user's browser cannot pair either, because the browser stamps its request with the page's own Origin; and a
+//! plain program that sends no Origin is refused too, since pairing would hand it the signed-in browser tab. An
+//! Origin header is a browser's statement, not a proof: a native program that forges one can still pair. The
+//! token is compared in full and never logged.
 //!
 //! CORS is deliberately absent: an MV3 service worker fetch is not a page fetch and is exempt from CORS given
 //! host permissions, so adding Access-Control-Allow-Origin here would only open the relay to web pages.
@@ -87,19 +88,54 @@ pub fn localName(host: []const u8) bool {
     return true;
 }
 
-/// Whether the request is a browser extension's or a plain program's: a request that names an Origin is a
-/// browser's, and only an extension's own origin may pair.
-fn extensionOrigin(req: *httpz.Request) bool {
-    const o = req.header("origin") orelse return true;
-    return std.mem.startsWith(u8, o, "chrome-extension://") or std.mem.startsWith(u8, o, "moz-extension://");
+/// Whether `origin` (a request's Origin header) is a browser extension's own: `chrome-extension://<id>` (Chrome,
+/// Edge and the other Chromium browsers) or `moz-extension://<id>`, with an id of lowercase letters, digits and
+/// hyphens and nothing after it. The browser sets this header on an extension's requests and a web page cannot.
+pub fn isExtensionOrigin(origin: []const u8) bool {
+    const id = if (std.mem.startsWith(u8, origin, "chrome-extension://"))
+        origin["chrome-extension://".len..]
+    else if (std.mem.startsWith(u8, origin, "moz-extension://"))
+        origin["moz-extension://".len..]
+    else
+        return false;
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+    return true;
 }
 
-/// POST /api/v1/browser/ext/pair → {ok:true, token}. LOOPBACK ONLY. Idempotent: the same process always
-/// returns the same token, so re-pairing after a browser restart never orphans a live extension.
+/// Whether the request carries an extension's origin. A request with no Origin at all is refused: that is any
+/// program on this machine, not the extension, and pairing would hand it the signed-in browser tab.
+fn extensionOrigin(req: *httpz.Request) bool {
+    return isExtensionOrigin(req.header("origin") orelse return false);
+}
+
+/// The extension's own POST routes (/result, /bye) answer the extension only: a browser stamps every POST with
+/// the sender's Origin. Answers 403 itself.
+fn requireExtOrigin(req: *httpz.Request, res: *httpz.Response) bool {
+    if (extensionOrigin(req)) return true;
+    res.status = 403;
+    res.json(.{ .ok = false, .err = "only the browser extension may use this route" }, .{}) catch {};
+    return false;
+}
+
+/// For token routes a caller may reach without an Origin: /poll, a GET the browser sends from the extension's
+/// service worker with no Origin header, and /live and /relay, which this app's own processes call. Any Origin
+/// that is not an extension's is a web page holding the token, and is refused. Answers 403 itself.
+fn refusePageOrigin(req: *httpz.Request, res: *httpz.Response) bool {
+    const o = req.header("origin") orelse return true;
+    if (isExtensionOrigin(o)) return true;
+    res.status = 403;
+    res.json(.{ .ok = false, .err = "web pages may not use the browser relay" }, .{}) catch {};
+    return false;
+}
+
+/// POST /api/v1/browser/ext/pair → {ok:true, token}. LOOPBACK ONLY, and only for the browser extension's own
+/// origin. Idempotent: the same process always returns the same token, so re-pairing after a browser restart
+/// never orphans a live extension.
 pub fn pair(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     if (!fromLoopback(req) or !localName(req.header("host") orelse "") or !extensionOrigin(req)) {
         res.status = 403;
-        try res.json(.{ .ok = false, .err = "browser pairing is only available from this machine" }, .{});
+        try res.json(.{ .ok = false, .err = "browser pairing is only available to the browser extension on this machine" }, .{});
         return;
     }
     const token = ext.ensureToken(app.io);
@@ -121,7 +157,7 @@ fn requireExt(app: *App, req: *httpz.Request, res: *httpz.Response) bool {
 /// Blocks up to ext.POLL_MAX_MS waiting for work. An empty batch is the normal idle answer, and the extension
 /// re-polls immediately — that continuous in-flight fetch is also what keeps the MV3 service worker alive.
 pub fn poll(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    if (!requireExt(app, req, res)) return;
+    if (!requireExt(app, req, res) or !refusePageOrigin(req, res)) return;
 
     var browser: []const u8 = "";
     var version: []const u8 = "";
@@ -149,7 +185,7 @@ const Result = struct {
 /// POST /api/v1/browser/ext/result {id, result} | {id, err}
 /// Hands one command's reply back to whichever thread is blocked in ext.call.
 pub fn result(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    if (!requireExt(app, req, res)) return;
+    if (!requireExt(app, req, res) or !requireExtOrigin(req, res)) return;
     const body = req.body() orelse return http.badReq(res, "empty body");
     const p = std.json.parseFromSlice(Result, res.arena, body, .{ .ignore_unknown_fields = true }) catch
         return http.badReq(res, "bad json");
@@ -172,7 +208,7 @@ pub fn result(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// POST /api/v1/browser/ext/bye — the browser is closing or the user unhooked it. Fails every in-flight
 /// command straight away instead of making each one wait out its own deadline.
 pub fn bye(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    if (!requireExt(app, req, res)) return;
+    if (!requireExt(app, req, res) or !requireExtOrigin(req, res)) return;
     ext.disconnect(app.io);
     try res.json(.{ .ok = true }, .{});
 }
@@ -204,6 +240,7 @@ fn requireExtBody(app: *App, tok: []const u8, res: *httpz.Response) bool {
 
 /// POST /api/v1/browser/ext/live {token} → is the extension attached here and un-paused?
 pub fn live(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    if (!refusePageOrigin(req, res)) return;
     const body = req.body() orelse return http.badReq(res, "empty body");
     const T = struct { token: []const u8 = "" };
     const p = std.json.parseFromSlice(T, res.arena, body, .{ .ignore_unknown_fields = true }) catch
@@ -216,6 +253,7 @@ pub fn live(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// POST /api/v1/browser/ext/relay {token, method, params, sessionId, timeout_ms}
 /// Run one CDP command on our extension on another process's behalf and hand back its result.
 pub fn relay(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    if (!refusePageOrigin(req, res)) return;
     const body = req.body() orelse return http.badReq(res, "empty body");
     const p = std.json.parseFromSlice(Relayed, res.arena, body, .{ .ignore_unknown_fields = true }) catch
         return http.badReq(res, "bad json");
@@ -257,6 +295,9 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 // (harness/TESTING.md): http.testApp + httpz.testing, no extracted helpers.
 // ---------------------------------------------------------------------------
 
+/// TEST ONLY. The Origin a Chromium browser stamps on the extension's requests (the id is made up).
+const EXT_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
 /// TEST ONLY. Point the request at an address the handler will read as remote or loopback.
 fn setPeer(web: anytype, ip: [4]u8, port: u16) void {
     web.req.address = .{ .ip4 = .{ .bytes = ip, .port = port } };
@@ -290,6 +331,7 @@ test "pair is loopback-only, and the token it mints is the one the relay accepts
         defer web.deinit();
         setPeer(&web, .{ 127, 0, 0, 1 }, 51000);
         web.header("host", "127.0.0.1:8787");
+        web.header("origin", EXT_ORIGIN);
         try pair(&ta.app, web.req, web.res);
         try web.expectStatus(200);
         const p = try std.json.parseFromSlice(std.json.Value, gpa, try web.getBody(), .{});
@@ -304,6 +346,7 @@ test "pair is loopback-only, and the token it mints is the one the relay accepts
         defer web.deinit();
         setPeer(&web, .{ 127, 0, 0, 1 }, 51001);
         web.header("host", "127.0.0.1:8787");
+        web.header("origin", EXT_ORIGIN);
         try pair(&ta.app, web.req, web.res);
         const p = try std.json.parseFromSlice(std.json.Value, gpa, try web.getBody(), .{});
         defer p.deinit();
@@ -315,6 +358,7 @@ test "pair is loopback-only, and the token it mints is the one the relay accepts
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.header("x-veil-ext-token", token[0..token_len]);
+        web.header("origin", EXT_ORIGIN);
         web.query("browser", "chrome");
         web.query("paused", "1"); // paused ⇒ returns immediately, so the test does not sit through a long poll
         try poll(&ta.app, web.req, web.res);
@@ -410,6 +454,7 @@ test "a paired but malformed /result is rejected, not crashed into" {
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.header("x-veil-ext-token", &tbuf);
+        web.header("origin", EXT_ORIGIN);
         if (b.len > 0) web.body(b);
         try result(&ta.app, web.req, web.res);
         if (web.res.status != 400) {
@@ -427,6 +472,7 @@ test "a paired but malformed /result is rejected, not crashed into" {
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.header("x-veil-ext-token", &tbuf);
+        web.header("origin", EXT_ORIGIN);
         web.body(b);
         try result(&ta.app, web.req, web.res);
         try web.expectStatus(200);
@@ -452,8 +498,18 @@ test "pairing refuses a web page: a re-pointed name or a page's origin, even fro
         .{ .host = "attacker.example:8787", .origin = null, .status = 403 },
         .{ .host = "127.0.0.1:8787", .origin = "https://attacker.example", .status = 403 },
         .{ .host = "127.0.0.1:8787", .origin = "http://127.0.0.1:8787", .status = 403 },
-        .{ .host = "127.0.0.1:8787", .origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop", .status = 200 },
-        .{ .host = "127.0.0.1:8787", .origin = null, .status = 200 },
+        .{ .host = "127.0.0.1:8787", .origin = EXT_ORIGIN, .status = 200 },
+        .{ .host = "127.0.0.1:8787", .origin = "moz-extension://00000000-0000-4000-8000-000000000000", .status = 200 },
+        // A local program that sends no Origin is not the extension: it must not get the browser tab.
+        .{ .host = "127.0.0.1:8787", .origin = null, .status = 403 },
+        .{ .host = "localhost:8787", .origin = null, .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "", .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "null", .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "chrome-extension://", .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "chrome-extension://abcdefghijklmnop/evil", .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "chrome-extension://ABCDEFGHIJKLMNOP", .status = 403 },
+        .{ .host = "127.0.0.1:8787", .origin = "https://chrome-extension.example", .status = 403 },
+        .{ .host = "attacker.example:8787", .origin = EXT_ORIGIN, .status = 403 },
     }) |c| {
         var web = httpz.testing.init(.{});
         defer web.deinit();
@@ -464,4 +520,83 @@ test "pairing refuses a web page: a re-pointed name or a page's origin, even fro
         try web.expectStatus(c.status);
         if (c.status != 200) try std.testing.expect(std.mem.indexOf(u8, try web.getBody(), "token") == null);
     }
+}
+
+test "the token routes answer the extension's origin, and the relay refuses a web page holding the token" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-extapi-origin-tmp");
+    defer ta.deinit();
+
+    const token = ext.ensureToken(io);
+    var tbuf: [32]u8 = undefined;
+    @memcpy(&tbuf, token);
+
+    // /result and /bye (POSTs, which a browser always stamps with an Origin): the right token is not enough
+    // without the extension's origin. /poll is a GET the extension sends with no Origin, so only a web page's
+    // origin is refused there.
+    const Origin = struct { origin: ?[]const u8, ok: bool };
+    for ([_]Origin{
+        .{ .origin = null, .ok = false },
+        .{ .origin = "https://attacker.example", .ok = false },
+        .{ .origin = "http://127.0.0.1:8787", .ok = false },
+        .{ .origin = EXT_ORIGIN, .ok = true },
+    }) |c| {
+        {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("x-veil-ext-token", &tbuf);
+            if (c.origin) |o| web.header("origin", o);
+            web.query("paused", "1");
+            try poll(&ta.app, web.req, web.res);
+            try web.expectStatus(if (c.ok or c.origin == null) 200 else 403);
+        }
+        {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("x-veil-ext-token", &tbuf);
+            if (c.origin) |o| web.header("origin", o);
+            web.body("{\"id\":987654,\"result\":{}}");
+            try result(&ta.app, web.req, web.res);
+            try web.expectStatus(if (c.ok) 200 else 403);
+        }
+        {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("x-veil-ext-token", &tbuf);
+            if (c.origin) |o| web.header("origin", o);
+            try bye(&ta.app, web.req, web.res);
+            try web.expectStatus(if (c.ok) 200 else 403);
+        }
+    }
+
+    // /live and /relay: this app's own processes send no Origin and must keep working with the token; a web
+    // page's Origin is refused even with it.
+    var body_buf: [96]u8 = undefined;
+    const live_body = try std.fmt.bufPrint(&body_buf, "{{\"token\":\"{s}\"}}", .{&tbuf});
+    for ([_]Origin{
+        .{ .origin = null, .ok = true },
+        .{ .origin = EXT_ORIGIN, .ok = true },
+        .{ .origin = "https://attacker.example", .ok = false },
+        .{ .origin = "null", .ok = false },
+    }) |c| {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        if (c.origin) |o| web.header("origin", o);
+        web.body(live_body);
+        try live(&ta.app, web.req, web.res);
+        try web.expectStatus(if (c.ok) 200 else 403);
+    }
+    {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.header("origin", "https://attacker.example");
+        var rb: [160]u8 = undefined;
+        web.body(try std.fmt.bufPrint(&rb, "{{\"token\":\"{s}\",\"method\":\"Page.navigate\"}}", .{&tbuf}));
+        try relay(&ta.app, web.req, web.res);
+        try web.expectStatus(403);
+    }
+    ext.disconnect(io);
 }
