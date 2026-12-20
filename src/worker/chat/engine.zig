@@ -4334,10 +4334,17 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 // recall sees "the previous run failed" and can route around whatever broke. The outcome ALSO
                 // lands on the task file (recordRunOutcome): the next run opens in SELF-HEAL posture
                 // deterministically (not recall-dependent), and consecutive failures back the schedule off.
+                // EXCEPT a refusal by the Agent Garrett account (signed out, no plan, allowance and credits spent):
+                // nothing in the task broke, so it learns no failure, does not back off and does not open in
+                // repair posture, where it could rewrite itself over a bill. It waits for the account instead.
                 if (sched_task) |tid| {
-                    var fb: [200]u8 = undefined;
-                    _ = ctx.mem.observe(mem_scope, std.fmt.bufPrint(&fb, "previous scheduled run ({s}) FAILED: the model call errored mid-turn — check the provider/key, or simplify the task prompt", .{conv[0..@min(conv.len, 64)]}) catch "a previous scheduled run failed with a model-call error");
-                    _ = sched.recordRunOutcome(app, uid, tid, false, "FAILED: the model call errored mid-turn (provider/key/prompt trouble)");
+                    if (inner.account_stop) {
+                        sched.recordBillingPause(app, uid, tid, "PAUSED by the account, not a task fault: Agent Garrett refused the run (signed out, or no plan, allowance or credits left). It runs when the account can pay.");
+                    } else {
+                        var fb: [200]u8 = undefined;
+                        _ = ctx.mem.observe(mem_scope, std.fmt.bufPrint(&fb, "previous scheduled run ({s}) FAILED: the model call errored mid-turn — check the provider/key, or simplify the task prompt", .{conv[0..@min(conv.len, 64)]}) catch "a previous scheduled run failed with a model-call error");
+                        _ = sched.recordRunOutcome(app, uid, tid, false, "FAILED: the model call errored mid-turn (provider/key/prompt trouble)");
+                    }
                 }
                 finishTurn(app, conv_dir, usage_t0);
                 return;
@@ -8179,6 +8186,10 @@ const InnerResult = struct {
     /// A `.stopped` because the provider declined the turn's request and nothing of the turn's own work was left to
     /// set aside (llm.Step.refused, setAsideRound): runTurn commits DECLINED_END_NOTE, never the spend ceiling's path.
     declined: bool = false,
+    /// A `.hard_error` because the Agent Garrett ACCOUNT refused the call (llm.ACCOUNT_STOP: signed out, no
+    /// active plan, the allowance and the credits spent). Nothing in the turn failed: a scheduled run pauses on
+    /// it instead of recording a failure (sched.recordBillingPause).
+    account_stop: bool = false,
     /// The provider cut the settling reply at the output-token limit (finish_reason "length"). With an empty
     /// `content` that is a reply that never got to answer, not an answer of nothing - see the cut continuation.
     truncated: bool = false,
@@ -14969,7 +14980,7 @@ fn runInnerAgentic(
             }
             // The failed call's own text is the error above; what the model said before its last tool call was
             // already shown, and goes back with the failure so the turn keeps it (as a stopped turn does).
-            return .{ .outcome = .hard_error, .content = gpa.dupe(u8, last_content) catch empty };
+            return .{ .outcome = .hard_error, .content = gpa.dupe(u8, last_content) catch empty, .account_stop = llm.accountStopMessage(step.content) != null };
         }
         // reasoning normally streams via the .reasoning deltas above. But if completeStream FELL BACK to a
         // non-streaming complete() (no deltas fired — e.g. a hosted tool-call step, or a backend that ignored

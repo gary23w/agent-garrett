@@ -18,6 +18,7 @@ const http = @import("../gateway/http.zig");
 const garrett = @import("../worker/garrett.zig"); // rpc: the one MCP call
 const garrett_oauth = @import("garrett_oauth.zig");
 const garrett_seal = @import("garrett_seal.zig"); // the signed-in account's chats opened, the others' sealed
+const sched = @import("../worker/sched.zig"); // scheduled runs the account refused, woken when it can pay (mutual import)
 const App = http.App;
 
 const FRESH_S: i64 = 60;
@@ -222,6 +223,7 @@ pub fn confirmedOwner(io: std.Io, uid: u64) ?garrett_seal.OwnerKey {
 var kept_at: i64 = 0;
 var kept_len: usize = 0;
 var kept: [4096]u8 = undefined;
+var kept_fp: u64 = 0; // fingerprint() of the kept answer
 
 fn keptFor(io: std.Io, uid: u64, out: *[4096]u8) ?[]const u8 {
     kept_mtx.lockUncancelable(io);
@@ -231,7 +233,7 @@ fn keptFor(io: std.Io, uid: u64, out: *[4096]u8) ?[]const u8 {
     return out[0..kept_len];
 }
 
-fn keep(io: std.Io, uid: u64, body: []const u8, member: bool, gen: u64, email: []const u8) void {
+fn keep(io: std.Io, uid: u64, body: []const u8, member: bool, gen: u64, email: []const u8, fp: u64) void {
     if (body.len > kept.len) return;
     kept_mtx.lockUncancelable(io);
     defer kept_mtx.unlock(io);
@@ -243,6 +245,65 @@ fn keep(io: std.Io, uid: u64, body: []const u8, member: bool, gen: u64, email: [
     kept_uid = uid;
     kept_owner = garrett_seal.ownerKey(email);
     kept_at = nowS(io);
+    kept_fp = fp;
+}
+
+// ------------------------------------------------------------------------------ runs waiting on the account
+//
+// A scheduled run the account refused (signed out, no active plan, or the allowance and the credits spent) is
+// paused, not failed (sched.recordBillingPause). It runs again as soon as an answer from the service shows the
+// account CHANGED since the refusal and able to pay: credits bought, a plan started, a sign-in, a new day's or
+// month's allowance. "Changed", and not only "able to pay": credits can be left while the daily request cap
+// still refuses, and waking on every poll would then start a refused run every minute. Kept in memory: after a
+// start, the first answer that can pay wakes whatever is still paused on disk.
+
+var wait_fp: ?u64 = 0; // the account as it stood at the refusal; 0: not read then; null: no run waits
+var wait_uid: ?u64 = null; // whose runs wait; null: anyone's (after a start)
+
+/// What a refused run waits to see change: the plan and its standing, the allowances, the credits. Never 0.
+fn fingerprint(a: Account) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(a.plan);
+    h.update(&[_]u8{ @intFromBool(a.ok), @intFromBool(a.active), @intFromBool(a.agent_active), @intFromBool(a.chat_active) });
+    for ([_]i64{ a.wallet, a.day_limit, a.day_remaining, a.day_reset, a.month_limit, a.month_remaining, a.month_reset }) |n|
+        h.update(std.mem.asBytes(&n));
+    return h.final() | 1;
+}
+
+/// Whether the account can pay for a hosted model request: the desk's own test (desk/src/garrett.zig canSpend).
+pub fn spendable(a: Account) bool {
+    if (!a.ok or !a.active) return false;
+    if (a.wallet > 0) return true;
+    if (a.day_on and a.day_remaining == 0) return false;
+    if (a.month_on and a.month_remaining == 0) return false;
+    return true;
+}
+
+/// A scheduled run of `uid`'s was refused by the account: its tasks wait for the account to change.
+pub fn noteRefused(io: std.Io, uid: u64) void {
+    kept_mtx.lockUncancelable(io);
+    defer kept_mtx.unlock(io);
+    wait_uid = uid;
+    wait_fp = if (kept_len != 0 and kept_uid == uid) kept_fp else 0;
+}
+
+/// Whether an answer for `uid` with fingerprint `fp` ends the wait: it is theirs, it differs from the account at
+/// the refusal, and the account can pay. Ending it clears it, so one change wakes the runs once.
+fn endsWait(io: std.Io, uid: u64, fp: u64, can_pay: bool) bool {
+    kept_mtx.lockUncancelable(io);
+    defer kept_mtx.unlock(io);
+    const at = wait_fp orelse return false;
+    if (wait_uid) |w| if (w != uid) return false;
+    if (at == fp or !can_pay) return false;
+    wait_fp = null;
+    wait_uid = null;
+    return true;
+}
+
+/// After an answer from the service for `uid`: start their paused runs when the account changed and can pay.
+fn wakeIfChanged(app: *App, uid: u64, a: Account) void {
+    if (!a.ok) return;
+    if (endsWait(app.io, uid, fingerprint(a), spendable(a))) _ = sched.wakeBillingPaused(app, uid);
 }
 
 /// Forget the kept answer (a sign-out, or a sign-in as someone else).
@@ -291,8 +352,9 @@ pub fn standing(app: *App, uid: u64) Standing {
             const acct = flatten(v);
             if (!acct.ok) break :valid;
             var out: std.ArrayListUnmanaged(u8) = .empty;
-            if (render(a, &out, true, acct, nowS(app.io))) |_| keep(app.io, uid, out.items, acct.member, gen, acct.email) else |_| {}
+            if (render(a, &out, true, acct, nowS(app.io))) |_| keep(app.io, uid, out.items, acct.member, gen, acct.email, fingerprint(acct)) else |_| {}
             if (gen != garrett_seal.generation()) return .unknown;
+            wakeIfChanged(app, uid, acct);
             return if (acct.member) .member else .not_member;
         }
     }
@@ -350,9 +412,11 @@ pub fn account(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }
     try render(a, &out, true, acct, nowS(app.io));
     // Only an answer the service gave is kept: an unreachable service is asked again on the next poll.
-    if (acct.ok) keep(app.io, u.id, out.items, acct.member, gen, acct.email);
+    if (acct.ok) keep(app.io, u.id, out.items, acct.member, gen, acct.email, fingerprint(acct));
     // The service has said whose sign-in this is: that account's chats are opened, every other account's sealed.
     if (acct.ok) garrett_seal.kickFor(app, u.id, acct.email, gen);
+    // Credits bought, a plan started, a new allowance: scheduled runs the account refused start now.
+    wakeIfChanged(app, u.id, acct);
     res.body = try res.arena.dupe(u8, out.items);
 }
 
@@ -608,20 +672,59 @@ test "only a membership starts a swarm or a tater-tot, and the last answer stand
     for ([_]Standing{ .not_member, .signed_out, .unknown }) |s| try std.testing.expect(refusal(s) != null);
     try std.testing.expect(lastStanding(io, 7, false) == null);
     const gen = garrett_seal.generation();
-    keep(io, 7, "{}", true, gen, "test@example.test");
+    keep(io, 7, "{}", true, gen, "test@example.test", 1);
     try std.testing.expectEqual(@as(?bool, true), lastStanding(io, 7, true));
     try std.testing.expect(lastStanding(io, 8, false) == null);
     try std.testing.expect(confirmedOwner(io, 7) != null and confirmedOwner(io, 8) == null);
-    keep(io, 7, "{}", false, gen, "test@example.test");
+    keep(io, 7, "{}", false, gen, "test@example.test", 1);
     try std.testing.expectEqual(@as(?bool, false), lastStanding(io, 7, false));
     garrett_seal.forget(io);
     forget(io);
-    keep(io, 7, "{}", true, gen, "test@example.test"); // A response from before logout cannot refill the cache.
+    keep(io, 7, "{}", true, gen, "test@example.test", 1); // A response from before logout cannot refill the cache.
     try std.testing.expect(lastStanding(io, 7, false) == null);
     try std.testing.expect(confirmedOwner(io, 7) == null);
 }
 
 const tt = std.testing;
+
+test "a run the account refused wakes once, when the account changed and can pay" {
+    const io = std.testing.io;
+    forget(io);
+    const gen = garrett_seal.generation();
+    const spent: Account = .{ .ok = true, .active = true, .plan = "agent", .month_on = true, .month_limit = 40, .month_remaining = 0, .wallet = 0 };
+    var bought = spent;
+    bought.wallet = 1000;
+    var capped = bought; // credits left, but the daily request cap refuses
+    capped.day_on = true;
+    capped.day_remaining = 0;
+    var next_day = capped;
+    next_day.day_remaining = 60;
+    next_day.day_reset += 86400;
+    try tt.expect(!spendable(spent));
+    try tt.expect(spendable(bought) and spendable(capped));
+    try tt.expect(!spendable(.{ .ok = true, .active = false, .wallet = 1000 })); // no active plan
+    try tt.expect(fingerprint(spent) != fingerprint(bought) and fingerprint(capped) != fingerprint(next_day));
+
+    keep(io, 7, "{}", false, gen, "", fingerprint(spent));
+    noteRefused(io, 7);
+    try tt.expect(!endsWait(io, 7, fingerprint(spent), spendable(spent))); // nothing changed
+    try tt.expect(!endsWait(io, 8, fingerprint(bought), true)); // someone else's account
+    try tt.expect(endsWait(io, 7, fingerprint(bought), true)); // credits bought: wake
+    try tt.expect(!endsWait(io, 7, fingerprint(next_day), true)); // once: nothing waits now
+
+    // Refused again with credits left (the daily cap): the same answer, polled every minute, never wakes it.
+    keep(io, 7, "{}", false, gen, "", fingerprint(capped));
+    noteRefused(io, 7);
+    try tt.expect(!endsWait(io, 7, fingerprint(capped), spendable(capped)));
+    try tt.expect(endsWait(io, 7, fingerprint(next_day), true)); // a new day's allowance: wake
+
+    // Refused with no account read yet (or after a start): the first answer that can pay wakes.
+    forget(io);
+    noteRefused(io, 7);
+    try tt.expect(!endsWait(io, 7, fingerprint(spent), false));
+    try tt.expect(endsWait(io, 7, fingerprint(spent), true));
+    forget(io);
+}
 
 test "billing handoff refreshes the cached plan, handles dashboard fallback, and refuses failed offers" {
     const fake = @import("../worker/fakehttp.zig");

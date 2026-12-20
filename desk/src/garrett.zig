@@ -201,6 +201,17 @@ pub const Account = struct {
         return true;
     }
 
+    /// The account apart from its use, as one number (never 0): what a plan change or a cancellation moves. The
+    /// poller's billing watch compares it, and watches purchased credits (`wallet`) for a rise on its own, because
+    /// using them lowers them, as using the allowances lowers what is left of those.
+    pub fn mark(a: *const Account) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(a.plan.str());
+        h.update(&[_]u8{ @intFromBool(a.known), @intFromBool(a.active), @intFromBool(a.agent_active), @intFromBool(a.member), @intFromBool(a.cancel) });
+        for ([_]i64{ a.access_until, a.day_limit, a.month_limit }) |n| h.update(std.mem.asBytes(&n));
+        return h.final() | 1;
+    }
+
     pub fn isFamily(a: *const Account) bool {
         return a.active and std.mem.eql(u8, a.plan.str(), "family");
     }

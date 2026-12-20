@@ -36,6 +36,7 @@ const loop_mod = @import("chat/loop.zig"); // loop mode: the /loop grammar, pace
 const chat_service = @import("chat/service.zig"); // a role's provider when the task names none: the host's default, and its key
 const garrett_model = @import("../config/garrett_model.zig"); // the Agent Garrett app runs every scheduled turn on its models
 const cf_oauth = @import("../config/cf_oauth.zig"); // a task owner's Cloudflare login covers their scheduled runs too
+const garrett_account = @import("../config/garrett_account.zig"); // a run the account refused waits for the account to change (mutual import)
 const modelcfg = @import("modelcfg"); // a MODULE (this dir's modelcfg.zig) — never a path import
 
 const App = http.App;
@@ -71,6 +72,10 @@ pub const Task = struct {
     last_status: []const u8 = "",
     fail_streak: i64 = 0,
     revisions: i64 = 0,
+    // The last run was refused by the Agent Garrett ACCOUNT (signed out, no plan, allowance and credits spent),
+    // not by anything in the task (recordBillingPause): the run is still owed, and garrett_account wakes the task
+    // when the account changes and can pay (wakeBillingPaused). Cleared by any run that ends (recordRunOutcome).
+    billing_paused: bool = false,
     base_url: []const u8 = "",
     model: []const u8 = "",
     api_key: []const u8 = "", // STORED on disk; NEVER echoed back out — encodeTask redacts it for HTTP
@@ -328,6 +333,7 @@ pub fn encodeTask(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), t: T
     try out.appendSlice(gpa, ",\"last_status\":");
     try http.jstr(gpa, out, t.last_status);
     try out.appendSlice(gpa, std.fmt.bufPrint(&nb, ",\"fail_streak\":{d},\"revisions\":{d}", .{ t.fail_streak, t.revisions }) catch return error.NoSpaceLeft);
+    try out.appendSlice(gpa, if (t.billing_paused) ",\"billing_paused\":true" else ",\"billing_paused\":false");
     try out.appendSlice(gpa, ",\"base_url\":");
     try http.jstr(gpa, out, t.base_url);
     try out.appendSlice(gpa, ",\"model\":");
@@ -597,6 +603,8 @@ pub fn listBrief(app: *App, gpa: std.mem.Allocator, uid: u64) []u8 {
             // Health surfaces where the veil actually looks: a sick task is visible (and fixable via
             // schedule_update) from any chat, not only from inside its own runs.
             if (t.fail_streak > 0) out.print(gpa, " | FAILING x{d}", .{t.fail_streak}) catch {};
+            // Not a fault to fix: the account refused the last run, and the task runs once the account can pay.
+            if (t.billing_paused) out.appendSlice(gpa, " | PAUSED: waiting for the Agent Garrett account, nothing to fix in the task") catch {};
             if (t.revisions > 0) out.print(gpa, " | self-tuned x{d}", .{t.revisions}) catch {};
             out.append(gpa, '\n') catch break;
         }
@@ -636,12 +644,80 @@ pub fn recordRunOutcome(app: *App, uid: u64, id: []const u8, ok: bool, note: []c
     var t = loadTask(app, alloc, uid, seg) orelse return 0;
     t.last_status = note[0..@min(note.len, 160)]; // engine-authored ASCII one-liners; the clip keeps the file tiny
     t.fail_streak = if (ok) 0 else t.fail_streak + 1;
+    t.billing_paused = false; // the run reached the model: the account let it
     if (!ok) {
         const backoff = failBackoffSecs(t.kind, t.every_min, t.fail_streak);
         if (backoff > 0) t.next_due = @max(t.next_due, now + backoff);
     }
     _ = saveTask(app, alloc, uid, t);
     return t.fail_streak;
+}
+
+/// How long a run the account refused waits before it is tried again, when nothing wakes it sooner. Never sooner
+/// than the task's own cadence (billingRetryDue).
+pub const BILLING_RETRY_S: i64 = 3600;
+
+/// When a run the account refused at `now` is tried again: its own next run, but no sooner than BILLING_RETRY_S
+/// from now. Pure. One rule for every kind: a one-shot's `next_due` is its past `at`, so it waits the hour; an
+/// "every" task keeps its own cadence when that is longer; a daily one keeps tomorrow's time. A paused run is
+/// never tried more often than the task would run, and at most once an hour while the account cannot pay.
+pub fn billingRetryDue(next_due: i64, now: i64) i64 {
+    return @max(next_due, now + BILLING_RETRY_S);
+}
+
+/// Record a run the Agent Garrett ACCOUNT refused: signed out, no active plan, or the allowance and the bought
+/// credits spent (llm.ACCOUNT_STOP). Written from the chat engine's completion path, like recordRunOutcome, but
+/// it is not a failure of the task. Nothing in the task broke and nothing in it can fix this, so fail_streak
+/// stays as it was. No repair posture follows, no backoff, and no "check the provider" lesson. The run is still
+/// owed: a one-shot that launchRun disabled is armed again, and garrett_account wakes the task as soon as the
+/// account changes and can pay (wakeBillingPaused). Until then it waits billingRetryDue.
+pub fn recordBillingPause(app: *App, uid: u64, id: []const u8, note: []const u8) void {
+    const seg = safeSeg(id);
+    if (seg.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const now = nowSecs(app.io);
+    {
+        sched_mtx.lockUncancelable(app.io);
+        defer sched_mtx.unlock(app.io);
+        var t = loadTask(app, alloc, uid, seg) orelse return;
+        t.last_status = note[0..@min(note.len, 160)];
+        t.billing_paused = true;
+        if (std.mem.eql(u8, t.kind, "once")) t.enabled = true; // launchRun consumed it; the run never happened
+        t.next_due = billingRetryDue(t.next_due, now);
+        _ = saveTask(app, alloc, uid, t);
+    }
+    // Outside the sched lock: garrett_account takes its own lock, and calls back into wakeBillingPaused with it free.
+    garrett_account.noteRefused(app.io, uid);
+}
+
+/// The account changed and can pay again (garrett_account, after an answer from the service): every enabled task
+/// of `uid` that the account paused is due NOW, so the scheduler's next tick (~5 s) starts it. Returns how many.
+pub fn wakeBillingPaused(app: *App, uid: u64) usize {
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = nowSecs(app.io);
+    const sd = std.fmt.allocPrint(arena, "{s}/u{d}/_sched", .{ app.data, uid }) catch return 0;
+    var dir = std.Io.Dir.cwd().openDir(app.io, sd, .{ .iterate = true }) catch return 0;
+    defer dir.close(app.io);
+    var woke: usize = 0;
+    var it = dir.iterate();
+    while (it.next(app.io) catch null) |ent| {
+        if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".json")) continue;
+        const id = safeSeg(ent.name[0 .. ent.name.len - 5]);
+        if (id.len == 0) continue;
+        const id_dup = arena.dupe(u8, id) catch continue;
+        sched_mtx.lockUncancelable(app.io);
+        defer sched_mtx.unlock(app.io);
+        var t = loadTask(app, arena, uid, id_dup) orelse continue;
+        if (!t.billing_paused or !t.enabled) continue;
+        t.billing_paused = false; // refused again, it pauses again and waits for the next change
+        t.next_due = @min(t.next_due, now);
+        if (saveTask(app, arena, uid, t)) woke += 1;
+    }
+    return woke;
 }
 
 /// Compose one run's FIRST MESSAGE: the prompt, the pinned details, then an engine-authored RUN CONTEXT block —
@@ -1622,6 +1698,57 @@ test "failBackoffSecs: only 'every' backs off, from the SECOND consecutive failu
     try std.testing.expectEqual(@as(i64, 172800), failBackoffSecs("every", 1440, 3));
     // a garbled interval is clamped like computeNextDue clamps it — never zero, never overflow
     try std.testing.expectEqual(@as(i64, 120), failBackoffSecs("every", 0, 2));
+}
+
+test "a run the account refused pauses its task: no failure, no repair posture, the one-shot kept, woken once it can pay" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(gpa, io, "zig-billing-pause-tmp");
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid: u64 = 920_002;
+    const note = "PAUSED by the account, not a task fault";
+    const now = nowSecs(io);
+    // An every-minute task with one real failure behind it, and a one-shot launchRun has just consumed.
+    try std.testing.expect(saveTask(&ta.app, a, uid, .{ .id = "watch-every", .name = "w", .prompt = "p", .kind = "every", .every_min = 1, .created = now - 120, .last_run = now, .next_due = now + 60, .fail_streak = 1 }));
+    try std.testing.expect(saveTask(&ta.app, a, uid, .{ .id = "report-once", .name = "r", .prompt = "p", .kind = "once", .at = now - 5, .last_run = now, .next_due = now - 5, .enabled = false }));
+    recordBillingPause(&ta.app, uid, "watch-every", note);
+    recordBillingPause(&ta.app, uid, "report-once", note);
+
+    const every = loadTask(&ta.app, a, uid, "watch-every").?;
+    try std.testing.expect(every.billing_paused and every.enabled);
+    try std.testing.expectEqual(@as(i64, 1), every.fail_streak); // neither added to nor cleared
+    try std.testing.expect(every.next_due >= now + BILLING_RETRY_S); // never a refused run a minute
+    try std.testing.expectEqualStrings(note, every.last_status);
+    const once = loadTask(&ta.app, a, uid, "report-once").?;
+    try std.testing.expect(once.billing_paused and once.enabled); // the run never happened: still owed
+    try std.testing.expectEqual(@as(i64, 0), once.fail_streak);
+    const msg = buildRunMessage(gpa, &once, "").?;
+    defer gpa.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "SELF-HEAL FIRST") == null); // nothing to repair
+    const brief = listBrief(&ta.app, gpa, uid);
+    defer gpa.free(brief);
+    try std.testing.expect(std.mem.indexOf(u8, brief, "PAUSED: waiting for the Agent Garrett account") != null);
+
+    // The account changed and can pay (garrett_account): both are due now, once.
+    try std.testing.expectEqual(@as(usize, 2), wakeBillingPaused(&ta.app, uid));
+    const woke = loadTask(&ta.app, a, uid, "watch-every").?;
+    try std.testing.expect(!woke.billing_paused and woke.next_due <= nowSecs(io));
+    try std.testing.expectEqual(@as(usize, 0), wakeBillingPaused(&ta.app, uid));
+
+    // A run that reaches the model clears a pause.
+    recordBillingPause(&ta.app, uid, "watch-every", note);
+    _ = recordRunOutcome(&ta.app, uid, "watch-every", true, "ok");
+    const ran = loadTask(&ta.app, a, uid, "watch-every").?;
+    try std.testing.expect(!ran.billing_paused and ran.fail_streak == 0);
+
+    // Never sooner than the task's own cadence, and at most once an hour while the account cannot pay.
+    try std.testing.expectEqual(now + BILLING_RETRY_S, billingRetryDue(now - 5, now));
+    try std.testing.expectEqual(now + 90_000, billingRetryDue(now + 90_000, now));
 }
 
 test "applySpecToTask: absent keeps, present replaces + validates the FINAL shape, change flags drive revisions" {

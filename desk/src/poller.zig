@@ -113,6 +113,12 @@ pub const Poller = struct {
     last_switches_s: i64 = 0, // the account's setup switches were last read (every 5 min, or on Refresh)
     last_routing_s: i64 = 0, // the routing table and the usage history were last read (0 = next tick)
     last_gar_s: i64 = 0, // Security tools snapshot throttle (only while connected; 3s while a deploy is in flight, else 20s)
+    // AFTER "BUY CREDITS" OR A PLAN CHANGE (doGarrettBilling): the purchase happens in the browser, where nothing
+    // tells this window it is done, so the account is read fresh until it changes (billingTick).
+    billing_from_s: i64 = 0, // when the billing page was opened; 0 = not watching
+    billing_last_s: i64 = 0, // the last fresh read while watching
+    billing_mark: u64 = 0, // the account when the page was opened (Account.mark); 0 = not known then
+    billing_wallet: i64 = -1, // the purchased credits then, lowered as they are spent: a purchase is a rise
     last_ds_s: i64 = 0, // training-set capture poll throttle (fast while recording so counts climb live)
     last_fam_s: i64 = 0, // family view poll throttle (only while a chat is on screen and NL_FAMILY_VIEW is on)
     last_sl_s: i64 = 0, // the sentinel on this computer: polled only while Settings draws it (store.sentinel_watch)
@@ -858,6 +864,7 @@ pub const Poller = struct {
                     self.refreshRouting();
                     self.refreshUsage(false);
                 }
+                self.billingTick(now_s);
             }
         }
 
@@ -1199,8 +1206,57 @@ pub const Poller = struct {
             return;
         }
         self.openUrl(url);
+        // Watch for the purchase or change: the account is read fresh until it differs from now (billingTick).
+        self.store.lock();
+        const known = self.store.garrett_acct.known;
+        self.billing_mark = if (known) self.store.garrett_acct.mark() else 0;
+        self.billing_wallet = self.store.garrett_acct.wallet;
+        self.store.unlock();
+        self.billing_from_s = Io.Timestamp.now(self.io, .real).toSeconds();
+        self.billing_last_s = self.billing_from_s;
         const reason = valueForKey(resp.body, "reason", &eb);
-        self.store.pushNotif(title, if (reason.len > 0) reason else "Opened in your browser. Finish there, then press Refresh.", 0);
+        self.store.pushNotif(title, if (reason.len > 0) reason else "Opened in your browser. Finish there, and this window updates by itself.", 0);
+    }
+
+    /// How long a billing page is watched for a purchase or plan change (doGarrettBilling).
+    const BILLING_WATCH_S: i64 = 20 * 60;
+
+    /// While a billing page is open in the browser: read the account fresh, past the server's kept answer, every
+    /// billingEvery seconds until it changes (billingChanged). Then the chat's credit row, the Settings card and the
+    /// usage counter all move together, the usage history is read again, and the watch ends. Before this, the kept
+    /// answer was dropped only when the page was asked for, before anything was paid; the next poll kept the old
+    /// balance for another minute, and the window showed "Out of credits" until the owner pressed Refresh. Reading
+    /// the account costs no allowance (the service counts it against its per-minute limit only).
+    fn billingTick(self: *Poller, now_s: i64) void {
+        if (self.billing_from_s == 0) return;
+        const since = now_s - self.billing_from_s;
+        if (since >= BILLING_WATCH_S) {
+            self.billing_from_s = 0;
+            return;
+        }
+        if (now_s - self.billing_last_s < billingEvery(since)) return;
+        self.billing_last_s = now_s;
+        self.readAccount(true, false);
+        self.store.lock();
+        const known = self.store.garrett_acct.known;
+        const mark = self.store.garrett_acct.mark();
+        const wallet = self.store.garrett_acct.wallet;
+        const can_spend = self.store.garrett_acct.canSpend();
+        self.store.unlock();
+        if (!known) return;
+        if (self.billing_mark == 0) {
+            // Not known when the page opened: the first answer is the "before".
+            self.billing_mark = mark;
+            self.billing_wallet = wallet;
+            return;
+        }
+        if (!billingChanged(self.billing_mark, self.billing_wallet, mark, wallet)) {
+            self.billing_wallet = @min(self.billing_wallet, wallet); // spent meanwhile: a purchase is a rise from here
+            return;
+        }
+        self.billing_from_s = 0;
+        self.refreshUsage(true);
+        self.store.pushNotif("Agent Garrett", if (can_spend) "Your account is updated. You can send again." else "Your account is updated.", 1);
     }
 
     fn doWebSync(self: *Poller, on: bool) void {
@@ -1335,6 +1391,12 @@ pub const Poller = struct {
     /// The signed-in account (plan, allowances, prices), read after every status poll while signed in.
     /// Signed out, the store's copy is cleared so nothing of the last account stays on screen.
     fn refreshAccount(self: *Poller, now: bool) void {
+        self.readAccount(now, now);
+    }
+
+    /// `fresh` reads past the server's kept answer; `switches_now` also reads the setup switches and Sentinel,
+    /// which the billing watch leaves to their own clock (billingTick reads every few seconds).
+    fn readAccount(self: *Poller, fresh: bool, switches_now: bool) void {
         const signed_in = blk: {
             self.store.lock();
             defer self.store.unlock();
@@ -1352,7 +1414,7 @@ pub const Poller = struct {
         }
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
-        const resp = netcli.garrettAccount(self.io, self.gpa, self.port(), tok, now) orelse return;
+        const resp = netcli.garrettAccount(self.io, self.gpa, self.port(), tok, fresh) orelse return;
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
         if (resp.status != 200) return;
         const acct = garrett_account.Account.parse(self.gpa, resp.body);
@@ -1366,7 +1428,7 @@ pub const Poller = struct {
         const switches = self.store.garrett_acct.set;
         if (acct.known or !self.store.garrett_acct.known) self.store.garrett_acct = acct;
         self.store.garrett_acct.set = switches;
-        const want_switches = now or !switches.known or Io.Timestamp.now(self.io, .real).toSeconds() - self.last_switches_s >= 300;
+        const want_switches = switches_now or !switches.known or Io.Timestamp.now(self.io, .real).toSeconds() - self.last_switches_s >= 300;
         if (!acct.known or !want_switches) return;
         self.store.unlock();
         defer self.store.lock();
@@ -3458,4 +3520,29 @@ fn testFamLog(seq: u64, kind: []const u8, from: []const u8, to: []const u8, fail
     @memcpy(r.to[0..to.len], to);
     r.to_len = @intCast(to.len);
     return r;
+}
+
+/// How often the billing watch reads the account, `since_s` after the billing page opened: every 5 s for the
+/// first 5 minutes, where nearly every purchase lands, then every 20 s, the normal poll's pace.
+fn billingEvery(since_s: i64) i64 {
+    return if (since_s < 300) 5 else 20;
+}
+
+/// Whether a fresh answer shows the purchase or change the billing watch waits for: the plan, its standing or its
+/// limits moved (Account.mark), or the purchased credits rose. Credits that only fell were spent, not bought, and
+/// -1 is "not reported", so a first report of none is no rise.
+fn billingChanged(mark_then: u64, wallet_then: i64, mark_now: u64, wallet_now: i64) bool {
+    return mark_now != mark_then or wallet_now > @max(wallet_then, 0);
+}
+
+test "the billing watch ends on a purchase or a plan change, not on credits being spent" {
+    try std.testing.expect(billingChanged(7, 0, 7, 1000)); // credits bought
+    try std.testing.expect(billingChanged(7, -1, 7, 1000)); // first credits on an account that reported none
+    try std.testing.expect(!billingChanged(7, -1, 7, 0)); // a balance first reported, and it is none
+    try std.testing.expect(billingChanged(7, 500, 9, 500)); // plan started, changed or cancelled
+    try std.testing.expect(!billingChanged(7, 500, 7, 480)); // credits spent while the page was open
+    try std.testing.expect(!billingChanged(7, 0, 7, 0)); // nothing happened yet
+    try std.testing.expectEqual(@as(i64, 5), billingEvery(0));
+    try std.testing.expectEqual(@as(i64, 5), billingEvery(299));
+    try std.testing.expectEqual(@as(i64, 20), billingEvery(300));
 }
