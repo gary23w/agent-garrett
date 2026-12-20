@@ -1,6 +1,6 @@
 # Desktop distribution
 
-These sources package Agent Garrett 1.1.62. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. Store submissions are separate from the desktop and Linux release.
+These sources package Agent Garrett 1.1.63. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. Store submissions are separate from the desktop and Linux release.
 
 ## Publish a prepared release
 
@@ -71,7 +71,7 @@ Build native amd64 and arm64 snaps. Verify strict confinement, the app version, 
 From the repository root, check the release links and hashes with a read-only GitHub CLI request.
 
 ```sh
-gh api repos/gary23w/agent-garrett/releases/tags/v1.1.62 | python3 packaging/dist/check-links.py
+gh api repos/gary23w/agent-garrett/releases/tags/v1.1.63 | python3 packaging/dist/check-links.py
 ```
 
 Use only disposable runners for jobs that install or remove system packages. Keep real profiles and signing credentials out of build archives, reports and test fixtures.
