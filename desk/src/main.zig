@@ -4349,7 +4349,7 @@ fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     y = settingSection(x, y, colw, "WHAT LEAVES THIS COMPUTER");
     y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
     y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
-    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), start it with garrett --private. It stays in private mode until you switch back here.", x, y, colw) + 6;
+    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), turn on private mode in Settings > General or start it with garrett --private. It stays in private mode until you switch back.", x, y, colw) + 6;
     return y + t.GAP;
 }
 
@@ -6943,7 +6943,7 @@ fn famStatusColor(st: store_mod.FamStatus) t.Color {
     return switch (st) {
         .running => t.yellow,
         .finished => t.green,
-        .failed => t.red,
+        .failed => t.redMark(), // a dot on the tab: nothing but its colour says it failed
         .interrupted => t.orange,
         .empty, .none => t.comment,
         .unknown => t.fg_dim,
@@ -7917,7 +7917,7 @@ fn barRow(r: t.Rect, label: [:0]const u8, vals: []const f32, samples: []const st
     while (i < n) : (i += 1) {
         const h = @max(1.0, vals[i] / maxv * gh);
         const bx = r.x + pad + @as(f32, @floatFromInt(i)) * slot;
-        const c = if (samples[i].ok) color else t.red;
+        const c = if (samples[i].ok) color else t.redMark();
         t.fillRect(@intFromFloat(bx), @intFromFloat(gy + gh - h), @intFromFloat(bw), @intFromFloat(h), c);
     }
     t.hline(@intFromFloat(r.x + pad), @intFromFloat(gy + gh + 1), @intFromFloat(gw), t.border);
@@ -8523,7 +8523,7 @@ fn drawChatRight(store: *Store, r: t.Rect, casts: []const store_mod.CastRow, tai
         const row = t.Rect{ .x = r.x + 6, .y = yy, .width = r.width - 12, .height = 17 };
         const row_hot = oc.run_len > 0 and t.hovering(row);
         if (row_hot) t.panel(row, t.bg_hl);
-        t.statusDot(@intFromFloat(r.x + 14), @intFromFloat(yy + 8), castStatusColor(oc.status));
+        t.statusDot(@intFromFloat(r.x + 14), @intFromFloat(yy + 8), if (oc.status == .failed) t.redMark() else castStatusColor(oc.status));
         t.textClip(oc.goalStr(), @intFromFloat(r.x + 24), @intFromFloat(yy + 2), 11, if (row_hot) t.fg else t.fg_dim, @intFromFloat(r.width - 70));
         t.text(t.z("r{d}", .{oc.round}), @intFromFloat(r.x + r.width - 40), @intFromFloat(yy + 2), 11, t.comment);
         if (row_hot) {
@@ -11045,14 +11045,37 @@ fn helpPara(s: []const u8, x: f32, y_in: f32, maxw: f32) f32 {
 /// over all chip labels), so the chips are flush left and every description starts at the same x — the per-label
 /// widths this replaces are why the page read as "all over the place". Returns true on click; the caller flips.
 fn settingRow(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, desc: [:0]const u8) bool {
+    return settingRowEx(x, y, w, label, on, true, desc);
+}
+
+fn settingRowEx(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, enabled: bool, desc: [:0]const u8) bool {
     const top = y.*;
     const stacked = ui.settings_colw - w < 240;
-    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, true);
+    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, enabled);
     const dx = if (stacked) x else x + w + 18;
     const dy = if (stacked) top + 42 else top + 6;
     const bottom = helpPara(desc, dx, dy, ui.settings_colw - (dx - x));
     y.* = @max(top + 34, bottom) + 18;
     return hit;
+}
+
+/// What the General page says beside the private mode switch.
+fn privateModeHelp(m: inference.Mode) [:0]const u8 {
+    if (!m.known) return "Not available: the local server has not answered yet, or is too old for private mode.";
+    if (!m.can_change) return "Only the owner of this server, at its own computer, can switch the mode.";
+    return if (m.private)
+        "ON: chats and swarms run on the model you pick in Models, not on Agent Garrett. click to switch back."
+    else
+        "runs chats and swarms on your own models: a model server on this computer, a provider key or your Cloudflare login. web tools and your account still go online.";
+}
+
+test "the private mode switch says why it cannot be used" {
+    const free = privateModeHelp(.{ .known = true, .can_change = true });
+    const guest = privateModeHelp(.{ .known = true });
+    try std.testing.expect(!std.mem.eql(u8, free, guest));
+    try std.testing.expect(std.mem.indexOf(u8, guest, "owner") != null);
+    try std.testing.expect(std.mem.startsWith(u8, privateModeHelp(.{}), "Not available"));
+    try std.testing.expect(std.mem.startsWith(u8, privateModeHelp(.{ .known = true, .can_change = true, .private = true }), "ON"));
 }
 
 fn drawSettings(store: *Store, frame: t.Rect) void {
@@ -11109,8 +11132,12 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     if (ui.settings_page == 4) {
         y = settingSection(x, y, colw, "APP UPDATES");
         y += @as(f32, @floatFromInt(drawMemText(updater.status(), x, y, 12, t.fg, colw))) * 16 + 12;
-        const update_phase = updater.phase.load(.acquire);
-        if (t.button(.{ .x = x, .y = y, .width = 180, .height = t.BTN_MD }, if (update_phase == .available) "Update & restart" else "Check for updates", t.red, update_phase == .available or update_phase == .current or update_phase == .failed)) updater.launch(update_phase == .available);
+        const update = updater.action();
+        if (t.button(.{ .x = x, .y = y, .width = @max(180, t.btnW(update.label, t.BTN_MD)), .height = t.BTN_MD }, update.label, t.red, update.does != .nothing)) switch (update.does) {
+            .check, .install => updater.launch(update.does == .install),
+            .store => store.pushCmd(store_mod.mkCmd(.open_url, "", updater.STORE_UPDATES)),
+            .nothing => {},
+        };
         y += t.BTN_MD + 20;
     }
     store.lock();
@@ -11240,6 +11267,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         tog_w = @max(tog_w, t.btnW(t.z("browser window: SHOWN", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("reasoning: ADVANCED", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("tool map: OFF", .{}), 32));
+        tog_w = @max(tog_w, t.btnW(t.z("private mode: OFF", .{}), 32));
         tog_w = @max(tog_w, t.btnW(size_name, 32));
 
         // ---- APPEARANCE & ACCESSIBILITY -------------------------------------------------------------------
@@ -11331,6 +11359,16 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             store.unlock();
             store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
         }
+
+        // PRIVATE MODE: the switch behind `garrett --private` and Settings > Models. The local server holds the mode
+        // and remembers it, so the label shows what the server last answered, never the click alone.
+        const mode = blk_mode: {
+            store.lock();
+            defer store.unlock();
+            break :blk_mode store.mode;
+        };
+        if (settingRowEx(x, &y, tog_w, if (mode.private) t.z("private mode: ON", .{}) else t.z("private mode: OFF", .{}), mode.private, mode.can_change, privateModeHelp(mode)))
+            store.pushCmd(store_mod.mkCmd(.garrett_mode, if (mode.private) "hosted" else "private", ""));
         y += 10;
     }
     // ---- chat model provider (the Chat tab's brain; casts use the same provider) ----

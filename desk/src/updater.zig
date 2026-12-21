@@ -54,6 +54,22 @@ pub fn status() []const u8 {
     };
 }
 
+/// The Store page that checks for updates and installs them. An install from the Store updates only there.
+pub const STORE_UPDATES = "ms-windows-store://downloadsandupdates";
+
+pub const Action = struct { label: [:0]const u8, does: enum { nothing, check, install, store } };
+
+/// What the update button says and does now. `nothing` draws it disabled: work is under way, or this copy cannot
+/// update itself. A Store install used to get that too, a dead button under "Open Microsoft Store to check".
+pub fn action() Action {
+    return switch (phase.load(.acquire)) {
+        .disabled => if (store_managed) .{ .label = "Open Microsoft Store", .does = .store } else .{ .label = "Check for updates", .does = .nothing },
+        .available => .{ .label = "Update & restart", .does = .install },
+        .current, .failed => .{ .label = "Check for updates", .does = .check },
+        .checking, .installing, .restart => .{ .label = "Check for updates", .does = .nothing },
+    };
+}
+
 pub fn configure(io: Io, gpa: std.mem.Allocator, version: []const u8, args: []const []const u8) void {
     context = .{ .io = io, .gpa = gpa, .version = version, .args = args };
     store_managed = distribution.isPackaged();
@@ -109,6 +125,10 @@ test "packaged installs cannot check or install a GitHub update" {
     launch(false);
     try std.testing.expectEqual(Phase.disabled, phase.load(.acquire));
     try std.testing.expect(std.mem.indexOf(u8, status(), "Microsoft Store") != null);
+    try std.testing.expectEqual(.store, action().does); // its button opens the Store instead of being dead
+    store_managed = false;
+    try std.testing.expectEqual(.nothing, action().does);
+    store_managed = true;
     phase.store(.available, .release);
     launch(true);
     try std.testing.expectEqual(Phase.available, phase.load(.acquire));

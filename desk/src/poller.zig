@@ -13,6 +13,7 @@ const netcli = @import("netcli.zig");
 const webapp = @import("webapp.zig");
 const garrett_account = @import("garrett.zig"); // Account.parse
 const inference = @import("inference.zig"); // Mode, Routing, History and Sources .parse
+const updater = @import("updater.zig"); // STORE_UPDATES, the one address besides https:// that may be opened
 const log = @import("log.zig");
 
 const Store = store_mod.Store;
@@ -243,7 +244,7 @@ pub const Poller = struct {
                 .sentinel_local_decide => self.doLocalSentinelDecide(c.idStr(), c.textStr()),
                 .garrett_remove => self.doGarrett(null),
                 // a "live ↗" on a Cloudflare deploy chip: the URL rides Command.text, the browser opens it
-                .open_url => if (std.mem.startsWith(u8, c.textStr(), "https://")) self.openUrl(c.textStr()),
+                .open_url => if (std.mem.startsWith(u8, c.textStr(), "https://") or std.mem.eql(u8, c.textStr(), updater.STORE_UPDATES)) self.openUrl(c.textStr()),
                 .dataset_start => self.doDataset(true, c.textStr()),
                 .dataset_stop => self.doDataset(false, ""),
                 .lineage_accept => self.doLineageDecide(c.idStr(), c.textStr(), true),

@@ -114,7 +114,7 @@ const garrett_dark_colors = [SLOT_COUNT]u32{
 };
 const garrett_light_colors = [SLOT_COUNT]u32{
     0xffffff, 0xf7f7f7, 0xf5f5f5, 0xcfcfcf, 0x2b2b2b, 0x5c5c5c, 0x5c5c5c, 0xd1d1d1,
-    0x000000, 0x4f4f4f, 0x000000, 0x4f4f4f, 0x4f4f4f, 0xa2a2a2, 0x4f4f4f, 0x4f4f4f,
+    0x000000, 0x4f4f4f, 0x000000, 0x4f4f4f, 0x4f4f4f, 0x111111, 0x4f4f4f, 0x4f4f4f,
 };
 
 /// The first three are the legacy nl-veil themes; they keep their places so a saved pick still resolves.
@@ -328,7 +328,7 @@ const seed_garrett_light =
     \\    green   = "#000000",
     \\    magenta = "#4f4f4f",
     \\    orange  = "#4f4f4f",
-    \\    red     = "#a2a2a2",
+    \\    red     = "#111111",
     \\    yellow  = "#4f4f4f",
     \\    teal    = "#4f4f4f",
     \\  },
@@ -370,25 +370,58 @@ const seed_matrix_first =
     \\
 ;
 
+/// The Light file as it was first shipped, with a pale grey `red` that made Quit, Stop and every error look disabled.
+/// Unedited copies are replaced, as for Matrix.
+const seed_garrett_light_first =
+    \\-- Agent Garrett Light (shipped): the site's light color mode, monochrome, in the mono face.
+    \\-- See dark.lua for the slot-by-slot commentary and PLUGINS.md for the authoring guide.
+    \\return {
+    \\  id      = "garrett-light",
+    \\  name    = "Agent Garrett Light",
+    \\  dark    = false,
+    \\  mono_ui = true,
+    \\  colors  = {
+    \\    bg      = "#ffffff",
+    \\    bg_dark = "#f7f7f7",
+    \\    bg_hl   = "#f5f5f5",
+    \\    bg_sel  = "#cfcfcf",
+    \\    fg      = "#2b2b2b",
+    \\    fg_dim  = "#5c5c5c",
+    \\    comment = "#5c5c5c",
+    \\    border  = "#d1d1d1",
+    \\    blue    = "#000000",
+    \\    cyan    = "#4f4f4f",
+    \\    green   = "#000000",
+    \\    magenta = "#4f4f4f",
+    \\    orange  = "#4f4f4f",
+    \\    red     = "#a2a2a2",
+    \\    yellow  = "#4f4f4f",
+    \\    teal    = "#4f4f4f",
+    \\  },
+    \\}
+    \\
+;
+
 /// Write the shipped theme files into `dir` when absent. A file the user edited is never overwritten — the
-/// workspace belongs to the user once seeded. The one exception is not an edit: a matrix.lua that is byte for byte
-/// the file first shipped (seed_matrix_first) is replaced by today's.
+/// workspace belongs to the user once seeded. The one exception is not an edit: a file that is byte for byte one
+/// that shipped earlier (seed_matrix_first, seed_garrett_light_first) is replaced by today's.
 pub fn seedDir(io: std.Io, dir: std.Io.Dir) void {
-    const seeds = [_]struct { file: []const u8, body: []const u8 }{
+    const seeds = [_]struct { file: []const u8, body: []const u8, first: []const u8 = "" }{
         .{ .file = "dark.lua", .body = seed_dark },
         .{ .file = "light.lua", .body = seed_light },
-        .{ .file = "matrix.lua", .body = seed_matrix },
+        .{ .file = "matrix.lua", .body = seed_matrix, .first = seed_matrix_first },
         .{ .file = "garrett-dark.lua", .body = seed_garrett_dark },
-        .{ .file = "garrett-light.lua", .body = seed_garrett_light },
+        .{ .file = "garrett-light.lua", .body = seed_garrett_light, .first = seed_garrett_light_first },
     };
+    var buf: [@max(seed_matrix_first.len, seed_garrett_light_first.len) + 1]u8 = undefined;
     for (seeds) |s| {
-        if (dir.access(io, s.file, .{})) |_| continue else |_| {}
+        if (dir.access(io, s.file, .{})) |_| {
+            if (s.first.len == 0) continue;
+            const have = dir.readFile(io, s.file, &buf) catch continue;
+            if (!std.mem.eql(u8, have, s.first)) continue;
+        } else |_| {}
         dir.writeFile(io, .{ .sub_path = s.file, .data = s.body }) catch {};
     }
-    var buf: [seed_matrix_first.len + 1]u8 = undefined;
-    if (dir.readFile(io, "matrix.lua", &buf)) |have| {
-        if (std.mem.eql(u8, have, seed_matrix_first)) dir.writeFile(io, .{ .sub_path = "matrix.lua", .data = seed_matrix }) catch {};
-    } else |_| {}
 }
 
 test "an unedited first Matrix file takes today's palette; an edited one is left alone" {
@@ -413,6 +446,24 @@ test "an unedited first Matrix file takes today's palette; an edited one is left
     var eb: [200]u8 = undefined;
     const t = try parseTheme(std.testing.allocator, io, seed_matrix, &eb);
     try std.testing.expectEqualSlices(u32, &matrix_colors, &t.colors);
+}
+
+test "an unedited first Light file loses its pale grey red; an edited one is left alone" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "garrett-light.lua", .data = seed_garrett_light_first });
+    seedDir(io, tmp.dir);
+    try std.testing.expectEqualStrings(seed_garrett_light, try tmp.dir.readFile(io, "garrett-light.lua", &buf));
+
+    const edited = seed_garrett_light_first ++ "-- mine\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "garrett-light.lua", .data = edited });
+    seedDir(io, tmp.dir);
+    try std.testing.expectEqualStrings(edited, try tmp.dir.readFile(io, "garrett-light.lua", &buf));
 }
 
 // ---------------------------------------------------------------------------------------------

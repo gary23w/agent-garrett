@@ -146,7 +146,7 @@ const garrett_light_palette = Palette{
     .green = hex("000000"),
     .magenta = hex("4f4f4f"),
     .orange = hex("4f4f4f"),
-    .red = hex("a2a2a2"),
+    .red = hex("111111"),
     .yellow = hex("4f4f4f"),
     .teal = hex("4f4f4f"),
 };
@@ -443,6 +443,30 @@ fn luma(c: Color) f32 {
 /// widget that must pick its own colours (a vendor-branded button) instead of taking a theme var.
 pub fn isDarkPalette() bool {
     return luma(bg) < 128;
+}
+
+/// `red` for a mark that says "failed" by its colour alone: a status dot, a chart bar. On the monochrome Light
+/// palette `red` is as dark as `green`, so a failed mark is drawn pale there. Labels and buttons use `red`.
+pub fn redMark() Color {
+    return if (isDarkPalette()) red else withAlpha(red, 100);
+}
+
+test "Light: red reads as text, and a failed mark still differs from a good one" {
+    const p = garrett_light_palette;
+    // The old pale grey was as light as a disabled control: a label must be darker than the disabled one.
+    try std.testing.expect(luma(p.red) < luma(p.comment));
+    const was = .{ bg, red };
+    defer {
+        bg = was[0];
+        red = was[1];
+    }
+    bg = p.bg;
+    red = p.red;
+    try std.testing.expect(luma(blend(p.bg, redMark(), 100.0 / 255.0)) - luma(p.green) > 100);
+    try std.testing.expect(redMark().a < 255);
+    bg = garrett_dark_palette.bg;
+    red = garrett_dark_palette.red;
+    try std.testing.expectEqual(garrett_dark_palette.red, redMark());
 }
 
 // ---- design tokens: ONE spacing/sizing scale for the whole shell ----
