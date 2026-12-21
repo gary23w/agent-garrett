@@ -106,10 +106,10 @@ const CHAT_GRID_ALPHA: u8 = 58;
 // Titlebar interactive zones — ONE definition shared by drawTitlebar (pixels) and handleWindowChrome
 // (drag hit-test) so the drag zone and the rendered rects can't drift apart.
 fn tbFileRect() t.Rect {
-    return .{ .x = 104, .y = 5, .width = 46, .height = TITLE_H - 10 };
+    return .{ .x = 36, .y = 5, .width = 46, .height = TITLE_H - 10 };
 }
 fn tbThemeRect() t.Rect {
-    return .{ .x = 158, .y = 5, .width = 146, .height = TITLE_H - 10 };
+    return .{ .x = 90, .y = 5, .width = 146, .height = TITLE_H - 10 };
 }
 
 const WindowButtons = struct {
@@ -1268,9 +1268,8 @@ fn toggleMaximize() void {
 fn drawTitlebar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, 0, @intFromFloat(sw), TITLE_H, t.bg_dark);
-    // mark + wordmark
+    // mark only (no wordmark)
     t.drawMark(18, TITLE_H / 2, 9, false);
-    t.text(t.z("Garrett", .{}), 32, (TITLE_H - 15) / 2, 15, t.fg);
     // File menu button (rect shared with handleWindowChrome so the drag zone matches the pixels)
     const fr = tbFileRect();
     if (t.hovering(fr) or ui.file_menu) t.panel(fr, t.bg_hl);
