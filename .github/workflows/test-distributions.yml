@@ -34,12 +34,12 @@ jobs:
           sudo apt-get install -qy rpm
           mkdir candidates
           for arch in x86_64 arm64; do
-            file="agent-garrett-1.1.64-linux-$arch.tar.gz"
-            curl -fLsS --retry 3 -o "$file" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.64/$file"
+            file="agent-garrett-1.1.65-linux-$arch.tar.gz"
+            curl -fLsS --retry 3 -o "$file" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.65/$file"
             PYTHONPATH=packaging/dist python3 -c 'from pathlib import Path; import sys,linux; linux.rebuild_rpm(Path(sys.argv[1]),Path("candidates"),sys.argv[2])' "$file" "$arch"
           done
           cd candidates
-          sha256sum *.rpm | tee SHA256SUMS-rpm-v1.1.64.txt
+          sha256sum *.rpm | tee SHA256SUMS-rpm-v1.1.65.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rpm-candidates
@@ -52,17 +52,17 @@ jobs:
       matrix:
         include:
           - os: fedora:latest
-            file: agent-garrett-1.1.64-1.x86_64.rpm
+            file: agent-garrett-1.1.65-1.x86_64.rpm
           - os: fedora:latest
             runner: ubuntu-24.04-arm
-            file: agent-garrett-1.1.64-1.aarch64.rpm
+            file: agent-garrett-1.1.65-1.aarch64.rpm
           - os: opensuse/tumbleweed:latest
-            file: agent-garrett-1.1.64-1.x86_64.rpm
+            file: agent-garrett-1.1.65-1.x86_64.rpm
           - os: opensuse/tumbleweed:latest
             runner: ubuntu-24.04-arm
-            file: agent-garrett-1.1.64-1.aarch64.rpm
+            file: agent-garrett-1.1.65-1.aarch64.rpm
           - os: archlinux:base
-            file: agent-garrett-bin-1.1.64-1-x86_64.pkg.tar.zst
+            file: agent-garrett-bin-1.1.65-1-x86_64.pkg.tar.zst
     runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     container: ${{ matrix.os }}
     timeout-minutes: 15
@@ -90,7 +90,7 @@ jobs:
             remove=(pacman -R --noconfirm agent-garrett-bin)
           fi
           fetch() {
-            curl -fLsS --retry 3 -o "$1" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.64/$1"
+            curl -fLsS --retry 3 -o "$1" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.65/$1"
             awk -v file="$1" '$2 == file' packaging/dist/checksums.txt | sha256sum -c -
           }
           fetch "$PKG"
@@ -104,19 +104,19 @@ jobs:
           echo preserved > "$HOME/.local/share/garrett/data/test"
           if command -v dnf >/dev/null && [[ "$PKG" == *.rpm ]]; then
             # Upgrade from the previous release's RPM.
-            old="agent-garrett-1.1.63-1.$(uname -m).rpm"
-            curl -fLsS --retry 3 -o "$old" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.63/$old"
+            old="agent-garrett-1.1.64-1.$(uname -m).rpm"
+            curl -fLsS --retry 3 -o "$old" "https://github.com/gary23w/agent-garrett/releases/download/v1.1.64/$old"
             case "$old" in
-              *.x86_64.rpm) echo "dd34bbc9cf929163cad22ba0d41a1a9af4ef9a94067913da0205d1ad42fd2236  $old" ;;
-              *.aarch64.rpm) echo "2d15b7699ec98ac3a6b06a1bbb5c1f9d5fea306822ccf5f6819e48f34a12a434  $old" ;;
+              *.x86_64.rpm) echo "077d72530230d9f91d75d22c576178d6f4ac7b3c6aa5087e135aa88ed06e4c05  $old" ;;
+              *.aarch64.rpm) echo "07983d7ec7a4a84db4d64add287a0154dccbe469980ec84374dc495b7f13724c  $old" ;;
             esac | sha256sum -c -
             dnf -y install "./$old"
-            test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' agent-garrett)" = 1.1.63-1
+            test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' agent-garrett)" = 1.1.64-1
           fi
           for n in 1 2; do
             "${install[@]}" "./$PKG"
-            if [[ "$PKG" == *.rpm ]]; then test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' agent-garrett)" = 1.1.64-1; fi
-            python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.64
+            if [[ "$PKG" == *.rpm ]]; then test "$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' agent-garrett)" = 1.1.65-1; fi
+            python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.65
             "${remove[@]}"
             test ! -e /usr/bin/agent-garrett
             grep -qx preserved "$HOME/.local/share/garrett/data/test"
@@ -138,7 +138,7 @@ jobs:
           sudo apt-get install -y ./pacstall.deb
           cd packaging/dist/templates
           pacstall -P -I ./agent-garrett-deb.pacscript
-          python3 ../smoke-managed.py /usr/bin/agent-garrett 1.1.64
+          python3 ../smoke-managed.py /usr/bin/agent-garrett 1.1.65
           pacstall -P -R agent-garrett-deb
           test ! -e /usr/bin/agent-garrett
   repositories:
