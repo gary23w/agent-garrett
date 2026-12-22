@@ -133,6 +133,9 @@ Copy-Item -LiteralPath $AppPath -Destination (Join-Path $stage 'garrett.exe')
 Copy-Item -LiteralPath $NeuronPath -Destination (Join-Path $stage 'bin\neuron.exe')
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $stage 'LICENSE')
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'desk\assets\fonts\OFL.txt') -Destination (Join-Path $stage 'licenses\OpenDyslexic-OFL.txt')
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'desk\assets\fonts\geist\OFL.txt') -Destination (Join-Path $stage 'licenses\Geist-OFL.txt')
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'desk\assets\fonts\jetbrains-mono\OFL.txt') -Destination (Join-Path $stage 'licenses\JetBrainsMono-OFL.txt')
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'web\public\vendor\THREE-LICENSE.txt') -Destination (Join-Path $stage 'licenses\three.js-LICENSE.txt')
 # No veil-install.txt: this distribution is updated exclusively through the Store.
 # Generate required resolutions from the actual app artwork, preserving its alpha channel.
 Add-Type -AssemblyName System.Drawing

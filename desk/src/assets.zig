@@ -11,10 +11,9 @@
 //! main.zig / theme.zig / tray.zig): a source checkout that edits desk/assets/ still wins nothing, but a
 //! corrupt embed or an unsupported decoder can still fall through to the previous behaviour.
 //!
-//! NOT embedded on purpose: the regular UI + mono faces. Those resolve ABSOLUTE system paths
-//! (C:/Windows/Fonts/calibri.ttf, /System/Library/Fonts/..., /usr/share/fonts/...) which are already
-//! CWD-independent and therefore already correct in a bundle. Embedding them would cost megabytes for
-//! nothing. Only the faces we actually ship (OpenDyslexic, SIL OFL — see assets/fonts/OFL.txt) are here.
+//! The UI and mono faces are the site's own, Geist and JetBrains Mono (SIL OFL, see assets/fonts/geist/OFL.txt
+//! and assets/fonts/jetbrains-mono/OFL.txt), so the app reads the same on every OS. The system faces are the
+//! fallback, and fill in the few math symbols those two do not have (brandFont).
 
 const std = @import("std");
 const rl = @import("raylib");
@@ -27,6 +26,92 @@ pub const icon48_png: []const u8 = @embedFile("desk_icon48_png");
 
 pub const dyslexic_regular_ttf: []const u8 = @embedFile("desk_opendyslexic_regular_ttf");
 pub const dyslexic_bold_ttf: []const u8 = @embedFile("desk_opendyslexic_bold_ttf");
+
+/// The site's faces: Geist for reading, its Black weight for page headings, JetBrains Mono for code and data.
+pub const Face = enum { ui, ui_bold, heading, mono, mono_bold };
+
+fn faceBytes(face: Face) []const u8 {
+    return switch (face) {
+        .ui => @embedFile("desk_geist_regular_ttf"),
+        .ui_bold => @embedFile("desk_geist_bold_ttf"),
+        .heading => @embedFile("desk_geist_black_ttf"),
+        .mono => @embedFile("desk_jetbrains_regular_ttf"),
+        .mono_bold => @embedFile("desk_jetbrains_bold_ttf"),
+    };
+}
+
+/// One bundled face on its own, ASCII only.
+pub fn plainFont(face: Face, size: i32) ?rl.Font {
+    const f = rl.loadFontFromMemory(".ttf", faceBytes(face), size, null) catch return null;
+    return if (f.glyphCount > 0) f else null;
+}
+
+/// The site's own moon and sun (color-mode.js), rendered white so a tint colours them.
+pub fn modeIcon(moon: bool) ?rl.Texture2D {
+    const img = rl.loadImageFromMemory(".png", if (moon) @embedFile("desk_mode_moon_png") else @embedFile("desk_mode_sun_png")) catch return null;
+    defer rl.unloadImage(img);
+    var tex = rl.loadTextureFromImage(img) catch return null;
+    rl.genTextureMipmaps(&tex);
+    rl.setTextureFilter(tex, .trilinear);
+    return tex;
+}
+
+const ATLAS_PADDING = 4; // raylib's own padding for TTF atlases
+
+/// Rasterize a bundled face at `size`, taking the codepoints it does not have from the first of `fallbacks` that
+/// loads. raylib draws '?' for a glyph missing from the atlas, and neither face covers all of the math the chat
+/// renders, so both go into one atlas with their baselines lined up. Null when the bundled face did not load.
+pub fn brandFont(face: Face, size: i32, codepoints: []const i32, fallbacks: []const [:0]const u8) ?rl.Font {
+    const own = rl.loadFontData(faceBytes(face), size, codepoints, .default) catch return null;
+    var missing: [512]i32 = undefined;
+    var n: usize = 0;
+    for (codepoints) |cp| {
+        if (hasGlyph(own, cp)) continue;
+        if (n == missing.len) break;
+        missing[n] = cp;
+        n += 1;
+    }
+    var extra: []rl.GlyphInfo = &.{};
+    for (fallbacks) |path| {
+        if (n == 0) break;
+        const bytes = rl.loadFileData(path) catch continue;
+        defer rl.unloadFileData(bytes);
+        extra = rl.loadFontData(bytes, size, missing[0..n], .default) catch continue;
+        const shift = if (baseline(bytes, size)) |theirs| (baseline(faceBytes(face), size) orelse theirs) - theirs else 0;
+        for (extra) |*g| g.offsetY += shift;
+        break;
+    }
+    // One raylib allocation, because unloadFont frees the glyph array as one.
+    const total = own.len + extra.len;
+    const all: [*]rl.GlyphInfo = @ptrCast(@alignCast(rl.memAlloc(@intCast(total * @sizeOf(rl.GlyphInfo)))));
+    @memcpy(all[0..own.len], own);
+    @memcpy(all[own.len..total], extra);
+    rl.memFree(own.ptr);
+    if (extra.len > 0) rl.memFree(extra.ptr);
+    const image, const recs = rl.genImageFontAtlas(all[0..total], size, ATLAS_PADDING, 0) catch {
+        rl.unloadFontData(all[0..total]);
+        return null;
+    };
+    defer rl.unloadImage(image);
+    const texture = rl.loadTextureFromImage(image) catch {
+        rl.unloadFontData(all[0..total]);
+        rl.memFree(recs.ptr);
+        return null;
+    };
+    return .{ .baseSize = size, .glyphCount = @intCast(total), .glyphPadding = ATLAS_PADDING, .texture = texture, .recs = recs.ptr, .glyphs = all };
+}
+
+fn hasGlyph(glyphs: []const rl.GlyphInfo, cp: i32) bool {
+    for (glyphs) |g| if (g.value == cp) return true;
+    return false;
+}
+
+/// Where 'H' stands, in pixels from the top of the line: the baseline of the face at `size`.
+fn baseline(bytes: []const u8, size: i32) ?i32 {
+    const g = rl.loadFontData(bytes, size, &.{'H'}, .default) catch return null;
+    defer rl.unloadFontData(g);
+    return if (g.len == 1) g[0].offsetY + g[0].image.height else null;
+}
 
 /// Decode the window/taskbar/tray icon from the embedded PNG. Caller owns the image (rl.unloadImage).
 pub fn iconImage() ?rl.Image {
@@ -101,8 +186,8 @@ test "the embedded art is real PNG at a resolution the icon mip chain can use" {
 }
 
 test "the embedded faces are real sfnt TrueType, not a stub or a text file" {
-    for ([_][]const u8{ dyslexic_regular_ttf, dyslexic_bold_ttf }) |ttf| {
-        try std.testing.expect(ttf.len > 100 * 1024);
+    for ([_][]const u8{ dyslexic_regular_ttf, dyslexic_bold_ttf, faceBytes(.ui), faceBytes(.ui_bold), faceBytes(.heading), faceBytes(.mono), faceBytes(.mono_bold) }) |ttf| {
+        try std.testing.expect(ttf.len > 60 * 1024);
         // sfnt version 1.0 — the tag stb_truetype needs to see; "OTTO"/"true"/HTML/JSON all fail here
         try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x01, 0x00, 0x00 }, ttf[0..4]);
         try std.testing.expect(std.mem.readInt(u16, ttf[4..6], .big) > 0); // numTables

@@ -239,8 +239,8 @@ fn mkBuiltin(id_s: []const u8, name_s: []const u8, dark: bool, mono: bool, pal: 
 pub fn initThemes() void {
     if (builtins_ready) return;
     // Agent Garrett has two themes, light and dark, the dashboard's two color modes.
-    reg[0] = mkBuiltin("garrett-dark", "Dark", true, true, garrett_dark_palette);
-    reg[1] = mkBuiltin("garrett-light", "Light", false, true, garrett_light_palette);
+    reg[0] = mkBuiltin("garrett-dark", "Dark", true, false, garrett_dark_palette);
+    reg[1] = mkBuiltin("garrett-light", "Light", false, false, garrett_light_palette);
     reg_count = 2;
     cur_theme = 1; // Light, the site's own default color mode
     builtins_ready = true;
@@ -260,11 +260,27 @@ pub fn activeMonoUi() bool {
 pub fn activeSquare() bool {
     return builtins_ready and std.mem.startsWith(u8, reg[cur_theme].id(), "garrett-");
 }
+pub fn activeDark() bool {
+    return !builtins_ready or reg[cur_theme].dark;
+}
+/// The ground of a page's own panels. Agent Garrett's themes let the rain through them faintly, as the site's
+/// workspace does. Never for anything drawn over other content.
+pub fn cardFill() Color {
+    return if (activeSquare()) withAlpha(bg_dark, if (activeDark()) 120 else 150) else bg_dark;
+}
+/// Small labels over data: the mono face in Agent Garrett's themes, as on the site.
+pub fn dataLabel(s: [:0]const u8, x: i32, y: i32, size: i32, c: Color) void {
+    if (activeSquare()) textMono(s, x, y, size, c) else text(s, x, y, size, c);
+}
+/// Page headings: the site's near-white on dark, black on light. Other themes keep their own text color.
+pub fn heading() Color {
+    if (!activeSquare()) return fg;
+    return if (activeDark()) hex("f3f3f3") else Color.black;
+}
 /// The brand mark's tint. The mark art is a white figure: white on a dark theme, black on a light one,
 /// the way the site shows it in each color mode.
 fn markTint() Color {
-    const dark = !builtins_ready or reg[cur_theme].dark;
-    const v: u8 = if (dark) 255 else 0;
+    const v: u8 = if (activeDark()) 255 else 0;
     return .{ .r = v, .g = v, .b = v, .a = 255 };
 }
 pub fn activeId() []const u8 {
@@ -302,6 +318,17 @@ pub fn advanceTheme() []const u8 {
     if (reg_count == 0) return "light";
     applyIndex((cur_theme + 1) % reg_count);
     return activeId();
+}
+
+/// The mode a press of the theme button switches to when it only flips Agent Garrett's Light and Dark; null when
+/// workspace themes are in the cycle too, and the button names the current one instead.
+pub fn otherMode() ?enum { light, dark } {
+    if (!builtins_ready or reg_count == 0) return null;
+    const next = reg[(cur_theme + 1) % reg_count].id();
+    const light = std.mem.eql(u8, activeId(), "garrett-light");
+    if (light and std.mem.eql(u8, next, "garrett-dark")) return .dark;
+    if (std.mem.eql(u8, activeId(), "garrett-dark") and std.mem.eql(u8, next, "garrett-light")) return .light;
+    return null;
 }
 
 /// Legacy persistence bridge: the desk once wrote a u8 scheme (0 dark / 1 light / 2 matrix). Map it to an
@@ -595,6 +622,7 @@ pub fn foldAscii(dst: []u8, src: []const u8) usize {
 var ui_font: ?rl.Font = null;
 var mono_font: ?rl.Font = null;
 var strong_font: ?rl.Font = null;
+var heading_font: ?rl.Font = null; // page headings, Geist Black
 var em_font: ?rl.Font = null;
 var mark_tex: ?rl.Texture = null;
 var mark_tex_attempted: bool = false;
@@ -623,18 +651,24 @@ fn scrubTransparentRgb(img: *rl.Image) void {
 pub fn swapFont(f: rl.Font) f32 {
     if (ui_font) |old| rl.unloadFont(old);
     ui_font = f;
-    face_comp = computeFaceComp(f);
+    face_comp = computeFaceComp(f, CAP_MAX);
     return face_comp;
 }
 
 pub fn setFont(f: rl.Font) void {
     log.trace("theme.setFont", .{});
-    face_comp = computeFaceComp(f);
+    face_comp = computeFaceComp(f, CAP_MAX);
     ui_font = f;
 }
 pub fn setMono(f: rl.Font) void {
     log.trace("theme.setMono", .{});
+    mono_comp = computeFaceComp(f, CAP_TARGET); // columns were sized for a narrower mono
     mono_font = f;
+}
+/// Install (or clear) the page heading face. null = headings use the ordinary UI face.
+pub fn swapHeading(f: ?rl.Font) void {
+    if (heading_font) |old| rl.unloadFont(old);
+    heading_font = f;
 }
 /// Install (or clear) the BOLD chat variant, unloading any previous atlas. null = no distinct bold face —
 /// strong text falls back to a synthetic double-strike of the regular face.
@@ -703,6 +737,13 @@ fn uploadMark(img: *rl.Image) bool {
     } else |_| {}
     return false;
 }
+const HEADING_MIN = 18; // the smallest size a page heading or a headline number is drawn at
+fn fontFor(size: i32) rl.Font {
+    if (size >= HEADING_MIN and !activeMonoUi()) {
+        if (heading_font) |f| return f;
+    }
+    return theFont();
+}
 fn theFont() rl.Font {
     // A mono_ui theme (e.g. Matrix): the WHOLE shell renders in the mono (code) face — the console font is
     // as much the theme as the palette. This also overrides the dyslexia face while such a theme is active;
@@ -729,7 +770,9 @@ fn theMono() rl.Font {
 
 var ui_scale: f32 = 1.0;
 var face_comp: f32 = 1.0;
+var mono_comp: f32 = 1.0;
 const CAP_TARGET: f32 = 0.64; // Calibri-ish cap-height/em — the app was designed against it
+const CAP_MAX: f32 = 0.69; // taller faces come down to this, so small text in Geist stays as easy to read
 const SCALE_MAX: f32 = 1.65;
 
 pub fn setUiScale(s: f32) void {
@@ -742,15 +785,15 @@ pub fn uiScale() f32 {
 }
 
 /// Cap-height-based optical compensation for a freshly loaded UI face: measure the 'H' glyph's bitmap
-/// height against the load size and scale toward CAP_TARGET. Clamped — a degenerate atlas can't blow the
+/// height against the load size and bring it between CAP_TARGET and `max`. Clamped — a degenerate atlas can't blow the
 /// layout up or shrink it away.
-fn computeFaceComp(f: rl.Font) f32 {
+fn computeFaceComp(f: rl.Font, max: f32) f32 {
     if (f.glyphCount <= 0 or f.baseSize <= 0) return 1.0;
     const idx: usize = @intCast(std.math.clamp(rl.getGlyphIndex(f, 'H'), 0, f.glyphCount - 1));
     const h = f.recs[idx].height;
     if (h > 1) {
         const ratio = h / @as(f32, @floatFromInt(f.baseSize));
-        return std.math.clamp(CAP_TARGET / ratio, 0.9, 1.45);
+        return std.math.clamp(std.math.clamp(ratio, CAP_TARGET, max) / ratio, 0.9, 1.45);
     }
     return 1.0;
 }
@@ -759,7 +802,7 @@ fn scaledUi(size: i32) f32 {
     return @round(@as(f32, @floatFromInt(size)) * uiScale());
 }
 fn scaledMono(size: i32) f32 {
-    return @round(@as(f32, @floatFromInt(size)) * @min(SCALE_MAX, ui_scale)); // user size only — the mono face is unchanged
+    return @round(@as(f32, @floatFromInt(size)) * @min(SCALE_MAX, ui_scale * mono_comp));
 }
 
 // A real TTF carries its own advances, so extra tracking makes text look spaced-out. Keep it near zero
@@ -783,12 +826,12 @@ pub fn rowH() f32 {
 
 pub fn text(s: [:0]const u8, x: i32, y: i32, size: i32, c: Color) void {
     const px = scaledUi(size);
-    rl.drawTextEx(theFont(), s, .{ .x = @floatFromInt(x), .y = @floatFromInt(y) }, px, spacingFor(px), c);
+    rl.drawTextEx(fontFor(size), s, .{ .x = @floatFromInt(x), .y = @floatFromInt(y) }, px, spacingFor(px), c);
 }
 
 pub fn measure(s: [:0]const u8, size: i32) i32 {
     const px = scaledUi(size);
-    return @intFromFloat(rl.measureTextEx(theFont(), s, px, spacingFor(px)).x);
+    return @intFromFloat(rl.measureTextEx(fontFor(size), s, px, spacingFor(px)).x);
 }
 
 /// Monospace draw (log console) — fixed advances so aligned columns actually align.

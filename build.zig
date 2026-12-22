@@ -91,6 +91,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("app.js", .{ .root_source_file = b.path("web/public/app.js") });
     exe.root_module.addAnonymousImport("styles.css", .{ .root_source_file = b.path("web/public/styles.css") });
     addChatWorkspace(b, exe.root_module);
+    addBrandAssets(b, exe.root_module);
     exe.root_module.addAnonymousImport("models.json", .{ .root_source_file = b.path("web/public/models.json") });
     exe.root_module.addImport("host_clock", host_clock);
     exe.root_module.addImport("dashboard_chat", dashboard_chat);
@@ -203,6 +204,7 @@ pub fn build(b: *std.Build) void {
     }
     tests.root_module.addAnonymousImport("garrett-mark.png", .{ .root_source_file = b.path("desk/assets/icon16x16.png") });
     addChatWorkspace(b, tests.root_module);
+    addBrandAssets(b, tests.root_module);
     addLua(b, tests.root_module); // src/plug/* tests bind the embedded Lua
     // The suite is server-side only and never links raylib, so it always sees gui=false — a test module that
     // pulled the GUI in would need GL on every CI box, which is exactly what -Dapp=false exists to avoid.
@@ -229,6 +231,25 @@ pub fn build(b: *std.Build) void {
     compile_tests.dependOn(&tests.step);
     compile_tests.dependOn(&modelcfg_tests.step);
     compile_tests.dependOn(&clock_tests.step);
+}
+
+/// The site's fonts and its 3D rain, embedded so the web app looks the same with no network. web_brand_assets is
+/// the one list: src/main.zig's BRAND_ASSETS embeds and serves each by the same path.
+const web_brand_assets = [_][]const u8{
+    "fonts/Geist-Regular.woff2",
+    "fonts/Geist-Bold.woff2",
+    "fonts/Geist-Black.woff2",
+    "fonts/JetBrainsMono-latin.woff2",
+    "fonts/JetBrainsMono-latin-ext.woff2",
+    "fonts/JetBrainsMono-greek.woff2",
+    "fonts/JetBrainsMono-cyrillic.woff2",
+    "fonts/JetBrainsMono-cyrillic-ext.woff2",
+    "fonts/JetBrainsMono-vietnamese.woff2",
+    "digital-storm.js",
+    "vendor/three.module.min.js",
+};
+fn addBrandAssets(b: *std.Build, mod: *std.Build.Module) void {
+    for (web_brand_assets) |asset| mod.addAnonymousImport(asset, .{ .root_source_file = b.path(b.fmt("web/public/{s}", .{asset})) });
 }
 
 fn addChatWorkspace(b: *std.Build, mod: *std.Build.Module) void {
@@ -283,5 +304,12 @@ fn addDeskAssets(b: *std.Build, mod: *std.Build.Module) void {
     mod.addAnonymousImport("desk_icon48_png", .{ .root_source_file = b.path("desk/assets/icon48x48.png") });
     mod.addAnonymousImport("desk_opendyslexic_regular_ttf", .{ .root_source_file = b.path("desk/assets/fonts/OpenDyslexic3-Regular.ttf") });
     mod.addAnonymousImport("desk_opendyslexic_bold_ttf", .{ .root_source_file = b.path("desk/assets/fonts/OpenDyslexic3-Bold.ttf") });
+    mod.addAnonymousImport("desk_mode_moon_png", .{ .root_source_file = b.path("desk/assets/mode-moon.png") });
+    mod.addAnonymousImport("desk_mode_sun_png", .{ .root_source_file = b.path("desk/assets/mode-sun.png") });
+    mod.addAnonymousImport("desk_geist_regular_ttf", .{ .root_source_file = b.path("desk/assets/fonts/geist/Geist-Regular.ttf") });
+    mod.addAnonymousImport("desk_geist_bold_ttf", .{ .root_source_file = b.path("desk/assets/fonts/geist/Geist-Bold.ttf") });
+    mod.addAnonymousImport("desk_geist_black_ttf", .{ .root_source_file = b.path("desk/assets/fonts/geist/Geist-Black.ttf") });
+    mod.addAnonymousImport("desk_jetbrains_regular_ttf", .{ .root_source_file = b.path("desk/assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf") });
+    mod.addAnonymousImport("desk_jetbrains_bold_ttf", .{ .root_source_file = b.path("desk/assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf") });
     mod.addAnonymousImport("desk_roles_json", .{ .root_source_file = b.path("desk/roles.json") }); // the prebuilt chat-role catalog (desk/src/roles.zig)
 }

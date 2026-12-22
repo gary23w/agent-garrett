@@ -30,6 +30,7 @@ test {
     _ = @import("store.zig");
     _ = @import("term.zig"); // the micro-console's terminal model: parse, wrap, copy, prompt, PowerShell colours
     _ = @import("theme.zig");
+    _ = @import("storm.zig"); // the rain's camera and its seeded scene
     _ = @import("threads.zig"); // the desk twin of src/threads.zig: small Windows stack commit, deep stacks still grow, names
     _ = @import("watchdog.zig"); // the stall-detection timing rules, plus one real-thread, real-clock freeze and recovery
     _ = @import("updater.zig");

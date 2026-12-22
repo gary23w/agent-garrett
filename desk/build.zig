@@ -200,5 +200,12 @@ fn addDeskAssets(b: *std.Build, mod: *std.Build.Module) void {
     mod.addAnonymousImport("desk_icon48_png", .{ .root_source_file = b.path("assets/icon48x48.png") });
     mod.addAnonymousImport("desk_opendyslexic_regular_ttf", .{ .root_source_file = b.path("assets/fonts/OpenDyslexic3-Regular.ttf") });
     mod.addAnonymousImport("desk_opendyslexic_bold_ttf", .{ .root_source_file = b.path("assets/fonts/OpenDyslexic3-Bold.ttf") });
+    mod.addAnonymousImport("desk_mode_moon_png", .{ .root_source_file = b.path("assets/mode-moon.png") });
+    mod.addAnonymousImport("desk_mode_sun_png", .{ .root_source_file = b.path("assets/mode-sun.png") });
+    mod.addAnonymousImport("desk_geist_regular_ttf", .{ .root_source_file = b.path("assets/fonts/geist/Geist-Regular.ttf") });
+    mod.addAnonymousImport("desk_geist_bold_ttf", .{ .root_source_file = b.path("assets/fonts/geist/Geist-Bold.ttf") });
+    mod.addAnonymousImport("desk_geist_black_ttf", .{ .root_source_file = b.path("assets/fonts/geist/Geist-Black.ttf") });
+    mod.addAnonymousImport("desk_jetbrains_regular_ttf", .{ .root_source_file = b.path("assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf") });
+    mod.addAnonymousImport("desk_jetbrains_bold_ttf", .{ .root_source_file = b.path("assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf") });
     mod.addAnonymousImport("desk_roles_json", .{ .root_source_file = b.path("roles.json") }); // the prebuilt chat-role catalog (src/roles.zig)
 }

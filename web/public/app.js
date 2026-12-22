@@ -194,14 +194,35 @@ function setTheme(t) {
   const active = activeThemeObj();
   meta.content = (active && active.colors && active.colors.bg_dark)
     ? active.colors.bg_dark
-    : (t === 'dark' ? '#16161e' : '#e9edf5');
+    : (t === 'dark' ? '#080808' : '#f7f7f7');
   document.head.appendChild(meta);
   const b = el('themeBtn');
   if (b) {
-    b.textContent = currentThemeLabel();
+    b.innerHTML = themeButton();
     b.title = themeTitle();
     b.setAttribute('aria-label', b.title);
   }
+  // digital-storm.js is the site's file: it reads the mode here and listens for this event.
+  document.documentElement.setAttribute('data-color-mode', t);
+  rain();
+  document.dispatchEvent(new CustomEvent('garrett:color-mode', { detail: { mode: t } }));
+}
+
+/** The site's 3D rain, behind the sign-in screen only and only in Agent Garrett's own themes. */
+function rain() {
+  let storm = el('digital-storm');
+  const on = !!el('authForm') && /^garrett-/.test(selectedThemeId || '');
+  if (on && !storm) {
+    storm = document.createElement('div');
+    storm.id = 'digital-storm';
+    storm.setAttribute('aria-hidden', 'true');
+    storm.innerHTML = '<canvas id="storm-canvas"></canvas><div class="storm-reading-shade"></div>';
+    document.body.append(storm);
+    import('/digital-storm.js').catch(() => {});
+  }
+  if (!storm || storm.hidden === !on) return;
+  storm.hidden = !on;
+  document.dispatchEvent(new CustomEvent('garrett:storm'));
 }
 
 /** Paint a fetched theme: its 16 palette vars inline (they override the CSS
@@ -247,6 +268,24 @@ function cycleTheme() {
   return next;
 }
 
+const MOON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.2A8.6 8.6 0 0 1 10.8 3.5 8.7 8.7 0 1 0 20.5 13.2Z"/></svg>';
+const SUN = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>';
+
+/** The mode a press switches to when it only flips Light and Dark, or '' when workspace themes are in the cycle. */
+function otherMode() {
+  const i = THEMES.findIndex((x) => x.id === selectedThemeId);
+  const next = i < 0 ? '' : THEMES[(i + 1) % THEMES.length].id;
+  if (selectedThemeId === 'garrett-light' && next === 'garrett-dark') return 'dark';
+  if (selectedThemeId === 'garrett-dark' && next === 'garrett-light') return 'light';
+  return '';
+}
+
+/** The site's button: an icon and the mode it switches to. With workspace themes it names the current one. */
+function themeButton() {
+  const next = otherMode();
+  return next ? (next === 'dark' ? MOON + 'Dark' : SUN + 'Light') : esc(currentThemeLabel());
+}
+
 function currentThemeLabel() {
   const theme = activeThemeObj();
   if (theme?.id === 'garrett-light') return 'Light';
@@ -255,7 +294,8 @@ function currentThemeLabel() {
 }
 
 function themeTitle() {
-  return 'Change theme (currently ' + currentThemeLabel() + ')';
+  const next = otherMode();
+  return next ? 'Switch to ' + next + ' mode' : 'Change theme (currently ' + currentThemeLabel() + ')';
 }
 
 async function loadThemes() {
@@ -472,7 +512,7 @@ function renderAuth(msg, msgCls, retryOut = false) {
   el('app').innerHTML = `
     <header class="topbar">
       <div class="brand">${garrettMark(18, true)} Garrett</div>
-      <button type="button" class="btn btn-ghost btn-sm" id="themeBtn" title="${esc(themeTitle())}" aria-label="${esc(themeTitle())}">${esc(currentThemeLabel())}</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="themeBtn" title="${esc(themeTitle())}" aria-label="${esc(themeTitle())}">${themeButton()}</button>
     </header>
     <main class="scroller auth-wrap">
       <div class="auth-content">
@@ -497,6 +537,7 @@ function renderAuth(msg, msgCls, retryOut = false) {
       </div>
     </main>`;
 
+  rain();
   el('themeBtn').addEventListener('click', cycleTheme);
   el('authForm').addEventListener('submit', (ev) => { ev.preventDefault(); doAuth('login'); });
   showRegistration(S.openReg);
@@ -598,12 +639,13 @@ function enterApp(user, fromLogin = false) {
   el('app').innerHTML = `
     <header class="topbar">
       <div class="brand">${garrettMark(18, true)} Garrett <small>${esc(user.email || '')}</small></div>
-      <button type="button" class="btn btn-ghost btn-sm" id="themeBtn" title="${esc(themeTitle())}" aria-label="${esc(themeTitle())}">${esc(currentThemeLabel())}</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="themeBtn" title="${esc(themeTitle())}" aria-label="${esc(themeTitle())}">${themeButton()}</button>
       <button class="icon-btn" id="outBtn" title="Sign out" aria-label="Sign out">
         <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
       </button>
     </header>
     <main class="view" id="view"></main>`;
+  rain();
   el('themeBtn').addEventListener('click', cycleTheme);
   el('outBtn').addEventListener('click', signOut);
   renderChat(el('view'));

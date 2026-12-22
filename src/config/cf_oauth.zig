@@ -1133,8 +1133,8 @@ fn page(res: *httpz.Response, ok: bool, detail: []const u8) !void {
     const msg = if (ok) "You're connected. You can close this tab and return to the veil." else "Something went wrong.";
     res.body = try std.fmt.allocPrint(res.arena,
         \\{s}
-        \\<div style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:16vh auto;padding:0 1rem;color:#1a1b26">
-        \\<h2 style="color:{s}">{s}</h2><p>{s}</p><p style="color:#565f89;font-size:14px">{s}</p></div>
+        \\<div style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:16vh auto;padding:0 1rem;color:#2b2b2b">
+        \\<h2 style="color:{s}">{s}</h2><p>{s}</p><p style="color:#5c5c5c;font-size:14px">{s}</p></div>
         \\<script>try{{if(window.opener)window.opener.postMessage('nl-cf-oauth','*');}}catch(e){{}}
         \\if({s})setTimeout(function(){{try{{window.close();}}catch(e){{}}}},1500);</script>
     , .{ try pageHead(res.arena, title), if (ok) "#f6821f" else "#f7768e", title, msg, htmlEsc(res.arena, detail), if (ok) "true" else "false" });

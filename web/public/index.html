@@ -9,8 +9,7 @@
   <meta name="application-name" content="Agent Garrett">
   <!-- both schemes declared: the browser paints the right chrome before app.js runs -->
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#1a1b26" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -20,13 +19,13 @@
        exists now (see pwaIcon), so unlike the favicon above these can be real links. -->
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/garrett.svg">
+  <link rel="preload" href="/fonts/Geist-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
   <script>
     /* Resolve the theme before first paint so there is no flash of the wrong
-       scheme. Explicit choice wins; otherwise follow the OS. */
+       scheme. Explicit choice wins; otherwise light, as on the desktop and the site. */
     try {
-      var t = localStorage.getItem('veil.theme');
-      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      var t = localStorage.getItem('veil.theme') === 'dark' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', t);
     } catch (e) {}
   </script>

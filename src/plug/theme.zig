@@ -148,14 +148,14 @@ fn builtinTheme(idx: usize) Theme {
             t.setId("garrett-dark");
             t.setName("Agent Garrett Dark");
             t.dark = true;
-            t.mono_ui = true;
+            t.mono_ui = false;
             t.colors = garrett_dark_colors;
         },
         else => {
             t.setId("garrett-light");
             t.setName("Agent Garrett Light");
             t.dark = false;
-            t.mono_ui = true;
+            t.mono_ui = false;
             t.colors = garrett_light_colors;
         },
     }
@@ -277,13 +277,13 @@ const seed_matrix =
 ;
 
 const seed_garrett_dark =
-    \\-- Agent Garrett Dark (shipped): the palette Agent Garrett's site uses, in the mono face.
+    \\-- Agent Garrett Dark (shipped): the palette Agent Garrett's site uses, read in Geist.
     \\-- See dark.lua for the slot-by-slot commentary and PLUGINS.md for the authoring guide.
     \\return {
     \\  id      = "garrett-dark",
     \\  name    = "Agent Garrett Dark",
     \\  dark    = true,
-    \\  mono_ui = true,
+    \\  mono_ui = false,
     \\  colors  = {
     \\    bg      = "#000000",
     \\    bg_dark = "#080808",
@@ -307,13 +307,13 @@ const seed_garrett_dark =
 ;
 
 const seed_garrett_light =
-    \\-- Agent Garrett Light (shipped): the site's light color mode, monochrome, in the mono face.
+    \\-- Agent Garrett Light (shipped): the site's light color mode, monochrome, read in Geist.
     \\-- See dark.lua for the slot-by-slot commentary and PLUGINS.md for the authoring guide.
     \\return {
     \\  id      = "garrett-light",
     \\  name    = "Agent Garrett Light",
     \\  dark    = false,
-    \\  mono_ui = true,
+    \\  mono_ui = false,
     \\  colors  = {
     \\    bg      = "#ffffff",
     \\    bg_dark = "#f7f7f7",
@@ -370,6 +370,68 @@ const seed_matrix_first =
     \\
 ;
 
+/// Agent Garrett's two files as shipped before Geist, when the whole interface was in the mono face. Unedited
+/// copies are replaced, as for Matrix.
+const seed_garrett_dark_mono =
+    \\-- Agent Garrett Dark (shipped): the palette Agent Garrett's site uses, in the mono face.
+    \\-- See dark.lua for the slot-by-slot commentary and PLUGINS.md for the authoring guide.
+    \\return {
+    \\  id      = "garrett-dark",
+    \\  name    = "Agent Garrett Dark",
+    \\  dark    = true,
+    \\  mono_ui = true,
+    \\  colors  = {
+    \\    bg      = "#000000",
+    \\    bg_dark = "#080808",
+    \\    bg_hl   = "#0a0a0a",
+    \\    bg_sel  = "#303030",
+    \\    fg      = "#d4d4d4",
+    \\    fg_dim  = "#a3a3a3",
+    \\    comment = "#a3a3a3",
+    \\    border  = "#2e2e2e",
+    \\    blue    = "#00ef72",
+    \\    cyan    = "#7eb7ff",
+    \\    green   = "#16c56b",
+    \\    magenta = "#d7a0e8",
+    \\    orange  = "#ffa000",
+    \\    red     = "#ff2d55",
+    \\    yellow  = "#ffcc44",
+    \\    teal    = "#00aacc",
+    \\  },
+    \\}
+    \\
+;
+
+const seed_garrett_light_mono =
+    \\-- Agent Garrett Light (shipped): the site's light color mode, monochrome, in the mono face.
+    \\-- See dark.lua for the slot-by-slot commentary and PLUGINS.md for the authoring guide.
+    \\return {
+    \\  id      = "garrett-light",
+    \\  name    = "Agent Garrett Light",
+    \\  dark    = false,
+    \\  mono_ui = true,
+    \\  colors  = {
+    \\    bg      = "#ffffff",
+    \\    bg_dark = "#f7f7f7",
+    \\    bg_hl   = "#f5f5f5",
+    \\    bg_sel  = "#cfcfcf",
+    \\    fg      = "#2b2b2b",
+    \\    fg_dim  = "#5c5c5c",
+    \\    comment = "#5c5c5c",
+    \\    border  = "#d1d1d1",
+    \\    blue    = "#000000",
+    \\    cyan    = "#4f4f4f",
+    \\    green   = "#000000",
+    \\    magenta = "#4f4f4f",
+    \\    orange  = "#4f4f4f",
+    \\    red     = "#111111",
+    \\    yellow  = "#4f4f4f",
+    \\    teal    = "#4f4f4f",
+    \\  },
+    \\}
+    \\
+;
+
 /// The Light file as it was first shipped, with a pale grey `red` that made Quit, Stop and every error look disabled.
 /// Unedited copies are replaced, as for Matrix.
 const seed_garrett_light_first =
@@ -404,21 +466,22 @@ const seed_garrett_light_first =
 
 /// Write the shipped theme files into `dir` when absent. A file the user edited is never overwritten — the
 /// workspace belongs to the user once seeded. The one exception is not an edit: a file that is byte for byte one
-/// that shipped earlier (seed_matrix_first, seed_garrett_light_first) is replaced by today's.
+/// that shipped earlier (the `old` lists) is replaced by today's.
 pub fn seedDir(io: std.Io, dir: std.Io.Dir) void {
-    const seeds = [_]struct { file: []const u8, body: []const u8, first: []const u8 = "" }{
+    const seeds = [_]struct { file: []const u8, body: []const u8, old: []const []const u8 = &.{} }{
         .{ .file = "dark.lua", .body = seed_dark },
         .{ .file = "light.lua", .body = seed_light },
-        .{ .file = "matrix.lua", .body = seed_matrix, .first = seed_matrix_first },
-        .{ .file = "garrett-dark.lua", .body = seed_garrett_dark },
-        .{ .file = "garrett-light.lua", .body = seed_garrett_light, .first = seed_garrett_light_first },
+        .{ .file = "matrix.lua", .body = seed_matrix, .old = &.{seed_matrix_first} },
+        .{ .file = "garrett-dark.lua", .body = seed_garrett_dark, .old = &.{seed_garrett_dark_mono} },
+        .{ .file = "garrett-light.lua", .body = seed_garrett_light, .old = &.{ seed_garrett_light_first, seed_garrett_light_mono } },
     };
-    var buf: [@max(seed_matrix_first.len, seed_garrett_light_first.len) + 1]u8 = undefined;
-    for (seeds) |s| {
+    var buf: [2048]u8 = undefined; // longer than any shipped file: one that fills it was edited
+    seeds: for (seeds) |s| {
         if (dir.access(io, s.file, .{})) |_| {
-            if (s.first.len == 0) continue;
             const have = dir.readFile(io, s.file, &buf) catch continue;
-            if (!std.mem.eql(u8, have, s.first)) continue;
+            for (s.old) |old| {
+                if (std.mem.eql(u8, have, old)) break;
+            } else continue :seeds;
         } else |_| {}
         dir.writeFile(io, .{ .sub_path = s.file, .data = s.body }) catch {};
     }
@@ -464,6 +527,25 @@ test "an unedited first Light file loses its pale grey red; an edited one is lef
     try tmp.dir.writeFile(io, .{ .sub_path = "garrett-light.lua", .data = edited });
     seedDir(io, tmp.dir);
     try std.testing.expectEqualStrings(edited, try tmp.dir.readFile(io, "garrett-light.lua", &buf));
+}
+
+test "unedited mono-face Agent Garrett files move to the reading face; edited ones are left alone" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    inline for (.{ .{ "garrett-dark.lua", seed_garrett_dark_mono, seed_garrett_dark }, .{ "garrett-light.lua", seed_garrett_light_mono, seed_garrett_light } }) |s| {
+        try std.testing.expect(s[1].len < 2048); // seedDir's buffer: a file that fills it counts as edited
+        try tmp.dir.writeFile(io, .{ .sub_path = s[0], .data = s[1] });
+        seedDir(io, tmp.dir);
+        try std.testing.expectEqualStrings(s[2], try tmp.dir.readFile(io, s[0], &buf));
+        const edited = s[1] ++ "-- mine\n";
+        try tmp.dir.writeFile(io, .{ .sub_path = s[0], .data = edited });
+        seedDir(io, tmp.dir);
+        try std.testing.expectEqualStrings(edited, try tmp.dir.readFile(io, s[0], &buf));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -732,7 +814,7 @@ test "loadDir: seeds builtins, custom file joins, file overrides builtin, junk r
     // Agent Garrett's two follow the legacy three, and their seed files parse to the compiled values
     try std.testing.expectEqualStrings("garrett-dark", set.items[3].id());
     try std.testing.expectEqualStrings("garrett-light", set.items[4].id());
-    try std.testing.expect(set.items[3].dark and set.items[3].mono_ui and !set.items[4].dark and set.items[4].mono_ui);
+    try std.testing.expect(set.items[3].dark and !set.items[3].mono_ui and !set.items[4].dark and !set.items[4].mono_ui);
     try std.testing.expectEqualSlices(u32, &garrett_dark_colors, &set.items[3].colors);
     try std.testing.expectEqualSlices(u32, &garrett_light_colors, &set.items[4].colors);
     // seed files actually exist now

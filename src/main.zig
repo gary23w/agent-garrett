@@ -109,6 +109,26 @@ var static_js: StaticAsset = .{ .body = ASSET_JS };
 var static_css: StaticAsset = .{ .body = ASSET_CSS };
 var static_models: StaticAsset = .{ .body = ASSET_MODELS };
 
+/// The site's fonts and its 3D rain (build.zig web_brand_assets). Fonts are already compressed, so gzip does not
+/// pay and they go out as they are.
+const BrandAsset = struct { path: []const u8, kind: httpz.ContentType, asset: StaticAsset };
+fn brandAsset(comptime path: []const u8, kind: httpz.ContentType) BrandAsset {
+    return .{ .path = "/" ++ path, .kind = kind, .asset = .{ .body = @embedFile(path) } };
+}
+var BRAND_ASSETS = [_]BrandAsset{
+    brandAsset("fonts/Geist-Regular.woff2", .WOFF2),
+    brandAsset("fonts/Geist-Bold.woff2", .WOFF2),
+    brandAsset("fonts/Geist-Black.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-latin.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-latin-ext.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-greek.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-cyrillic.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-cyrillic-ext.woff2", .WOFF2),
+    brandAsset("fonts/JetBrainsMono-vietnamese.woff2", .WOFF2),
+    brandAsset("digital-storm.js", .JS),
+    brandAsset("vendor/three.module.min.js", .JS),
+};
+
 const Paths = struct { home: []const u8, data: []const u8, neuron_bin: []const u8, working_dir: ?[]const u8 = null };
 
 fn resolvePaths(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !Paths {
@@ -835,6 +855,18 @@ pub fn main(init: std.process.Init) !void {
     router.get("/app.js", staticJs, .{});
     router.get("/styles.css", staticCss, .{});
     router.get("/models.json", staticModels, .{});
+    // Public like the rest of the shell: the sign-in screen needs them. brandFile answers only its own list.
+    router.get("/fonts/Geist-Regular.woff2", brandFile, .{});
+    router.get("/fonts/Geist-Bold.woff2", brandFile, .{});
+    router.get("/fonts/Geist-Black.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-latin.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-latin-ext.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-greek.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-cyrillic.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-cyrillic-ext.woff2", brandFile, .{});
+    router.get("/fonts/JetBrainsMono-vietnamese.woff2", brandFile, .{});
+    router.get("/digital-storm.js", brandFile, .{});
+    router.get("/vendor/three.module.min.js", brandFile, .{});
     // PWA (public, like every other shell asset): the manifest is minted from the request's Host so an
     // install binds to the domain the user actually reached — localhost or a public name. See pwaManifest.
     router.get("/manifest.webmanifest", pwaManifest, .{});
@@ -1892,7 +1924,10 @@ fn webStartupJs(gpa: std.mem.Allocator, themes: *const plug_theme.ThemeSet) ![]c
 fn prepareStatics(gpa: std.mem.Allocator, themes: *const plug_theme.ThemeSet) void {
     static_js.body = webStartupJs(gpa, themes) catch ASSET_JS;
     var saved: usize = 0;
-    for ([_]*StaticAsset{ &static_html, &static_js, &static_css, &static_models }) |a| {
+    var all: [4 + BRAND_ASSETS.len]*StaticAsset = undefined;
+    all[0..4].* = .{ &static_html, &static_js, &static_css, &static_models };
+    for (&BRAND_ASSETS, all[4..]) |*b, *slot| slot.* = &b.asset;
+    for (all) |a| {
         // The tag folds a hash of the ACTUAL BYTES in beside VERSION rather than using VERSION alone. Both
         // halves earn their place: VERSION keeps tags from two releases visibly distinct, and the content
         // hash means a dev rebuild that edits app.js without bumping VERSION still invalidates every
@@ -1990,6 +2025,15 @@ fn staticCss(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .CSS;
     serveStatic(req, res, &static_css);
 }
+fn brandFile(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    for (&BRAND_ASSETS) |*b| {
+        if (!std.mem.eql(u8, b.path, req.url.path)) continue;
+        res.content_type = b.kind;
+        return serveStatic(req, res, &b.asset);
+    }
+    res.status = 404;
+    res.body = "not found";
+}
 fn staticModels(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .JSON;
     serveStatic(req, res, &static_models);
@@ -2051,7 +2095,7 @@ fn pwaManifest(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
         \\{{"id":"/","name":"Agent Garrett","short_name":"Garrett",
         \\"description":"A hive mind you talk to — chat, swarms, and scheduled tasks. Installed from {s}.",
         \\"start_url":"/","scope":"/","display":"standalone","display_override":["window-controls-overlay","standalone","minimal-ui"],
-        \\"orientation":"any","background_color":"#1a1b26","theme_color":"#1a1b26","categories":["productivity","developer"],
+        \\"orientation":"any","background_color":"#ffffff","theme_color":"#ffffff","categories":["productivity","developer"],
         \\"icons":[{{"src":"/garrett.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}},
         \\{{"src":"/icon-maskable.svg","sizes":"any","type":"image/svg+xml","purpose":"maskable"}}]}}
     , .{host});
@@ -2065,12 +2109,13 @@ fn pwaServiceWorker(_: *App, _: *httpz.Request, res: *httpz.Response) !void {
     res.header("Service-Worker-Allowed", "/");
     // NETWORK-FIRST, shell-only. The app is a live view of a local server: caching API responses would
     // serve stale turns, stale auth, and stale event cursors, so /api/ is skipped entirely and only the
-    // three shell files are ever stored — enough to open the app offline and have it say the server is
+    // shell files are ever stored — enough to open the app offline and have it say the server is
     // unreachable, which is the honest offline state for a client whose whole job is talking to a server.
     // VERSION rides in the cache name, so a new binary orphans the old cache and activate() sweeps it.
     res.body = try std.fmt.allocPrint(res.arena,
         \\const CACHE = 'garrett-shell-{s}';
-        \\const SHELL = ['/', '/app.js', '/styles.css', '/garrett-mark.png', '/garrett.svg'];
+        \\const SHELL = ['/', '/app.js', '/styles.css', '/garrett-mark.png', '/garrett.svg',
+        \\  '/fonts/Geist-Regular.woff2', '/fonts/Geist-Bold.woff2', '/fonts/Geist-Black.woff2', '/fonts/JetBrainsMono-latin.woff2'];
         \\self.addEventListener('install', (e) => {{
         \\  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()).catch(() => {{}}));
         \\}});

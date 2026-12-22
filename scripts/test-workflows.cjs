@@ -1658,8 +1658,8 @@ test('Garrett names and login controls stay visible at phone width with larger t
     )].join('\n'));
     assert.doesNotMatch(visible, /(?<![\w.-])(?:the )?veil(?![\w.-])/i);
   };
-  for (const theme of ['Light', 'Dark']) {
-    assert.equal(await page.textContent('#themeBtn'), theme);
+  for (const other of ['Dark', 'Light']) { // the button names the mode it switches to
+    assert.equal(await page.textContent('#themeBtn'), other);
     await checkName();
     assert.ok(await page.evaluate(() => {
       const main = document.querySelector('main');
@@ -1758,6 +1758,21 @@ test('Desk manages local Web App logins, access and registration on this compute
   assert.equal((await (await page.request.get(api + 'auth/me')).json()).email, reg);
 });
 
+test('the fonts are served by the app, and the rain runs on sign-in but never behind the chat', async t => {
+  const page = await openConsole(t);
+  await page.waitForSelector('#digital-storm[data-renderer]', { state: 'attached' });
+  assert.ok(await page.locator('#digital-storm').isVisible());
+  const faces = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const loaded = await Promise.all(['400 16px GarrettGeist', '700 16px GarrettGeist', '900 16px GarrettGeist', '400 16px GarrettMono'].map(f => document.fonts.load(f)));
+    return loaded.map(list => list.length > 0 && list.every(face => face.status === 'loaded'));
+  });
+  assert.deepEqual(faces, [true, true, true, true]);
+  for (const missing of ['/fonts/nope.woff2', '/vendor/nope.js']) assert.equal((await page.request.get(origin + missing)).status(), 404);
+  await login(page);
+  assert.ok(await page.locator('#digital-storm').isHidden());
+});
+
 test('sign-in and chat use the desktop palettes with short theme labels from startup', async t => {
   const page = await openConsole(t);
   const { themes } = await (await page.request.get(origin + '/api/v1/themes')).json();
@@ -1776,7 +1791,7 @@ test('sign-in and chat use the desktop palettes with short theme labels from sta
   assert.equal(await page.title(), 'Agent Garrett');
   await page.getByRole('heading', { name: 'Sign in to Agent Garrett' }).waitFor();
   await verify('garrett-light');
-  assert.equal(await page.textContent('#themeBtn'), 'Light');
+  assert.equal(await page.textContent('#themeBtn'), 'Dark');
   assert.equal(await page.locator('.auth-note, #auInfo, #authForm .workspace-emblem').count(), 0);
   const icon = await page.getAttribute('link[rel=icon]', 'href');
   const svg = await (await page.request.get(origin + icon)).text();
@@ -1798,10 +1813,10 @@ test('sign-in and chat use the desktop palettes with short theme labels from sta
   assert.equal(await page.getAttribute('#input', 'placeholder'), 'Message Agent Garrett…');
   await page.press('#themeBtn', 'Enter');
   await verify('garrett-dark');
-  assert.equal(await page.textContent('#themeBtn'), 'Dark');
+  assert.equal(await page.textContent('#themeBtn'), 'Light');
   await page.press('#themeBtn', 'Enter');
   await verify('garrett-light');
-  assert.equal(await page.textContent('#themeBtn'), 'Light');
+  assert.equal(await page.textContent('#themeBtn'), 'Dark');
   await page.press('#themeBtn', 'Enter');
   // The startup bundle must render the saved selection even when the catalog is unavailable.
   await page.route('**/api/v1/themes', route => route.abort());

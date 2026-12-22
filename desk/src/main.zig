@@ -7,6 +7,7 @@ const std = @import("std");
 const vthread = @import("threads.zig"); // every thread: small Windows stack commit + a name (threads.zig)
 const builtin = @import("builtin");
 const nap = @import("nap.zig");
+const storm = @import("storm.zig");
 pub const updater = @import("updater.zig");
 pub const distribution = @import("distribution.zig");
 const rl = @import("raylib");
@@ -108,8 +109,17 @@ const CHAT_GRID_ALPHA: u8 = 58;
 fn tbFileRect() t.Rect {
     return .{ .x = 36, .y = 5, .width = 46, .height = TITLE_H - 10 };
 }
+/// The site's moon (press for dark) and sun (press for light), at the site's 19 pixels.
+var mode_icons: [2]?rl.Texture2D = .{ null, null };
+fn drawModeIcon(x: f32, y: f32, moon: bool, c: t.Color) void {
+    const slot = &mode_icons[@intFromBool(moon)];
+    if (slot.* == null) slot.* = assets.modeIcon(moon);
+    const tex = slot.* orelse return;
+    rl.drawTexturePro(tex, .{ .x = 0, .y = 0, .width = @floatFromInt(tex.width), .height = @floatFromInt(tex.height) }, .{ .x = x, .y = y, .width = 19, .height = 19 }, .{ .x = 0, .y = 0 }, 0, c);
+}
+
 fn tbThemeRect() t.Rect {
-    return .{ .x = 90, .y = 5, .width = 146, .height = TITLE_H - 10 };
+    return .{ .x = 90, .y = 5, .width = 78, .height = TITLE_H - 10 };
 }
 
 const WindowButtons = struct {
@@ -637,6 +647,8 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     if (!rl.isWindowReady()) return error.WindowUnavailable;
     defer rl.closeWindow();
     defer t.deinit();
+    defer storm.deinit();
+    defer for (mode_icons) |icon| if (icon) |tex| rl.unloadTexture(tex);
     // Escape is raylib's default EXIT key, but here it's the "unfocus the input" key (handleKeys) — leaving
     // it as the exit key would quit the app whenever someone escapes a text field.
     rl.setExitKey(.null);
@@ -648,14 +660,14 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     // 12px, leaves small text blurry). Mipmaps + trilinear is the standard raylib recipe for multi-size fonts.
     var ui_loaded = false;
     var mono_loaded = false;
-    if (loadFontAt(uiCandidates(), 48)) |f| {
+    if (loadUiFont(false)) |f| {
         var fm = f;
         rl.genTextureMipmaps(&fm.texture);
         rl.setTextureFilter(fm.texture, .trilinear);
         t.setFont(fm);
         ui_loaded = true;
     }
-    if (loadFontAt(monoCandidates(), 44)) |f| {
+    if (assets.brandFont(.mono, 44, glyph_set[0..], monoCandidates()) orelse loadFontAt(monoCandidates(), 44)) |f| {
         var fm = f;
         rl.genTextureMipmaps(&fm.texture);
         rl.setTextureFilter(fm.texture, .trilinear);
@@ -1055,6 +1067,11 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         rl.clearBackground(t.bg);
 
         watchdog.mark(.draw_chrome);
+        // Nothing moves behind the chat: it is where people read, as on the site.
+        if (locked or ui.tab != .chat) {
+            const under: f32 = if (locked) TITLE_H else TITLE_H + TAB_H;
+            storm.draw(.{ .x = 0, .y = under, .width = @floatFromInt(rl.getScreenWidth()), .height = @as(f32, @floatFromInt(rl.getScreenHeight())) - under }, if (locked) .{ .column = 680 } else if (ui.tab == .settings) .{ .column = 880 } else .page);
+        }
         drawTitlebar(&store);
         if (locked) {
             watchdog.mark(.draw_tab);
@@ -1284,7 +1301,13 @@ fn drawTitlebar(store: *Store) void {
     const tr = tbThemeRect();
     const theme_hot = t.hovering(tr);
     if (theme_hot) t.panel(tr, t.bg_hl);
-    t.textClip(t.z("Theme: {s}", .{t.activeName()}), @intFromFloat(tr.x + 10), @intFromFloat(tr.y + (tr.height - 12) / 2), 12, if (theme_hot) t.fg else t.fg_dim, @intFromFloat(tr.width - 16));
+    const theme_color = if (theme_hot) t.fg else t.fg_dim;
+    const theme_y: i32 = @intFromFloat(tr.y + (tr.height - 12) / 2);
+    if (t.otherMode()) |mode| {
+        // The site's button: an icon and the mode it switches to.
+        drawModeIcon(tr.x + 9, @round(tr.y + (tr.height - 19) / 2), mode == .dark, theme_color);
+        t.dataLabel(if (mode == .dark) "Dark" else "Light", @intFromFloat(tr.x + 35), theme_y, 12, theme_color);
+    } else t.textClip(t.z("Theme: {s}", .{t.activeName()}), @intFromFloat(tr.x + 10), theme_y, 12, theme_color, @intFromFloat(tr.width - 16));
     if (theme_hot) t.wantCursor(.pointing_hand);
     if (theme_hot and rl.isMouseButtonPressed(.left)) {
         const new_id = t.advanceTheme();
@@ -1516,7 +1539,7 @@ fn applyUiFont(dyslexia: bool, bold: bool) void {
     const loaded = if (dyslexia)
         loadDyslexiaFontAt(bold, 48)
     else
-        loadFontAt(if (bold) uiBoldCandidates() else uiCandidates(), 48);
+        loadUiFont(bold);
     if (loaded) |f| {
         var fm = f;
         rl.genTextureMipmaps(&fm.texture);
@@ -1526,6 +1549,11 @@ fn applyUiFont(dyslexia: bool, bold: bool) void {
     } else {
         log.warn("ui font load FAILED (dyslexia={} bold={}) - keeping the current font", .{ dyslexia, bold });
     }
+}
+/// The site's reading face, or the system's when the bundled one does not load.
+fn loadUiFont(bold: bool) ?rl.Font {
+    const system = if (bold) uiBoldCandidates() else uiCandidates();
+    return assets.brandFont(if (bold) .ui_bold else .ui, 48, glyph_set[0..], system) orelse loadFontAt(system, 48);
 }
 fn loadFontAt(candidates: []const [:0]const u8, size: i32) ?rl.Font {
     for (candidates) |path| {
@@ -1552,12 +1580,19 @@ fn prepFont(f: rl.Font) rl.Font {
 fn applyChatVariantFonts(dyslexia: bool, bold: bool) void {
     var strong: ?rl.Font = null;
     var em: ?rl.Font = null;
+    var headings: ?rl.Font = null;
     if (dyslexia) {
         if (loadDyslexiaFontAt(true, 48)) |f| strong = prepFont(f);
     } else {
-        if (loadFontAt(uiBoldCandidates(), 48)) |f| strong = prepFont(f);
-        if (loadFontAt(uiItalicCandidates(), 48)) |f| em = prepFont(f);
+        if (assets.brandFont(.ui_bold, 48, glyph_set[0..], uiBoldCandidates())) |f| {
+            strong = prepFont(f); // Geist has no italic: *em* stays upright rather than changing family mid-line
+        } else {
+            if (loadFontAt(uiBoldCandidates(), 48)) |f| strong = prepFont(f);
+            if (loadFontAt(uiItalicCandidates(), 48)) |f| em = prepFont(f);
+        }
+        if (assets.brandFont(.heading, 48, glyph_set[0..], uiBoldCandidates())) |f| headings = prepFont(f);
     }
+    t.swapHeading(headings);
     t.swapStrong(strong);
     t.swapEm(em);
     t.setStrongDistinct(strong != null and !bold);
@@ -2438,7 +2473,7 @@ fn drawDashboard(store: *Store, body: t.Rect) void {
     var y: f32 = body.y + pad;
     const x: f32 = body.x + pad;
     const colw: f32 = body.width - pad * 2;
-    t.text(t.z("Dashboard", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.fg);
+    t.text(t.z("Dashboard", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.heading());
     y += 38;
 
     store.lock();
@@ -2587,8 +2622,8 @@ fn applyCfDefaultLocked(store: *Store, model: ?[]const u8) void {
 /// CLIENT — what this machine and session look like right now: OS/arch, cores, physical memory, the desk's
 /// uptime, and which server this client is pointed at. The "how is my client running" panel.
 fn drawClientPanel(store: *Store, r: t.Rect) void {
-    t.panelBordered(r, t.bg_dark, t.border);
-    t.text(t.z("CLIENT", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
+    t.panelBordered(r, t.cardFill(), t.border);
+    t.dataLabel(t.z("CLIENT", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
     refreshMemStat();
 
     var host: [64]u8 = undefined;
@@ -2654,8 +2689,8 @@ fn clientRow(r: t.Rect, y: f32, label: []const u8, value: []const u8) void {
 /// LLM BREAKDOWN — one row per (model, provider host): calls, tokens in/out, and the observed generation
 /// speed (out-tokens / summed turn seconds). Busiest first (server pre-sorts).
 fn drawLlmTable(store: *Store, r: t.Rect) void {
-    t.panelBordered(r, t.bg_dark, t.border);
-    t.text(t.z("LLM BREAKDOWN", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
+    t.panelBordered(r, t.cardFill(), t.border);
+    t.dataLabel(t.z("LLM BREAKDOWN", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
     store.lock();
     var rows: [store_mod.MAX_LLM_MODELS]store_mod.LlmModelRow = undefined;
     const n = store.llm_model_count;
@@ -2730,8 +2765,8 @@ fn drawLlmTable(store: *Store, r: t.Rect) void {
 /// 14-DAY ACTIVITY — one bar per local day of total tokens moved (in+out), today rightmost. The quick
 /// "how hard has this thing been working lately" read.
 fn drawLlmBars(store: *Store, r: t.Rect) void {
-    t.panelBordered(r, t.bg_dark, t.border);
-    t.text(t.z("14-DAY ACTIVITY (tokens)", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
+    t.panelBordered(r, t.cardFill(), t.border);
+    t.dataLabel(t.z("14-DAY ACTIVITY (tokens)", .{}), @intFromFloat(r.x + 14), @intFromFloat(r.y + 12), 11, t.comment);
     store.lock();
     const days = store.llm_days;
     store.unlock();
@@ -2770,13 +2805,13 @@ fn fmtDayLabel(day: i64, buf: []u8) []const u8 {
 
 fn statCard(x: f32, y: f32, w: f32, label: [:0]const u8, value: [:0]const u8, accent: t.Color) void {
     const r = t.Rect{ .x = x, .y = y, .width = w, .height = 92 };
-    t.panelBordered(r, t.bg_dark, t.border);
-    t.text(label, @intFromFloat(x + 16), @intFromFloat(y + 16), 11, t.comment);
+    t.panelBordered(r, t.cardFill(), t.border);
+    t.dataLabel(label, @intFromFloat(x + 16), @intFromFloat(y + 16), 11, t.comment);
     t.text(value, @intFromFloat(x + 16), @intFromFloat(y + 42), 26, accent);
 }
 
 fn drawRoster(store: *Store, r: t.Rect) void {
-    t.panelBordered(r, t.bg_dark, t.border);
+    t.panelBordered(r, t.cardFill(), t.border);
     rl.beginScissorMode(@intFromFloat(r.x), @intFromFloat(r.y), @intFromFloat(r.width), @intFromFloat(r.height));
     defer rl.endScissorMode();
     store.lock();
@@ -3282,6 +3317,18 @@ fn termColors() TermColors {
         fn c(hex: u24) t.Color {
             return .{ .r = @truncate(hex >> 16), .g = @truncate(hex >> 8), .b = @truncate(hex), .a = 255 };
         }
+    };
+    // Agent Garrett Light opens the terminal in Agent Garrett Dark's colours.
+    if (t.activeSquare()) return .{
+        .bg = H.c(0x080808),
+        .fg = H.c(0xa3a3a3),
+        .dim = H.c(0xa3a3a3),
+        .sel = H.c(0x303030),
+        .cursor = H.c(0xd4d4d4),
+        .ansi = .{
+            H.c(0xa3a3a3), H.c(0xff2d55), H.c(0x16c56b), H.c(0xffcc44), H.c(0x00ef72), H.c(0xd7a0e8), H.c(0x00aacc), H.c(0xa3a3a3),
+            H.c(0xa3a3a3), H.c(0xff2d55), H.c(0x16c56b), H.c(0xffcc44), H.c(0x00ef72), H.c(0xd7a0e8), H.c(0x7eb7ff), H.c(0xd4d4d4),
+        },
     };
     return .{
         .bg = H.c(0x16161e),
@@ -4124,7 +4171,7 @@ fn drawSignIn(store: *Store) void {
     const x = (sw - colw) / 2;
     var y: f32 = TITLE_H + 48;
     t.drawMark(x + 22, y + 22, 22, false);
-    t.text(t.z("Agent Garrett", .{}), @intFromFloat(x + 58), @intFromFloat(y + 8), 24, t.fg);
+    t.text(t.z("Agent Garrett", .{}), @intFromFloat(x + 58), @intFromFloat(y + 8), 24, t.heading());
     y += 64;
     const g = GarrettSnap.read(store);
     if (!g.seen) {
@@ -4149,7 +4196,7 @@ fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     const bw = @min(colw, t.btnW(label, bh) + 28);
     // Enabled while pending too: a browser tab that was closed never reports back, and a second click
     // simply opens a fresh sign-in.
-    if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, label, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_login, "", ""));
+    if (t.buttonSolid(.{ .x = x, .y = y, .width = bw, .height = bh }, label, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_login, "", ""));
     y += bh + t.GAP;
     return helpPara(if (pending) "Waiting for the sign-in in your browser... (click again to retry)" else "Opens Agent Garrett in your browser. Nothing to copy or paste.", x, y, colw) + t.GAP;
 }
@@ -4479,7 +4526,7 @@ fn drawMembership(store: *Store, body: t.Rect, name: []const u8) void {
     const x: f32 = body.x + t.PAD;
     const colw: f32 = @max(1, @min(body.width - t.PAD * 2, 640));
     var y: f32 = body.y + t.PAD;
-    t.text(t.z("{s}", .{name}), @intFromFloat(x), @intFromFloat(y), 20, t.fg);
+    t.text(t.z("{s}", .{name}), @intFromFloat(x), @intFromFloat(y), 20, t.heading());
     y += 34;
     var mb: [16]u8 = undefined;
     const price = garrett_setup.money(&mb, a.max_cents);
@@ -8662,7 +8709,7 @@ fn drawDeploy(store: *Store, body: t.Rect) void {
     const x: f32 = body.x + pad;
     const colw = @min(body.width - pad * 2, 900);
     var y: f32 = body.y + pad;
-    t.text(t.z("Deploy a swarm", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.fg);
+    t.text(t.z("Deploy a swarm", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.heading());
     y += 40;
 
     const prov = &catalog.providers[ui.d_provider];
@@ -10363,7 +10410,7 @@ fn drawHub(body: t.Rect) void {
     var y: f32 = body.y + pad;
     const x: f32 = body.x + pad;
     const colw = body.width - pad * 2;
-    t.text(t.z("Hub - the fleet console", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.fg);
+    t.text(t.z("Hub - the fleet console", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.heading());
     y += 38;
     const card = t.Rect{ .x = x, .y = y, .width = colw, .height = 150 };
     t.panelBordered(card, t.bg_dark, t.border);
@@ -11083,7 +11130,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     const colw = @max(1, @min(frame.width - pad * 2, 800));
     const x = frame.x + (frame.width - colw) / 2;
     ui.settings_colw = colw;
-    t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.fg);
+    t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.heading());
     t.textClip("Make Agent Garrett feel like yours.", @intFromFloat(x), @intFromFloat(frame.y + t.PAD + t.textH(24) + t.GAP), 13, t.fg_dim, @intFromFloat(colw));
     const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", "Agent", "App" };
     t.setBlockClicks(ui.open_dd != .none);
@@ -11521,12 +11568,12 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                 // the model may live on another machine on the LAN — let the user override the endpoint.
                 const model_disp: []const u8 = if (cmn > 0) cmb[0..cmn] else "(pick a model)";
                 selector(.{ .x = x, .y = y, .width = half, .height = 48 }, t.z("MODEL", .{}), model_disp, .chat_model);
-                flabel(x + half + 10, y, "ENDPOINT (optional - defaults to 127.0.0.1:11434)");
                 const sv2_label = t.z("Save", .{});
                 const sv2w = t.btnW(sv2_label, t.FIELD_H);
                 const ew = half - sv2w - 8;
-                textField(.{ .x = x + half + 10, .y = y + t.labelH(), .width = ew, .height = t.FIELD_H }, &ui.s_url, ui.focus == .s_url, "http://127.0.0.1:11434/v1", .s_url);
-                if (t.button(.{ .x = x + half + 10 + ew + 8, .y = y + 14, .width = sv2w, .height = t.FIELD_H }, sv2_label, t.blue, true)) {
+                const fy = y + (48 - t.FIELD_H) / 2;
+                textField(.{ .x = x + half + 10, .y = fy, .width = ew, .height = t.FIELD_H }, &ui.s_url, ui.focus == .s_url, "http://127.0.0.1:11434/v1", .s_url);
+                if (t.button(.{ .x = x + half + 10 + ew + 8, .y = fy, .width = sv2w, .height = t.FIELD_H }, sv2_label, t.blue, true)) {
                     store.lock();
                     const s = &store.settings;
                     const bn2 = @min(ui.s_url.len, s.chat_base.len);
