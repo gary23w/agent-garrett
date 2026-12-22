@@ -109,12 +109,11 @@ const CHAT_GRID_ALPHA: u8 = 58;
 fn tbFileRect() t.Rect {
     return .{ .x = 36, .y = 5, .width = 46, .height = TITLE_H - 10 };
 }
-/// The site's moon (press for dark) and sun (press for light), at the site's 19 pixels.
-var mode_icons: [2]?rl.Texture2D = .{ null, null };
-fn drawModeIcon(x: f32, y: f32, moon: bool, c: t.Color) void {
-    const slot = &mode_icons[@intFromBool(moon)];
-    if (slot.* == null) slot.* = assets.modeIcon(moon);
-    const tex = slot.* orelse return;
+/// The site's half filled circle, at the site's 19 pixels.
+var mode_icon: ?rl.Texture2D = null;
+fn drawModeIcon(x: f32, y: f32, c: t.Color) void {
+    if (mode_icon == null) mode_icon = assets.modeIcon();
+    const tex = mode_icon orelse return;
     rl.drawTexturePro(tex, .{ .x = 0, .y = 0, .width = @floatFromInt(tex.width), .height = @floatFromInt(tex.height) }, .{ .x = x, .y = y, .width = 19, .height = 19 }, .{ .x = 0, .y = 0 }, 0, c);
 }
 
@@ -648,7 +647,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     defer rl.closeWindow();
     defer t.deinit();
     defer storm.deinit();
-    defer for (mode_icons) |icon| if (icon) |tex| rl.unloadTexture(tex);
+    defer if (mode_icon) |tex| rl.unloadTexture(tex);
     // Escape is raylib's default EXIT key, but here it's the "unfocus the input" key (handleKeys) — leaving
     // it as the exit key would quit the app whenever someone escapes a text field.
     rl.setExitKey(.null);
@@ -1305,7 +1304,7 @@ fn drawTitlebar(store: *Store) void {
     const theme_y: i32 = @intFromFloat(tr.y + (tr.height - 12) / 2);
     if (t.otherMode()) |mode| {
         // The site's button: an icon and the mode it switches to.
-        drawModeIcon(tr.x + 9, @round(tr.y + (tr.height - 19) / 2), mode == .dark, theme_color);
+        drawModeIcon(tr.x + 9, @round(tr.y + (tr.height - 19) / 2), theme_color);
         t.dataLabel(if (mode == .dark) "Dark" else "Light", @intFromFloat(tr.x + 35), theme_y, 12, theme_color);
     } else t.textClip(t.z("Theme: {s}", .{t.activeName()}), @intFromFloat(tr.x + 10), theme_y, 12, theme_color, @intFromFloat(tr.width - 16));
     if (theme_hot) t.wantCursor(.pointing_hand);

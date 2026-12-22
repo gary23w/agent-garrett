@@ -46,9 +46,9 @@ pub fn plainFont(face: Face, size: i32) ?rl.Font {
     return if (f.glyphCount > 0) f else null;
 }
 
-/// The site's own moon and sun (color-mode.js), rendered white so a tint colours them.
-pub fn modeIcon(moon: bool) ?rl.Texture2D {
-    const img = rl.loadImageFromMemory(".png", if (moon) @embedFile("desk_mode_moon_png") else @embedFile("desk_mode_sun_png")) catch return null;
+/// The site's own light and dark button icon, a half filled circle, rendered white so a tint colours it.
+pub fn modeIcon() ?rl.Texture2D {
+    const img = rl.loadImageFromMemory(".png", @embedFile("desk_mode_png")) catch return null;
     defer rl.unloadImage(img);
     var tex = rl.loadTextureFromImage(img) catch return null;
     rl.genTextureMipmaps(&tex);

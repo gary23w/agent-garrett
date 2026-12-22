@@ -268,8 +268,7 @@ function cycleTheme() {
   return next;
 }
 
-const MOON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.2A8.6 8.6 0 0 1 10.8 3.5 8.7 8.7 0 1 0 20.5 13.2Z"/></svg>';
-const SUN = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>';
+const HALF = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg>';
 
 /** The mode a press switches to when it only flips Light and Dark, or '' when workspace themes are in the cycle. */
 function otherMode() {
@@ -283,7 +282,7 @@ function otherMode() {
 /** The site's button: an icon and the mode it switches to. With workspace themes it names the current one. */
 function themeButton() {
   const next = otherMode();
-  return next ? (next === 'dark' ? MOON + 'Dark' : SUN + 'Light') : esc(currentThemeLabel());
+  return next ? HALF + (next === 'dark' ? 'Dark' : 'Light') : esc(currentThemeLabel());
 }
 
 function currentThemeLabel() {
