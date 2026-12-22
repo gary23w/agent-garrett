@@ -646,6 +646,13 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 ready_sem.post(io);
                 return;
             };
+            // Must come before ready_sem: a stop() is allowed as soon as it is posted. NOTE: local patch to
+            // vendored httpz, see KQueue.flush.
+            self.loop.flush() catch |err| {
+                log.err("Failed to register the event loop's events: {}", .{err});
+                ready_sem.post(io);
+                return;
+            };
             ready_sem.post(io);
             defer self.websocket.shutdown();
 
@@ -1236,6 +1243,14 @@ fn KQueue(comptime WSH: type) type {
             try self.change(conn.getSocket(), @intFromPtr(conn), posix.system.EVFILT.READ, posix.system.EV.ADD | posix.system.EV.ENABLE, 0);
         }
 
+        /// Registers the changes queued so far. start() only queues the stop event, and wait() is what registered
+        /// it, so a stop() before the first wait() triggered an event that did not exist yet: the stop was lost
+        /// and the loop ran forever. NOTE: local patch to vendored httpz.
+        fn flush(self: *Self) !void {
+            _ = try posix.kevent(self.fd, self.change_buffer[0..self.change_count], &.{}, null);
+            self.change_count = 0;
+        }
+
         /// Nothing to do: kqueue drops a descriptor's events when it is closed. See EPoll.forget.
         fn forget(_: *const Self, _: posix.fd_t) void {}
 
@@ -1407,6 +1422,9 @@ fn EPoll(comptime WSH: type) type {
             };
             return posix.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.getSocket(), &event);
         }
+
+        /// Nothing to do: epoll_ctl registers at once. See KQueue.flush.
+        fn flush(_: *const Self) !void {}
 
         /// Stops watching `fd`. Call it before closing a watched socket: epoll watches the open file, not the
         /// descriptor, so while a child process between fork and exec still holds a copy, close() alone leaves

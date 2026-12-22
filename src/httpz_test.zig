@@ -16,11 +16,16 @@
 //!    stayed parked on a condition variable inside freed memory. On Linux a later futex wait there faulted, and
 //!    the test run aborted in whichever test came next.
 //!
+//! 4. A stop() right after the server is ready is never lost. On macOS the event that stop() triggers was only
+//!    registered at the event loop's first wait, a moment after the server said it was ready.
+//!
 //! 1 and 2 are Windows only: elsewhere httpz runs its nonblocking worker, which has no socket hook, and their
 //! client is Winsock. 3 is Linux only, because it counts the process's threads in /proc/self/task.
+//! 4 runs everywhere but Windows.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const vthread = @import("threads.zig");
 const httpz = @import("httpz");
 const http = @import("gateway/http.zig");
 
@@ -286,6 +291,58 @@ test "httpz: a stopped server leaves none of its threads running, its nonblockin
     if (after > before) std.debug.print("\n{d} thread(s) outlived the stopped server\n", .{after - before});
     try std.testing.expect(after <= before);
 }
+
+test "httpz: a server stopped the moment it is ready stops" {
+    if (comptime httpz.blockingMode()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // portFree in main.zig does this on every app start. A lost stop() leaves join() waiting forever, and a thread
+    // stuck there cannot be cancelled, so the watchdog names the test and ends the process.
+    var watch: StopWatchdog = .{ .io = io };
+    const dog = try vthread.spawn("test-watchdog", StopWatchdog.run, .{&watch});
+    defer {
+        watch.done.store(true, .release);
+        dog.join();
+    }
+    for (0..300) |_| {
+        defer _ = watch.rounds.fetchAdd(1, .release);
+        var server = try httpz.Server(void).init(io, gpa, .{
+            .address = .localhost(0),
+            .workers = .{ .count = 1, .min_conn = 1, .max_conn = 1, .large_buffer_count = 1, .large_buffer_size = 4096 },
+            .thread_pool = .{ .count = 1, .buffer_size = 4096 },
+        }, {});
+        defer server.deinit();
+        const thread = try server.listenInNewThread();
+        const listening = server._listener != null;
+        if (listening) server.stop();
+        thread.join();
+        try std.testing.expect(listening);
+    }
+}
+
+/// TEST: ends the process when a start and stop makes no progress for 30 s.
+const StopWatchdog = struct {
+    io: std.Io,
+    rounds: std.atomic.Value(usize) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *StopWatchdog) void {
+        var seen: usize = 0;
+        var idle: usize = 0;
+        while (!self.done.load(.acquire)) {
+            self.io.sleep(.{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake) catch {};
+            const now = self.rounds.load(.acquire);
+            idle = if (now == seen) idle + 1 else 0;
+            seen = now;
+            if (idle < 1500) continue;
+            std.debug.print("\nhttpz: a server stopped the moment it is ready never stopped (round {d})\n", .{now});
+            std.process.exit(1);
+        }
+    }
+};
 
 /// Linux: the process's live threads, one /proc/self/task entry each.
 fn threadCount(io: std.Io) !usize {
