@@ -673,6 +673,9 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
                 now = timestamp(io);
                 var closed_conn = false;
+                // Handled after the batch: processSignal frees closed connections, and one of them can still have
+                // a recv later in this same batch. NOTE: local patch to vendored httpz.
+                var signaled = false;
 
                 while (it.next()) |event| {
                     switch (event) {
@@ -682,7 +685,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                                 log.err("Failed to do a mini recovery sleep: {}", .{err2});
                             };
                         },
-                        .signal => self.processSignal(&closed_conn),
+                        .signal => signaled = true,
                         .recv => |conn| switch (conn.protocol) {
                             .http => |http_conn| {
                                 switch (http_conn.getState()) {
@@ -709,7 +712,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
                                     // impossible to fail when false is passed
                                     http_conn.requestDone(self.retain_allocated_bytes, false) catch unreachable;
-                                    conn.close();
+                                    self.closeConn(conn);
                                     self.disown(conn);
                                     if (self.full) self.enableListener(listener);
                                     continue;
@@ -733,7 +736,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                                 thread_pool.spawn(.{ self, now, conn });
                             },
                         },
-                        .shutdown => return,
+                        .shutdown => {
+                            if (signaled) self.processSignal(&closed_conn);
+                            return;
+                        },
                     }
                 }
 
@@ -741,6 +747,8 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 if (batch_size > 0) {
                     thread_pool.flush(batch_size);
                 }
+
+                if (signaled) self.processSignal(&closed_conn);
 
                 if (self.full and closed_conn) {
                     self.enableListener(listener);
@@ -832,7 +840,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 };
                 self.request_list.insert(conn);
                 errdefer {
-                    conn.close();
+                    self.closeConn(conn);
                     self.disown(conn);
                 }
 
@@ -885,7 +893,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         if (comptime WSH == httpz.DummyWebsocketHandler) {
                             std.debug.print("Your httpz handler must have a `WebsocketHandler` declaration. This must be the same type passed to `httpz.upgradeWebsocket`. Closing the connection.\n", .{});
                             closed_bool.* = true;
-                            conn.close();
+                            self.closeConn(conn);
                             self.disown(conn);
                             continue;
                         }
@@ -898,7 +906,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         loop.switchToOneShot(conn) catch {
                             metrics.internalError();
                             closed_bool.* = true;
-                            conn.close();
+                            self.closeConn(conn);
                             self.disown(conn);
                             continue;
                         };
@@ -948,6 +956,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                     // If we don't do this here, then you'd get a segfault if
                     // the signal cleared the connetion, and then in recv we'd
                     // try to call conn.getState() after the signal.
+                    self.loop.forget(http_conn.stream.socket.handle);
                     posix.close(http_conn.stream.socket.handle);
                 },
                 .websocket, .disown => {},
@@ -982,6 +991,12 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                     self.websocket.cleanupConn(hc);
                 };
             }
+        }
+
+        /// Closes a watched connection's socket. NOTE: local patch to vendored httpz, see EPoll.forget.
+        fn closeConn(self: *Self, conn: *Conn(WSH)) void {
+            self.loop.forget(conn.getSocket());
+            conn.close();
         }
 
         fn disown(self: *Self, conn: *Conn(WSH)) void {
@@ -1063,7 +1078,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             var conn = list.head;
             while (conn) |c| {
                 conn = c.next;
-                c.close();
+                self.closeConn(c);
                 self.disown(c);
             }
         }
@@ -1220,6 +1235,9 @@ fn KQueue(comptime WSH: type) type {
         fn monitorRead(self: *Self, conn: *Conn(WSH)) !void {
             try self.change(conn.getSocket(), @intFromPtr(conn), posix.system.EVFILT.READ, posix.system.EV.ADD | posix.system.EV.ENABLE, 0);
         }
+
+        /// Nothing to do: kqueue drops a descriptor's events when it is closed. See EPoll.forget.
+        fn forget(_: *const Self, _: posix.fd_t) void {}
 
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
             // called from the worker thread, can't use change_buffer
@@ -1388,6 +1406,13 @@ fn EPoll(comptime WSH: type) type {
                 .events = linux.EPOLL.IN | linux.EPOLL.RDHUP,
             };
             return posix.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.getSocket(), &event);
+        }
+
+        /// Stops watching `fd`. Call it before closing a watched socket: epoll watches the open file, not the
+        /// descriptor, so while a child process between fork and exec still holds a copy, close() alone leaves
+        /// it watched and the next event points at a freed Conn. NOTE: local patch to vendored httpz.
+        fn forget(self: *const Self, fd: posix.fd_t) void {
+            posix.epoll_ctl(self.fd, linux.EPOLL.CTL_DEL, fd, null) catch {};
         }
 
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
