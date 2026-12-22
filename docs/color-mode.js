@@ -15,8 +15,7 @@
   const value=[...new Set(sources)].join(' ');
   if(root.getAttribute('data-color-styles')!==value)root.setAttribute('data-color-styles',value);
  }
- const moon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.2A8.6 8.6 0 0 1 10.8 3.5 8.7 8.7 0 1 0 20.5 13.2Z"/></svg>';
- const sun='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>';
+ const half='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg>';
  function updateControls(){
   for(const button of document.querySelectorAll('[data-color-mode-toggle]')){
    const next=current==='light'?'dark':'light';
@@ -24,7 +23,7 @@
    button.setAttribute('aria-pressed',String(current==='dark'));
    button.title='Switch to '+next+' mode';
    if(button.hasAttribute('data-static-color-mode'))continue;
-   button.innerHTML=(next==='dark'?moon:sun)+'<span class="color-mode-label">'+(next==='dark'?'Dark':'Light')+'</span>';
+   button.innerHTML=half+'<span class="color-mode-label">'+(next==='dark'?'Dark':'Light')+'</span>';
   }
  }
  function apply(mode,persist=false){
