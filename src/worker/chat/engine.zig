@@ -8604,15 +8604,36 @@ fn shouldPlan(user_text: []const u8) bool {
     };
     for (q_openers) |q| if (std.mem.startsWith(u8, low, q)) return false;
     // Strong multi-step build / research task intent anywhere → plan + coordinate.
-    const task_markers = [_][]const u8{
-        "build ",    "create ",    "implement ", "develop ",     "scaffold",     "set up a",     "set up the", "make me a",
-        "make a ",   "write me a", "write a ",   "write the ",   "code me",      "refactor ",    "migrate ",   "port the",
-        "port it",   "deploy ",    "generate a", "research ",    "investigate ", "analyze ",     "gather ",    "scrape ",
-        "crawl ",    "design a",   "design and", "from scratch", "step by step", "step-by-step", "and then ",  "an app",
-        "a website", "a web app",  "a cli",      "a rest api",   "a full ",      "end to end",   "end-to-end",
-    };
-    for (task_markers) |m| if (hasLiveMarker(low, m)) return true;
+    for (TASK_MARKERS) |m| if (hasLiveMarker(low, m)) return true;
     return false; // ambiguous / conversational → fast direct answer (no decomposition round-trip)
+}
+
+const TASK_MARKERS = [_][]const u8{
+    "build ",    "create ",    "implement ", "develop ",     "scaffold",     "set up a",     "set up the", "make me a",
+    "make a ",   "write me a", "write a ",   "write the ",   "code me",      "refactor ",    "migrate ",   "port the",
+    "port it",   "deploy ",    "generate a", "research ",    "investigate ", "analyze ",     "gather ",    "scrape ",
+    "crawl ",    "design a",   "design and", "from scratch", "step by step", "step-by-step", "and then ",  "an app",
+    "a website", "a web app",  "a cli",      "a rest api",   "a full ",      "end to end",   "end-to-end",
+};
+
+/// Whether a /loop tick is planned. A tick is one check, sent again and again, and it says what to look at: "say who
+/// holds the deploy slot" names a deploy, it does not ask for one. Measured on the shipped app (2026-12-23): reading one
+/// line of a file with that prompt was planned as two or three subtasks on each of four ticks, 6 to 11 model calls a
+/// tick. So a marker inside a tick's prompt is not enough. It is planned when the user's prompt OPENS with a task
+/// ("research new advisories and ...") or asks for steps in so many words. Every other tick goes straight to the
+/// drive loop, which still works as many steps as it needs.
+fn tickPlans(prompt: []const u8) bool {
+    const t = std.mem.trim(u8, prompt, " \r\n\t");
+    if (t.len < 24) return false;
+    var buf: [192]u8 = undefined;
+    const n = @min(t.len, buf.len);
+    for (t[0..n], 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    var low: []const u8 = buf[0..n];
+    if (hasLiveMarker(low, "step by step") or hasLiveMarker(low, "step-by-step")) return true;
+    if (std.mem.startsWith(u8, low, "please ")) low = low["please ".len..];
+    if (std.mem.startsWith(u8, low, "audit ")) return true;
+    for (TASK_MARKERS) |m| if (std.mem.startsWith(u8, low, m)) return true;
+    return false;
 }
 
 /// A task marker matches at a WORD START, never inside one. "Run the tests and report the result" contains
@@ -8643,7 +8664,9 @@ fn hasWordMarker(low: []const u8, marker: []const u8) bool {
 fn planGate(environ: *const std.process.Environ.Map, user_text: []const u8) bool {
     // NL_FAMILY_MSG: a turn a family message woke opens on the framed message; the plan is decided on the message
     const text = if (family.Flags.read(environ).msg) familyUnframed(user_text) else user_text;
-    return shouldPlan(text) and !envDisabled(environ, "NL_CHAT_PLAN");
+    // a loop's tick is decided on the user's prompt alone, by its own rule (tickPlans)
+    const plans = if (loop_mod.tickPrompt(text)) |prompt| tickPlans(prompt) else shouldPlan(text);
+    return plans and !envDisabled(environ, "NL_CHAT_PLAN");
 }
 
 /// A request that asks for something to be DONE to the world — files written, code run, things deployed —
@@ -10157,6 +10180,38 @@ test "planGate: NL_CHAT_PLAN turns planning off only when an operator means it, 
     // ...and it is its own switch: the recon switch being off does not turn planning off.
     try env.put("NL_CHAT_RECON", "0");
     try t.expect(planGate(&env, task));
+}
+
+test "planGate: a loop's tick is planned only when its prompt opens with a task" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const Case = struct { prompt: []const u8, plans: bool };
+    for ([_]Case{
+        // the measured one: "deploy " is what the prompt looks at
+        .{ .prompt = "Read the first line of slot.md and say in two sentences who holds the deploy slot and which release is newest.", .plans = false },
+        .{ .prompt = "Check the build log and tell me when the full build is green.", .plans = false },
+        .{ .prompt = "List the folder and name what is new. Do not create or change anything.", .plans = false },
+        .{ .prompt = "Say whether the audit log has a new entry since the last look.", .plans = false },
+        // a loop that asks for work still gets its plan
+        .{ .prompt = "Research new advisories for our dependencies and list the ones that apply.", .plans = true },
+        .{ .prompt = "Please build the next item in TODO.md and run the tests.", .plans = true },
+        .{ .prompt = "Work through the open failures step by step and fix one of them.", .plans = true },
+    }) |c| {
+        // the message as the scheduler posts it, with a last note that carries a marker of its own
+        const msg = loop_mod.tickMessage(t.allocator, .{ .conv = "c", .prompt = c.prompt, .every_s = 300, .runs = 4, .last_signal = .changed, .last_note = "build 412 is out" }).?;
+        defer t.allocator.free(msg);
+        errdefer std.debug.print("tick: {s}\n", .{c.prompt});
+        try t.expectEqual(c.plans, planGate(&env, msg));
+    }
+    // outside a loop nothing moved, and the operator's switch still turns a tick's plan off
+    try t.expect(planGate(&env, "Read the notes, then deploy the site and check that it answers."));
+    try env.put("NL_CHAT_PLAN", "0");
+    try t.expect(!planGate(&env, "[loop tick 1] Research new advisories for our dependencies and list them."));
+    // the paused note loop.zig passes over is the one emitPlanClosing writes
+    const SRC = @embedFile("engine.zig");
+    try t.expect(std.mem.indexOf(u8, SRC, "\"Worked {d} of " ++ "{d} planned subtasks this turn. Say \\\"continue\\\" to do the rest.\"") != null);
+    try t.expect(std.mem.endsWith(u8, "Worked 1 of 3 planned subtasks this turn. Say \"continue\" to do the rest.", loop_mod.PLAN_PAUSED_END));
 }
 
 /// THE STARVED PRE-ANSWER PASS, made visible. reconFindings and planTask parse a probe list / a board out of

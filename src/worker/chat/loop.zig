@@ -23,6 +23,7 @@
 //! the turn.
 
 const std = @import("std");
+const family = @import("family.zig"); // the engine's own plan rows, which are never a tick's answer
 
 /// The shortest wait between two ticks. An interval below it rounds up.
 pub const MIN_S: i64 = 60;
@@ -455,6 +456,15 @@ pub fn tickMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
     return out.toOwnedSlice(gpa) catch null;
 }
 
+/// The prompt inside a message tickMessage built: the user's own words, without the header and the LOOP CONTEXT.
+/// null for any other message, a resume included. Pure.
+pub fn tickPrompt(message: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, message, "[loop tick ")) return null;
+    const open = (std.mem.indexOfScalar(u8, message, ']') orelse return null) + 1;
+    const close = std.mem.indexOfPos(u8, message, open, "\n\n--- LOOP CONTEXT") orelse message.len;
+    return std.mem.trim(u8, message[open..close], " \r\n\t");
+}
+
 /// The message a resume tick posts: the step the auto-loop chose to take after its wait (or "carry on" after a
 /// budget stop), the goal it is working toward, and why it paused. gpa-owned; null only on OOM. Pure.
 fn resumeMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
@@ -852,10 +862,26 @@ test "loop: ticks the account refused never fail the loop, and it goes out again
     try tt.expectEqual(@as(?Status, .expired), foldRefused(&l, 200000, 100000));
 }
 
-/// The newest assistant message at or after `since` in a conversation's messages.jsonl text, parsed into `arena`.
-/// null when the tick left none. Pure but for allocation.
+/// How the note of a plan that stopped before its last subtask ends (engine emitPlanClosing). It tells a person to
+/// say "continue"; to a loop it is not an answer.
+pub const PLAN_PAUSED_END = " planned subtasks this turn. Say \"continue\" to do the rest.";
+
+/// A row the engine wrote around a planned turn: the board it shows first, or the note the plan closes on.
+fn planRow(content: []const u8) bool {
+    const c = std.mem.trim(u8, content, " \r\n\t");
+    return std.mem.startsWith(u8, c, family.PLAN_HEAD_NOTE) or std.mem.startsWith(u8, c, family.PLAN_DONE_NOTE) or
+        (std.mem.startsWith(u8, c, "Worked ") and std.mem.endsWith(u8, c, PLAN_PAUSED_END));
+}
+
+/// The answer a tick ended on: the newest assistant message in `messages` (whole messages.jsonl lines) written at or
+/// after `since`; null when nothing answered it. Two things can stand after the answer the loop asked for. The
+/// engine's plan rows are passed over (planRow): a planned tick closed on "Plan complete", and the loop folded that
+/// sentence as its answer, so the next tick was told nothing about what this one found. And a later message with no
+/// `LOOP:` line (a second subtask's reply, a closing review) gives way to an earlier one that has it. DONE is the
+/// exception: it ends the loop, so it counts only on the newest message.
 pub fn lastAnswer(arena: std.mem.Allocator, messages: []const u8, since: i64) ?[]const u8 {
     const M = struct { role: []const u8 = "", content: []const u8 = "", ts: i64 = 0 };
+    var newest: ?[]const u8 = null;
     var end = messages.len;
     while (end > 0) {
         const start = if (std.mem.lastIndexOfScalar(u8, messages[0 .. end - 1], '\n')) |nl| nl + 1 else 0;
@@ -863,11 +889,17 @@ pub fn lastAnswer(arena: std.mem.Allocator, messages: []const u8, since: i64) ?[
         end = start;
         if (line.len < 2) continue;
         const m = std.json.parseFromSliceLeaky(M, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
-        if (m.ts < since) return null; // older than the tick: nothing newer answered it
-        if (std.mem.eql(u8, m.role, "user") and std.mem.startsWith(u8, m.content, "[loop tick ")) return null; // the tick itself: nothing came after it
-        if (std.mem.eql(u8, m.role, "assistant") and std.mem.trim(u8, m.content, " \r\n\t").len > 0) return m.content;
+        if (m.ts < since) break; // older than the tick: nothing before it answered it
+        if (std.mem.eql(u8, m.role, "user") and std.mem.startsWith(u8, m.content, "[loop tick ")) break; // the tick itself
+        if (!std.mem.eql(u8, m.role, "assistant") or std.mem.trim(u8, m.content, " \r\n\t").len == 0 or planRow(m.content)) continue;
+        var note: [8]u8 = undefined;
+        const signal = parseSignal(m.content, &note).signal;
+        if (newest == null) {
+            if (signal != .none) return m.content;
+            newest = m.content;
+        } else if (signal == .changed or signal == .quiet) return m.content;
     }
-    return null;
+    return newest;
 }
 
 // ------------------------------------------------------------------------------------------ the stored loop
@@ -1332,6 +1364,46 @@ test "loop: the tick's answer is the newest assistant message since the fire, an
     try tt.expect(lastAnswer(a, msgs, 200) == null); // fired at 200, nothing since
     try tt.expect(lastAnswer(a, "", 0) == null);
     try tt.expect(lastAnswer(a, "{\"role\":\"user\",\"content\":\"hi\",\"ts\":300}\n", 200) == null); // a user row is not an answer
+}
+
+test "loop: a planned tick's answer is what the model said, never the engine's plan rows" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tick =
+        \\{"role":"user","content":"[loop tick 2] who holds the slot","kind":"user","ts":105}
+        \\{"role":"assistant","content":"Here's my plan:\n1. [ ] (inline) read it","kind":"veil","ts":106}
+        \\
+    ;
+    const quiet = "{\"role\":\"assistant\",\"content\":\"Nobody.\\nLOOP: QUIET - slot free\",\"kind\":\"veil\",\"ts\":110}\n";
+    const bare = "{\"role\":\"assistant\",\"content\":\"Nobody holds it.\",\"kind\":\"veil\",\"ts\":112}\n";
+    const over = "{\"role\":\"assistant\",\"content\":\"All done.\\nLOOP: DONE - finished\",\"kind\":\"veil\",\"ts\":108}\n";
+    const closed = "{\"role\":\"assistant\",\"content\":\"" ++ family.PLAN_DONE_NOTE ++ "3 subtasks.\",\"kind\":\"veil\",\"ts\":120}\n";
+    const paused = "{\"role\":\"assistant\",\"content\":\"Worked 1 of 3 planned subtasks this turn. Say \\\"continue\\\" to do the rest.\",\"kind\":\"veil\",\"ts\":120}\n";
+    // the closing note used to be the answer, so the loop recorded nothing
+    try tt.expectEqualStrings("Nobody.\nLOOP: QUIET - slot free", lastAnswer(a, tick ++ quiet ++ closed, 105).?);
+    try tt.expectEqualStrings("Nobody.\nLOOP: QUIET - slot free", lastAnswer(a, tick ++ quiet ++ paused, 105).?);
+    // a later reply without the line gives way to the one that has it; with no line anywhere the newest reply stands
+    try tt.expectEqualStrings("Nobody.\nLOOP: QUIET - slot free", lastAnswer(a, tick ++ quiet ++ bare ++ closed, 105).?);
+    try tt.expectEqualStrings("Nobody holds it.", lastAnswer(a, tick ++ bare ++ closed, 105).?);
+    // DONE ends a loop, so an earlier subtask's DONE is not taken over a newer reply
+    try tt.expectEqualStrings("Nobody holds it.", lastAnswer(a, tick ++ over ++ bare ++ closed, 105).?);
+    try tt.expectEqualStrings("All done.\nLOOP: DONE - finished", lastAnswer(a, tick ++ over ++ closed, 105).?);
+    // plan rows alone answer nothing, and an answer from before this tick is still not this tick's
+    try tt.expect(lastAnswer(a, tick ++ closed, 105) == null);
+    try tt.expect(lastAnswer(a, quiet ++ tick ++ closed, 105) == null);
+}
+
+test "loop: a tick's prompt is read back out of the message the tick posts" {
+    const gpa = tt.allocator;
+    var l = begin("c", .{ .prompt = "say who holds the deploy slot", .every_s = 300, .max_runs = 9 }, 0);
+    l.runs = 3;
+    l.last_note = "build the new one";
+    const m = tickMessage(gpa, l).?;
+    defer gpa.free(m);
+    try tt.expectEqualStrings("say who holds the deploy slot", tickPrompt(m).?);
+    try tt.expect(tickPrompt("say who holds the deploy slot") == null);
+    try tt.expect(tickPrompt("[loop resume] carry on") == null); // a resume is a continuation, not a check
 }
 
 test "loop: a loop round-trips through its file, the filename names the conversation, and the texts name the state" {
