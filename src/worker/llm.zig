@@ -176,6 +176,7 @@ pub fn armRetries() void {
     forgetKeys();
     retry_armed = true;
     retry_slots_n = 0;
+    clearBusy();
 }
 
 /// Disarm at turn exit, so a recycled thread never carries one turn's spent budget into the next - nor the
@@ -184,6 +185,121 @@ pub fn disarmRetries() void {
     forgetKeys();
     retry_armed = false;
     retry_slots_n = 0;
+    clearBusy();
+}
+
+/// THE HOSTED MODEL WAS BUSY. Agent Garrett's relay ends a call with the code "model_busy" when the model had no room
+/// for it, and says when to ask again ("retry_after_seconds": a second of this workspace's own, so that the apps the
+/// service refused together do not all return together). The last such refusal on this thread is kept until a
+/// provider answers or the turn's budget is re-armed. Two readers: the retry ladder, which waits at least that long
+/// before it asks again (retryWaitS), and the engine, which tells a scheduled run that ended on it to wait for the
+/// model instead of recording a failure of the task (busyNote).
+pub const BUSY_CODE = "model_busy";
+/// The longest wait the service can ask of a call inside a turn. A longer time is for the caller that owns the turn.
+pub const BUSY_WAIT_MAX_S: u64 = 120;
+/// The longest time kept at all: a garbled or hostile number never parks a task for days.
+pub const BUSY_NOTE_MAX_S: u64 = 3600;
+threadlocal var busy_seen: bool = false;
+threadlocal var busy_retry_s: u64 = 0;
+
+/// The seconds the service said to wait when this thread's last model call ended busy (0 when it named none), or
+/// null when the last call did not end that way.
+pub fn busyNote() ?u64 {
+    return if (busy_seen) busy_retry_s else null;
+}
+
+fn noteBusy(retry_s: u64) void {
+    busy_seen = true;
+    busy_retry_s = @min(retry_s, BUSY_NOTE_MAX_S);
+}
+
+fn clearBusy() void {
+    busy_seen = false;
+    busy_retry_s = 0;
+}
+
+/// The seconds a busy refusal names (0 when it names none), or null when `body` is not one. Only the relay's own
+/// error object counts, whole or after the "HTTP nnn: " a failed transfer puts before it: a reply that merely
+/// mentions the code is not a refusal.
+pub fn busyRefusal(body: []const u8) ?u64 {
+    var t = std.mem.trim(u8, body, " \r\n\t");
+    if (std.mem.startsWith(u8, t, "HTTP ")) {
+        const colon = std.mem.indexOf(u8, t, ": ") orelse return null;
+        t = t[colon + 2 ..];
+    }
+    if (t.len > 900 or !std.mem.startsWith(u8, t, "{\"error\":{")) return null;
+    if (std.mem.indexOf(u8, t, "\"code\":\"" ++ BUSY_CODE ++ "\"") == null) return null;
+    const key = "\"retry_after_seconds\":";
+    const at = std.mem.indexOf(u8, t, key) orelse return 0;
+    var n: u64 = 0;
+    var i = at + key.len;
+    var digits: usize = 0;
+    while (i < t.len and t[i] >= '0' and t[i] <= '9' and digits < 6) : (i += 1) {
+        n = n * 10 + (t[i] - '0');
+        digits += 1;
+    }
+    return n;
+}
+
+/// Keep or end the busy note from one answer: a busy refusal sets it, anything else a provider said ends it.
+fn noteBusyReply(body: []const u8) void {
+    if (busyRefusal(body)) |s| noteBusy(s) else clearBusy();
+}
+
+/// How long the ladder waits before a retry: its own step, or the time the service named when that is longer
+/// (never more than BUSY_WAIT_MAX_S), plus up to a fifth more that is this call's own (retryJitterS).
+fn retryWaitS(io: std.Io, ladder_s: u64) u64 {
+    const told: u64 = if (busyNote()) |s| @min(s, BUSY_WAIT_MAX_S) else 0;
+    const base = @max(ladder_s, told);
+    if (builtin.is_test) return base; // the ladder's tests pin its waits
+    var raw: [2]u8 = undefined;
+    io.random(&raw);
+    return base + retryJitterS(base, std.mem.readInt(u16, &raw, .little));
+}
+
+/// Up to a fifth of `base_s`, chosen by `r`. Waits used to be the same on every install, so calls that failed in
+/// the same second all came back in the same second, ten times over. Pure.
+fn retryJitterS(base_s: u64, r: u16) u64 {
+    return (base_s * @as(u64, r)) / (5 * 65536);
+}
+
+test "a busy refusal from the relay names its wait, the ladder honours it up to two minutes, and anything else ends it" {
+    const saved_seen = busy_seen;
+    const saved_s = busy_retry_s;
+    defer {
+        busy_seen = saved_seen;
+        busy_retry_s = saved_s;
+    }
+    const busy = "{\"error\":{\"message\":\"The chat model stayed at capacity for this whole reply window.\",\"type\":\"garrett_model_error\",\"code\":\"model_busy\",\"retry_after_seconds\":37}}";
+    try std.testing.expectEqual(@as(?u64, 37), busyRefusal(busy));
+    try std.testing.expectEqual(@as(?u64, 37), busyRefusal("HTTP 429: " ++ busy ++ "\n"));
+    // an older service names no time; a spent allowance, a reply that mentions the code and a bare status are not busy
+    try std.testing.expectEqual(@as(?u64, 0), busyRefusal("{\"error\":{\"message\":\"busy\",\"type\":\"garrett_model_error\",\"code\":\"model_busy\"}}"));
+    try std.testing.expect(busyRefusal("{\"error\":{\"message\":\"Today's allowance is used.\",\"type\":\"garrett_account_stop\",\"code\":\"429\"}}") == null);
+    try std.testing.expect(busyRefusal("{\"choices\":[{\"message\":{\"content\":\"the code model_busy\"}}]}") == null);
+    try std.testing.expect(busyRefusal("HTTP 502 bad gateway") == null);
+    // the note: set by a refusal, capped, ended by any other answer and by a new turn
+    clearBusy();
+    try std.testing.expect(busyNote() == null);
+    try std.testing.expectEqual(@as(u64, 10), retryWaitS(std.testing.io, 10));
+    noteBusyReply(busy);
+    try std.testing.expectEqual(@as(?u64, 37), busyNote());
+    try std.testing.expectEqual(@as(u64, 37), retryWaitS(std.testing.io, 10)); // the service's time, when longer
+    try std.testing.expectEqual(@as(u64, 60), retryWaitS(std.testing.io, 60)); // the ladder's own step, when longer
+    noteBusy(999999);
+    try std.testing.expectEqual(@as(?u64, BUSY_NOTE_MAX_S), busyNote());
+    try std.testing.expectEqual(BUSY_WAIT_MAX_S, retryWaitS(std.testing.io, 10));
+    noteBusyReply("{\"choices\":[]}");
+    try std.testing.expect(busyNote() == null);
+    noteBusy(5);
+    armRetries();
+    try std.testing.expect(busyNote() == null);
+    disarmRetries();
+    // the spread: nothing on a zero wait, never more than a fifth
+    try std.testing.expectEqual(@as(u64, 0), retryJitterS(60, 0));
+    try std.testing.expectEqual(@as(u64, 11), retryJitterS(60, 65535));
+    try std.testing.expectEqual(@as(u64, 0), retryJitterS(0, 65535));
+    try std.testing.expectEqual(@as(u64, 0), retryJitterS(4, 65535));
 }
 
 /// A CREDENTIAL RE-RESOLVED AFTER A 401 SERVES THE REST OF THE TURN. The engine resolves a turn's keys once, when the
@@ -365,6 +481,7 @@ fn retryBudgeted(base_url: []const u8) bool {
 
 /// A reply from the provider restores its budget: the count is of failures IN A ROW.
 fn noteProviderOk(base_url: []const u8, model: []const u8) void {
+    clearBusy(); // the provider answered: an earlier busy refusal is over
     if (!retryBudgeted(base_url)) return;
     retrySlot(base_url, model).left = RETRY_MAX;
 }
@@ -2653,12 +2770,13 @@ pub fn complete(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: []
         // no "retrying in" frame is shown for a retry that would never be sent.
         if (stopRequested()) break;
         const plan = retryPlan(base_url, model, attempt, step.content) orelse break;
+        const wait_s = retryWaitS(io, plan.wait_s);
         var hb: [128]u8 = undefined;
         var nb: [240]u8 = undefined;
-        const note = std.fmt.bufPrint(&nb, "provider failed ({s}): retrying in {d}s ({d}/{d})", .{ errHead(&hb, step.content), plan.wait_s, plan.n, plan.of }) catch "provider failed: retrying";
+        const note = std.fmt.bufPrint(&nb, "provider failed ({s}): retrying in {d}s ({d}/{d})", .{ errHead(&hb, step.content), wait_s, plan.n, plan.of }) catch "provider failed: retrying";
         std.log.warn("llm[{s}/{s}] {s}", .{ tag, model, note });
         notify(note);
-        if (!retryWait(plan.wait_s)) break; // stopped: the failure surfaces now
+        if (!retryWait(wait_s)) break; // stopped: the failure surfaces now
         if (retry_rekey) |f| {
             if (f(gpa, base_url, fresh_key orelse key)) |k| {
                 if (fresh_key) |old| freeKey(gpa, old);
@@ -4541,6 +4659,8 @@ fn completeBodyH(gpa: std.mem.Allocator, io: std.Io, run_dir: []const u8, tag: [
     const r = post(gpa, io, run_dir, tag, base_url, key, body, budget_tokens);
     const t1 = std.Io.Timestamp.now(io, .real);
     const call_ms = @divTrunc(t1.nanoseconds - t0, std.time.ns_per_ms);
+    // A busy refusal from Agent Garrett's relay names the time to ask again (busyNote); any other answer ends it.
+    noteBusyReply(r.content);
     if (!r.ok) {
         // HTTP-level error (some providers return the constraint here, not in a JSON error field) — try to heal.
         if (heal_ok) {
@@ -4827,6 +4947,9 @@ const StreamState = struct {
     garrett_relay: bool = false,
     admitted: bool = false,
     capacity_wait: bool = false,
+    /// The relay's error event said the model is busy (busyRefusal), and the seconds it named.
+    busy: bool = false,
+    busy_retry_s: u64 = 0,
     ctx: *anyopaque,
     on_delta: *const fn (ctx: *anyopaque, kind: DeltaKind, text: []const u8) void,
     content: std.ArrayListUnmanaged(u8) = .empty,
@@ -5129,6 +5252,10 @@ fn handleSseStreamLine(st: *StreamState, gpa: std.mem.Allocator, line: []const u
         }
     }
     if (parsed.value.@"error") |_| {
+        if (st.garrett_relay) if (busyRefusal(payload)) |retry_s| {
+            st.busy = true;
+            st.busy_retry_s = retry_s;
+        };
         st.failed = true;
         st.done = true;
         return;
@@ -5734,7 +5861,12 @@ fn streamAttempt(
     }
 
     // ---- decide: return a clean streamed Step, or null → complete() reparses authoritatively ----
-    if (st.relayFailure()) |message| return stepErr(gpa, message);
+    if (st.relayFailure()) |message| {
+        // An admitted stream that ended busy is the turn's last word on this call: no fallback follows, so the
+        // note is set here. A service that names no time is still busy when it failed after a capacity wait.
+        if (st.failed and (st.busy or st.capacity_wait)) noteBusy(st.busy_retry_s) else clearBusy();
+        return stepErr(gpa, message);
+    }
     if (st.failed) return null; // an error line — let complete() surface the exact error
 
     // DECLINED (Step.refused): the provider answered, and its answer is that it will not take this request. Returned

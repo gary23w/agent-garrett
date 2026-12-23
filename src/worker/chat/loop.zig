@@ -65,6 +65,12 @@ pub const Loop = struct {
     runs: u32 = 0,
     quiet: u32 = 0, // ticks in a row that found nothing new
     fails: u32 = 0, // ticks in a row that produced no answer
+    // The fired tick ended because the hosted MODEL had no room for it (noteBusy, set by the engine when the turn
+    // ends; llm.busyNote), with the seconds the service said to wait (0 when it named none), and how many ticks in
+    // a row ended that way. Such a tick is neither an answer nor a failure (foldBusy).
+    busy: bool = false,
+    busy_told_s: i64 = 0,
+    busy_waits: u32 = 0,
     created: i64 = 0,
     expires: i64 = 0,
     last_fire: i64 = 0,
@@ -462,11 +468,14 @@ pub fn parseSignal(reply: []const u8, note: []u8) Report {
 /// this tick (fire did that). String fields alias `rep`. Returns why the loop ended now, or null. Pure.
 pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
     l.awaiting = false;
+    l.busy = false; // a mark that was not folded as busy never outlives its tick
+    l.busy_told_s = 0;
     if (!rep.answered) {
         l.fails += 1;
         l.last_signal = .none;
     } else {
         l.fails = 0;
+        l.busy_waits = 0; // the model had room
         l.last_signal = rep.signal;
         l.last_note = rep.note;
         l.quiet = if (rep.signal == .quiet) l.quiet + 1 else 0;
@@ -486,6 +495,74 @@ pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
     // longer than its interval is followed by one tick, not a burst
     l.next_due = @max(now, l.last_fire + l.delay_s);
     return null;
+}
+
+/// Mark the tick that is out as ended by a busy model. False when no tick is out (the loop is not active, or its
+/// last tick was folded already): then there is nothing to mark. Pure.
+pub fn noteBusy(l: *Loop, told_s: i64) bool {
+    if (l.status != .active or !l.awaiting) return false;
+    l.busy = true;
+    l.busy_told_s = @max(told_s, 0);
+    return true;
+}
+
+/// Fold a tick the hosted model had no room for (`l.busy`). It is not an answer and it is not a failure: `fails`
+/// and `quiet` stay as they were, three of these in a row do not pause the loop, and the tick is not counted
+/// against the run cap, because it never ran. The same tick goes out again after `wait_s` (the caller's
+/// sched.busyRetryDue). A loop whose lifetime ran out meanwhile still ends. Pure.
+pub fn foldBusy(l: *Loop, wait_s: i64, now: i64) ?Status {
+    l.awaiting = false;
+    l.busy = false;
+    l.busy_told_s = 0;
+    l.busy_waits +|= 1;
+    l.runs -|= 1; // fire counted a tick that never ran
+    if (l.expires > 0 and now >= l.expires) {
+        l.status = .expired;
+        return .expired;
+    }
+    l.delay_s = wait_s;
+    l.next_due = now + wait_s;
+    return null;
+}
+
+test "loop: a tick the busy model turned away is neither an answer nor a failure, and goes out again" {
+    var l: Loop = .{ .conv = "c", .prompt = "p", .every_s = 600, .max_runs = 5, .runs = 3, .fails = 2, .quiet = 1, .last_fire = 1000, .awaiting = true, .expires = 99999 };
+    // only a tick that is out can be marked
+    var idle: Loop = .{ .conv = "c", .prompt = "p" };
+    try tt.expect(!noteBusy(&idle, 30));
+    var stopped: Loop = .{ .conv = "c", .prompt = "p", .status = .stopped, .awaiting = true };
+    try tt.expect(!noteBusy(&stopped, 30));
+    try tt.expect(noteBusy(&l, 37));
+    try tt.expect(l.busy and l.busy_told_s == 37);
+    try tt.expectEqual(@as(?Status, null), foldBusy(&l, 97, 1100));
+    try tt.expect(!l.awaiting and !l.busy);
+    try tt.expectEqual(@as(u32, 2), l.fails); // two real failures before it: not a third, so the loop is not paused
+    try tt.expectEqual(@as(u32, 1), l.quiet);
+    try tt.expectEqual(@as(u32, 2), l.runs); // the tick never ran: it is not spent from the run cap
+    try tt.expectEqual(@as(u32, 1), l.busy_waits);
+    try tt.expectEqual(@as(i64, 1100 + 97), l.next_due);
+    try tt.expectEqual(Status.active, l.status);
+    // many in a row never pause it
+    var i: u32 = 0;
+    while (i < 10) : (i += 1) {
+        l.awaiting = true;
+        l.runs += 1;
+        try tt.expect(noteBusy(&l, 0));
+        try tt.expectEqual(@as(?Status, null), foldBusy(&l, 900, 2000));
+    }
+    try tt.expectEqual(Status.active, l.status);
+    try tt.expectEqual(@as(u32, 11), l.busy_waits);
+    // an answered tick starts the count again, and a mark that was never folded as busy does not outlive its tick
+    l.awaiting = true;
+    l.runs += 1;
+    l.busy = true;
+    _ = fold(&l, .{ .answered = true, .signal = .quiet }, 3000);
+    try tt.expect(!l.busy and l.busy_waits == 0 and l.fails == 0);
+    // a lifetime that ran out while waiting still ends the loop
+    l.awaiting = true;
+    try tt.expect(noteBusy(&l, 30));
+    try tt.expectEqual(@as(?Status, .expired), foldBusy(&l, 60, 100000));
+    try tt.expectEqual(Status.expired, l.status);
 }
 
 /// The newest assistant message at or after `since` in a conversation's messages.jsonl text, parsed into `arena`.

@@ -76,6 +76,10 @@ pub const Task = struct {
     // not by anything in the task (recordBillingPause): the run is still owed, and garrett_account wakes the task
     // when the account changes and can pay (wakeBillingPaused). Cleared by any run that ends (recordRunOutcome).
     billing_paused: bool = false,
+    // Runs in a row that the hosted MODEL had no room for (llm.busyNote). Not a fault of the task and not the
+    // account: the run is still owed and is tried again on its own (recordBusyWait, busyRetryDue). Cleared by any
+    // run that ends (recordRunOutcome).
+    busy_waits: i64 = 0,
     base_url: []const u8 = "",
     model: []const u8 = "",
     api_key: []const u8 = "", // STORED on disk; NEVER echoed back out — encodeTask redacts it for HTTP
@@ -227,6 +231,29 @@ pub fn computeNextDue(kind: []const u8, at: i64, every_min: i64, hm: []const u8,
     return at; // "once" (and, via loadTask's normalization, anything unknown — which then disables itself after one run)
 }
 
+/// A second of the minute that is this task's own, 0 to 59, from its id. Pure. The id carries the name and the
+/// second the task was made in (mintTaskId), so the same task on two installs lands on different seconds.
+pub fn spreadSecs(id: []const u8) i64 {
+    var h: u32 = 2166136261;
+    for (id) |ch| {
+        h ^= ch;
+        h *%= 16777619;
+    }
+    // ids that differ in one late digit must still land far apart
+    h ^= h >> 16;
+    h *%= 0x45d9f3b;
+    h ^= h >> 16;
+    return @intCast(h % 60);
+}
+
+/// What a task's own second adds to its next run. A "daily" task fires at the same wall-clock minute on every
+/// install in a time zone, and every one of them used to start in second 0 of it: each now takes its own second of
+/// that minute (spreadSecs), and the minute the person asked for is kept. The other kinds count from their own
+/// creation or last run, which already differ from install to install.
+pub fn dailySpread(kind: []const u8, id: []const u8) i64 {
+    return if (std.mem.eql(u8, kind, "daily")) spreadSecs(id) else 0;
+}
+
 /// How much LONGER than its normal cadence a failing "every" task waits before the next attempt, given how many
 /// runs in a row have failed. Pure — recordRunOutcome pushes next_due by this after a failed run.
 ///   streak 1  → 0 (the first failure retries on the normal schedule, in repair posture — cheap to heal fast)
@@ -334,6 +361,7 @@ pub fn encodeTask(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), t: T
     try http.jstr(gpa, out, t.last_status);
     try out.appendSlice(gpa, std.fmt.bufPrint(&nb, ",\"fail_streak\":{d},\"revisions\":{d}", .{ t.fail_streak, t.revisions }) catch return error.NoSpaceLeft);
     try out.appendSlice(gpa, if (t.billing_paused) ",\"billing_paused\":true" else ",\"billing_paused\":false");
+    try out.appendSlice(gpa, std.fmt.bufPrint(&nb, ",\"busy_waits\":{d}", .{t.busy_waits}) catch return error.NoSpaceLeft);
     try out.appendSlice(gpa, ",\"base_url\":");
     try http.jstr(gpa, out, t.base_url);
     try out.appendSlice(gpa, ",\"model\":");
@@ -461,7 +489,7 @@ pub fn createFromSpec(app: *App, alloc: std.mem.Allocator, uid: u64, s: CreateSp
         .enabled = s.enabled,
         .created = now,
         .last_run = 0,
-        .next_due = computeNextDue(s.kind, s.at, s.every_min, s.hm, now, 0, now, localOffsetSecs()),
+        .next_due = computeNextDue(s.kind, s.at, s.every_min, s.hm, now, 0, now, localOffsetSecs()) + dailySpread(s.kind, id),
         .last_conv = "",
         .runs = 0,
         .base_url = s.base_url,
@@ -569,7 +597,7 @@ pub fn updateById(app: *App, alloc: std.mem.Allocator, uid: u64, id: []const u8,
     var content_changed = false;
     if (applySpecToTask(&t, s, &sched_changed, &content_changed)) |e| return .{ .err = e };
     if (sched_changed)
-        t.next_due = computeNextDue(t.kind, t.at, t.every_min, t.hm, t.created, t.last_run, nowSecs(app.io), localOffsetSecs());
+        t.next_due = computeNextDue(t.kind, t.at, t.every_min, t.hm, t.created, t.last_run, nowSecs(app.io), localOffsetSecs()) + dailySpread(t.kind, t.id);
     if (content_changed or sched_changed) t.revisions += 1;
     if (!saveTask(app, alloc, uid, t)) return .{ .err = "could not write the task file" };
     return .ok;
@@ -605,6 +633,8 @@ pub fn listBrief(app: *App, gpa: std.mem.Allocator, uid: u64) []u8 {
             if (t.fail_streak > 0) out.print(gpa, " | FAILING x{d}", .{t.fail_streak}) catch {};
             // Not a fault to fix: the account refused the last run, and the task runs once the account can pay.
             if (t.billing_paused) out.appendSlice(gpa, " | PAUSED: waiting for the Agent Garrett account, nothing to fix in the task") catch {};
+            // Nor is this one: the hosted model had no room for the last run, and the run is tried again by itself.
+            if (t.busy_waits > 0) out.appendSlice(gpa, " | WAITING: the hosted model was busy, the run is tried again by itself, nothing to fix in the task") catch {};
             if (t.revisions > 0) out.print(gpa, " | self-tuned x{d}", .{t.revisions}) catch {};
             out.append(gpa, '\n') catch break;
         }
@@ -645,6 +675,7 @@ pub fn recordRunOutcome(app: *App, uid: u64, id: []const u8, ok: bool, note: []c
     t.last_status = note[0..@min(note.len, 160)]; // engine-authored ASCII one-liners; the clip keeps the file tiny
     t.fail_streak = if (ok) 0 else t.fail_streak + 1;
     t.billing_paused = false; // the run reached the model: the account let it
+    t.busy_waits = 0; // and the model had room for it
     if (!ok) {
         const backoff = failBackoffSecs(t.kind, t.every_min, t.fail_streak);
         if (backoff > 0) t.next_due = @max(t.next_due, now + backoff);
@@ -663,6 +694,63 @@ pub const BILLING_RETRY_S: i64 = 3600;
 /// never tried more often than the task would run, and at most once an hour while the account cannot pay.
 pub fn billingRetryDue(next_due: i64, now: i64) i64 {
     return @max(next_due, now + BILLING_RETRY_S);
+}
+
+/// The shortest a run the busy model turned away waits before it is tried again, whatever the service said.
+pub const BUSY_RETRY_MIN_S: i64 = 60;
+/// The longest it waits. A model that stays busy then costs a waiting task four requests an hour, and the task is
+/// back within a quarter of an hour of room appearing.
+pub const BUSY_RETRY_MAX_S: i64 = 900;
+
+/// When a run the busy model turned away at `now` is tried again. Pure. `told_s` is the service's own time to ask
+/// again (0 when it named none): never trusted below a minute, doubled for each such run in a row (`waits`, this
+/// one included), and stopped at BUSY_RETRY_MAX_S. `spread_s` is the task's own second (spreadSecs), so that the
+/// installs turned away together come back apart. The run is owed, so this is the next attempt whatever the
+/// task's cadence: sooner than a daily task's tomorrow, later than an every-minute task's next minute.
+pub fn busyRetryDue(now: i64, told_s: i64, waits: i64, spread_s: i64) i64 {
+    const base = std.math.clamp(told_s, BUSY_RETRY_MIN_S, BUSY_RETRY_MAX_S);
+    const shift: u6 = @intCast(std.math.clamp(waits - 1, 0, 6));
+    return now + @min(base << shift, BUSY_RETRY_MAX_S) + spread_s;
+}
+
+/// Record a run the hosted MODEL had no room for (llm.busyNote: Agent Garrett's relay ended the call busy). Written
+/// from the chat engine's completion path, like recordRunOutcome, but it is not a failure of the task: nothing in
+/// it broke and nothing in it can fix this, so fail_streak stays as it was, no repair posture follows and no
+/// "check the provider" lesson is learned. The run is still owed: a one-shot that launchRun disabled is armed
+/// again, and the task is due at busyRetryDue.
+pub fn recordBusyWait(app: *App, uid: u64, id: []const u8, told_s: u64, note: []const u8) void {
+    const seg = safeSeg(id);
+    if (seg.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const now = nowSecs(app.io);
+    sched_mtx.lockUncancelable(app.io);
+    defer sched_mtx.unlock(app.io);
+    var t = loadTask(app, alloc, uid, seg) orelse return;
+    t.last_status = note[0..@min(note.len, 160)];
+    t.busy_waits = @min(t.busy_waits, 1 << 20) + 1;
+    if (std.mem.eql(u8, t.kind, "once")) t.enabled = true; // launchRun consumed it; the run never happened
+    t.next_due = busyRetryDue(now, @intCast(@min(told_s, 86400)), t.busy_waits, spreadSecs(t.id));
+    _ = saveTask(app, alloc, uid, t);
+}
+
+/// The loop of conversation `conv` has a tick out, and its turn ended because the hosted model had no room for it:
+/// mark the tick (loop.noteBusy), so the scheduler folds it as a wait for the model and not as a tick that produced
+/// no answer (tickLoops). A conversation with no loop, or with no tick out, is left alone. Called from the chat
+/// engine's completion path before the turn stops being live, so the mark is there when the fold looks.
+pub fn noteLoopBusy(app: *App, uid: u64, conv: []const u8, told_s: u64) void {
+    const seg = safeSeg(conv);
+    if (seg.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const dir_path = std.fmt.allocPrint(alloc, "{s}/u{d}/_loops", .{ app.data, uid }) catch return;
+    sched_mtx.lockUncancelable(app.io);
+    defer sched_mtx.unlock(app.io);
+    var l = loop_mod.load(alloc, app.io, dir_path, seg) orelse return;
+    if (!loop_mod.noteBusy(&l, @intCast(@min(told_s, 86400)))) return;
+    _ = loop_mod.save(app.gpa, app.io, dir_path, l);
 }
 
 /// Record a run the Agent Garrett ACCOUNT refused: signed out, no active plan, or the allowance and the bought
@@ -1028,7 +1116,7 @@ fn launchRun(app: *App, alloc: std.mem.Allocator, uid: u64, t: *Task, now: i64) 
         fresh.runs += 1;
         fresh.last_conv = alloc.dupe(u8, conv) catch fresh.last_conv;
         fresh.recent_convs = joinRecent(alloc, fresh.last_conv, fresh.recent_convs); // history: newest first, capped
-        fresh.next_due = computeNextDue(fresh.kind, fresh.at, fresh.every_min, fresh.hm, fresh.created, fresh.last_run, now, localOffsetSecs());
+        fresh.next_due = computeNextDue(fresh.kind, fresh.at, fresh.every_min, fresh.hm, fresh.created, fresh.last_run, now, localOffsetSecs()) + dailySpread(fresh.kind, fresh.id);
         if (std.mem.eql(u8, fresh.kind, "once")) fresh.enabled = false; // a one-shot consumed itself
         _ = saveTask(app, alloc, uid, fresh); // a failed save can double-fire later — visible + recoverable, unlike a lost run
         t.* = fresh;
@@ -1304,7 +1392,12 @@ fn tickLoops(app: *App, arena: std.mem.Allocator, uid: u64, now: i64) void {
                 if (std.Io.Dir.cwd().readFileAlloc(app.io, mp, arena, .limited(64 << 20))) |msgs| {
                     if (loop_mod.lastAnswer(arena, msgs, l.last_fire)) |ans| rep = loop_mod.parseSignal(ans, &note);
                 } else |_| {}
-                _ = loop_mod.fold(&l, rep, now);
+                // A tick the hosted model had no room for is not a failed tick (noteLoopBusy): it goes out again when
+                // the service said to ask, on the same rule a scheduled run waits by (busyRetryDue).
+                if (l.busy and !rep.answered) {
+                    const wait = busyRetryDue(now, l.busy_told_s, @as(i64, l.busy_waits) + 1, spreadSecs(conv)) - now;
+                    _ = loop_mod.foldBusy(&l, wait, now);
+                } else _ = loop_mod.fold(&l, rep, now);
                 _ = loop_mod.save(app.gpa, app.io, dir_path, l); // `note` is copied into the file here, before it leaves scope
                 continue; // a tick that is due now goes out on the next pass
             }
@@ -1705,6 +1798,105 @@ test "failBackoffSecs: only 'every' backs off, from the SECOND consecutive failu
     try std.testing.expectEqual(@as(i64, 172800), failBackoffSecs("every", 1440, 3));
     // a garbled interval is clamped like computeNextDue clamps it — never zero, never overflow
     try std.testing.expectEqual(@as(i64, 120), failBackoffSecs("every", 0, 2));
+}
+
+test "a daily task takes a second of its own minute, and the other kinds are left where they were" {
+    var seen = [_]bool{false} ** 60;
+    var distinct: usize = 0;
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var b: [40]u8 = undefined;
+        const id = std.fmt.bufPrint(&b, "daily-report-07151{d:0>5}", .{i * 37}) catch unreachable;
+        const s = spreadSecs(id);
+        try std.testing.expect(s >= 0 and s <= 59);
+        try std.testing.expectEqual(s, spreadSecs(id)); // the same task, the same second
+        if (!seen[@intCast(s)]) distinct += 1;
+        seen[@intCast(s)] = true;
+    }
+    try std.testing.expect(distinct >= 50); // tasks made in different seconds land across the minute
+    try std.testing.expectEqual(spreadSecs("morning-brief-0715123456"), dailySpread("daily", "morning-brief-0715123456"));
+    try std.testing.expectEqual(@as(i64, 0), dailySpread("every", "morning-brief-0715123456"));
+    try std.testing.expectEqual(@as(i64, 0), dailySpread("once", "morning-brief-0715123456"));
+    // 09:30 stays 09:30: the next run is inside the minute that was asked for, today and after a run
+    const day: i64 = 20000 * 86400;
+    const spread = dailySpread("daily", "morning-brief-0715123456");
+    const first = computeNextDue("daily", 0, 0, "09:30", 0, 0, day + 8 * 3600, 0) + spread;
+    try std.testing.expect(first >= day + 9 * 3600 + 30 * 60 and first < day + 9 * 3600 + 31 * 60);
+    const after = computeNextDue("daily", 0, 0, "09:30", 0, first, first + 4, 0) + spread;
+    try std.testing.expectEqual(first + 86400, after);
+}
+
+test "a run the busy model turned away waits for the model: no failure, the one-shot kept, the wait doubles and stops at a quarter of an hour" {
+    // the service's time, never under a minute, doubled per run in a row, capped, plus the task's own second
+    try std.testing.expectEqual(@as(i64, 1000 + 60 + 7), busyRetryDue(1000, 0, 1, 7));
+    try std.testing.expectEqual(@as(i64, 1000 + 60), busyRetryDue(1000, 37, 1, 0));
+    try std.testing.expectEqual(@as(i64, 1000 + 120), busyRetryDue(1000, 37, 2, 0));
+    try std.testing.expectEqual(@as(i64, 1000 + 240), busyRetryDue(1000, 120, 2, 0));
+    try std.testing.expectEqual(@as(i64, 1000 + 480), busyRetryDue(1000, 37, 4, 0));
+    try std.testing.expectEqual(@as(i64, 1000 + BUSY_RETRY_MAX_S), busyRetryDue(1000, 37, 5, 0));
+    try std.testing.expectEqual(@as(i64, 1000 + BUSY_RETRY_MAX_S + 59), busyRetryDue(1000, 3600, 99, 59));
+    try std.testing.expectEqual(@as(i64, 1000 + 60), busyRetryDue(1000, -5, 0, 0)); // garbled counts never move it the wrong way
+
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(gpa, io, "zig-busy-wait-tmp");
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid: u64 = 920_003;
+    const note = "WAITING for the model, not a task fault";
+    const now = nowSecs(io);
+    // A daily task with one real failure behind it whose next run of its own is tomorrow, an every-minute task,
+    // and a one-shot launchRun has just consumed.
+    try std.testing.expect(saveTask(&ta.app, a, uid, .{ .id = "brief-daily", .name = "b", .prompt = "p", .kind = "daily", .hm = "09:00", .created = now - 120, .last_run = now, .next_due = now + 86000, .fail_streak = 1 }));
+    try std.testing.expect(saveTask(&ta.app, a, uid, .{ .id = "watch-every", .name = "w", .prompt = "p", .kind = "every", .every_min = 1, .created = now - 120, .last_run = now, .next_due = now + 60 }));
+    try std.testing.expect(saveTask(&ta.app, a, uid, .{ .id = "report-once", .name = "r", .prompt = "p", .kind = "once", .at = now - 5, .last_run = now, .next_due = now - 5, .enabled = false }));
+    recordBusyWait(&ta.app, uid, "brief-daily", 37, note);
+    recordBusyWait(&ta.app, uid, "watch-every", 0, note);
+    recordBusyWait(&ta.app, uid, "report-once", 37, note);
+
+    const daily = loadTask(&ta.app, a, uid, "brief-daily").?;
+    try std.testing.expectEqual(@as(i64, 1), daily.busy_waits);
+    try std.testing.expectEqual(@as(i64, 1), daily.fail_streak); // neither added to nor cleared
+    try std.testing.expect(!daily.billing_paused);
+    // the owed run comes back in about a minute, not tomorrow
+    try std.testing.expect(daily.next_due >= now + BUSY_RETRY_MIN_S and daily.next_due <= now + BUSY_RETRY_MIN_S + 59 + 5);
+    try std.testing.expectEqualStrings(note, daily.last_status);
+    const once = loadTask(&ta.app, a, uid, "report-once").?;
+    try std.testing.expect(once.enabled and once.busy_waits == 1); // the run never happened: still owed
+    try std.testing.expect(once.next_due >= now + BUSY_RETRY_MIN_S);
+    const msg = buildRunMessage(gpa, &daily, "").?;
+    defer gpa.free(msg);
+    const brief = listBrief(&ta.app, gpa, uid);
+    defer gpa.free(brief);
+    try std.testing.expect(std.mem.indexOf(u8, brief, "WAITING: the hosted model was busy") != null);
+
+    // A second run in a row waits twice as long, and an every-minute task no longer asks every minute.
+    recordBusyWait(&ta.app, uid, "watch-every", 0, note);
+    recordBusyWait(&ta.app, uid, "watch-every", 0, note);
+    const every = loadTask(&ta.app, a, uid, "watch-every").?;
+    try std.testing.expectEqual(@as(i64, 3), every.busy_waits);
+    try std.testing.expect(every.next_due >= now + 4 * BUSY_RETRY_MIN_S);
+
+    // A loop with a tick out is marked, and a conversation with no loop is left alone.
+    const loops_dir = try std.fmt.allocPrint(a, "{s}/u{d}/_loops", .{ ta.app.data, uid });
+    try std.testing.expect(loop_mod.save(gpa, io, loops_dir, .{ .conv = "conv-watch", .prompt = "p", .awaiting = true, .last_fire = now, .expires = now + 3600 }));
+    noteLoopBusy(&ta.app, uid, "conv-watch", 37);
+    noteLoopBusy(&ta.app, uid, "conv-none", 37);
+    const marked = loop_mod.load(a, io, loops_dir, "conv-watch").?;
+    try std.testing.expect(marked.busy and marked.busy_told_s == 37 and marked.fails == 0);
+    try std.testing.expect(loop_mod.load(a, io, loops_dir, "conv-none") == null);
+
+    // A run that ends, well or badly, is the model having had room: the count starts again.
+    _ = recordRunOutcome(&ta.app, uid, "watch-every", true, "ok");
+    const ran = loadTask(&ta.app, a, uid, "watch-every").?;
+    try std.testing.expect(ran.busy_waits == 0 and ran.fail_streak == 0);
+    _ = recordRunOutcome(&ta.app, uid, "brief-daily", false, "FAILED: x");
+    const failed = loadTask(&ta.app, a, uid, "brief-daily").?;
+    try std.testing.expect(failed.busy_waits == 0 and failed.fail_streak == 2);
 }
 
 test "a run the account refused pauses its task: no failure, no repair posture, the one-shot kept, woken once it can pay" {

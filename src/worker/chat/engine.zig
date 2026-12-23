@@ -4370,12 +4370,20 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 if (sched_task) |tid| {
                     if (inner.account_stop) {
                         sched.recordBillingPause(app, uid, tid, "PAUSED by the account, not a task fault: Agent Garrett refused the run (signed out, or no plan, allowance or credits left). It runs when the account can pay.");
+                    } else if (inner.busy_retry_s) |told_s| {
+                        // The hosted model had no room for the run. Like the account's refusal, nothing in the task
+                        // broke: no failure is learned, the schedule does not back off as for a fault, and the next
+                        // run does not open in repair posture. The run is owed and is tried again by itself.
+                        sched.recordBusyWait(app, uid, tid, told_s, "WAITING for the model, not a task fault: the hosted model was busy. The run is tried again by itself.");
                     } else {
                         var fb: [200]u8 = undefined;
                         _ = ctx.mem.observe(mem_scope, std.fmt.bufPrint(&fb, "previous scheduled run ({s}) FAILED: the model call errored mid-turn — check the provider/key, or simplify the task prompt", .{conv[0..@min(conv.len, 64)]}) catch "a previous scheduled run failed with a model-call error");
                         _ = sched.recordRunOutcome(app, uid, tid, false, "FAILED: the model call errored mid-turn (provider/key/prompt trouble)");
                     }
                 }
+                // A /loop tick that ended on a busy model is marked before the turn stops being live, so the scheduler
+                // folds it as a wait for the model and not as one of the three unanswered ticks that pause a loop.
+                if (inner.busy_retry_s) |told_s| sched.noteLoopBusy(app, uid, conv, told_s);
                 finishTurn(app, conv_dir, usage_t0);
                 return;
             },
@@ -8210,6 +8218,10 @@ const InnerResult = struct {
     /// active plan, the allowance and the credits spent). Nothing in the turn failed: a scheduled run pauses on
     /// it instead of recording a failure (sched.recordBillingPause).
     account_stop: bool = false,
+    /// A `.hard_error` because the hosted MODEL had no room for the call (llm.busyNote: Agent Garrett's relay ended
+    /// it busy), with the seconds the service said to wait (0 when it named none). Nothing in the turn failed: a
+    /// scheduled run waits for the model on it instead of recording a failure (sched.recordBusyWait).
+    busy_retry_s: ?u64 = null,
     /// The provider cut the settling reply at the output-token limit (finish_reason "length"). With an empty
     /// `content` that is a reply that never got to answer, not an answer of nothing - see the cut continuation.
     truncated: bool = false,
@@ -15009,7 +15021,8 @@ fn runInnerAgentic(
             }
             // The failed call's own text is the error above; what the model said before its last tool call was
             // already shown, and goes back with the failure so the turn keeps it (as a stopped turn does).
-            return .{ .outcome = .hard_error, .content = gpa.dupe(u8, last_content) catch empty, .account_stop = llm.accountStopMessage(step.content) != null };
+            const by_account = llm.accountStopMessage(step.content) != null;
+            return .{ .outcome = .hard_error, .content = gpa.dupe(u8, last_content) catch empty, .account_stop = by_account, .busy_retry_s = if (by_account) null else llm.busyNote() };
         }
         // reasoning normally streams via the .reasoning deltas above. But if completeStream FELL BACK to a
         // non-streaming complete() (no deltas fired — e.g. a hosted tool-call step, or a backend that ignored
