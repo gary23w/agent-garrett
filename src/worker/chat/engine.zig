@@ -2380,6 +2380,9 @@ threadlocal var turn_reasoning: bool = false;
 /// CLEF MODE for the turn on this thread: where its clef calls go, or null when the mode is off for the turn (not
 /// asked for, or the user is not logged in to Cloudflare). Set by runTurn; every slice is the turn's.
 threadlocal var turn_clef: ?clef.Target = null;
+/// Whether the turn on this thread asked for the user's Agent Garrett tools (runTurn's garrett_req). A sub-chat it
+/// opens or wakes, and a loop it starts or hands off to, ask the same, so the work continues with the tools it had.
+threadlocal var turn_garrett: bool = false;
 
 /// A clef probability at or above CLEF_YES is a yes, and one at or below CLEF_NO is a no. Anything between is
 /// "not sure", and the decision goes to the model that made it before clef mode.
@@ -3161,6 +3164,8 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     defer turn_clef = null;
     var gar_url: []const u8 = "";
     var gar_tok: []const u8 = "";
+    turn_garrett = garrett_req;
+    defer turn_garrett = false;
     const gar_pair = if (garrett_req) cf_garrett.credsFor(app, uid, gpa) else null;
     if (gar_pair) |g| {
         gar_url = g.mcp_url;
@@ -11302,7 +11307,8 @@ fn openSubchatTool(app: *App, uid: u64, conv: []const u8, conv_dir: []const u8, 
     // A sub-chat runs on the DEFAULTS, exactly as this call site already does for loop and tool_client:
     // it works unattended on a branch nobody is watching, which is precisely where advanced reasoning
     // earns its cost. The parent's fast-mode choice was about the parent's own latency.
-    spawnTurn(app, uid, bid, trio, goal, 0, false, "", false, false, false, null, null);
+    // It keeps the parent's Agent Garrett tools (turn_garrett): a branch of security work needs the same lookups.
+    spawnTurn(app, uid, bid, trio, goal, 0, false, "", false, false, turn_garrett, null, null);
     familyOpened(app, conv_dir, primary, bid, goal); // NL_FAMILY_MSG: the ledger's open record
     return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"tool\":\"open_subchat\",\"sub\":\"s{d}\",\"conv\":\"{s}\",\"note\":\"sub-chat s{d} opened and its first turn is RUNNING server-side on that goal. It shares this chat's workspace and memory — its findings become recallable here (recall) as it works. Tell the user it opened as tab s{d}; check its progress later via recall or by switching to the tab.\"}}", .{ free_n, bid, free_n, free_n }) catch emptyRes();
 }
@@ -11310,12 +11316,12 @@ fn openSubchatTool(app: *App, uid: u64, conv: []const u8, conv_dir: []const u8, 
 /// A family turn (familyWake): spawnTurn with the same defaults open_subchat starts a sub-chat with. The family's one
 /// call of spawnTurn, so a change to spawnTurn's arguments has a single family line to follow.
 fn spawnFamilyTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, text: []const u8) void {
-    if (builtin.is_test) if (test_family_spawn) |f| return f(conv, text);
-    spawnTurn(app, uid, conv, trio, text, 0, false, "", false, false, false, null, null);
+    if (builtin.is_test) if (test_family_spawn) |f| return f(conv, text, turn_garrett);
+    spawnTurn(app, uid, conv, trio, text, 0, false, "", false, false, turn_garrett, null, null);
 }
 
 /// TEST ONLY: where a family wake's turn goes instead of a thread and a model, so a test can see the wake itself.
-var test_family_spawn: ?*const fn (conv: []const u8, text: []const u8) void = null;
+var test_family_spawn: ?*const fn (conv: []const u8, text: []const u8, with_garrett: bool) void = null;
 
 // ---- THE FAMILY'S MESSAGING (NL_FAMILY_MSG, default ON) -------------------------------------------------------------
 // The primary model can steer a sub-chat or ask it a question (message_subchat); a sub-chat can hand a result or an
@@ -11635,7 +11641,9 @@ var fam_spawned_conv: [64]u8 = undefined;
 var fam_spawned_conv_len: usize = 0;
 var fam_spawned_text: [512]u8 = undefined;
 var fam_spawned_text_len: usize = 0;
-fn famSpawnCapture(conv: []const u8, text: []const u8) void {
+var fam_spawned_garrett: bool = false;
+fn famSpawnCapture(conv: []const u8, text: []const u8, with_garrett: bool) void {
+    fam_spawned_garrett = with_garrett;
     @memcpy(fam_spawned_conv[0..conv.len], conv);
     fam_spawned_conv_len = conv.len;
     const n = @min(text.len, fam_spawned_text.len);
@@ -11686,14 +11694,19 @@ test "NL_FAMILY_MSG: a running sub-chat is steered, an idle one woken for one tu
     }
     // 2. s2 is idle: woken for one turn on the framed message, its slot held, the turn marked woken
     {
+        turn_garrett = true; // the turn that sends the message has Agent Garrett's tools
+        defer turn_garrett = false;
         const r = orchTool(app, 1, &ctx, "fm1", pdir, 0, trio, "message_subchat", "{\"sub\":\"s2\",\"text\":\"Check the tide tables.\"}", false).?;
         defer gpa.free(r);
+        try std.testing.expect(fam_spawned_garrett); // so the turn it wakes asks for them too
         try std.testing.expect(std.mem.indexOf(u8, r, "\"seq\":2,\"delivered\":\"woken\"") != null);
         try std.testing.expectEqualStrings("fm1__s2", fam_spawned_conv[0..fam_spawned_conv_len]);
         try std.testing.expectEqualStrings("[family message #2 from the primary chat] Check the tide tables.", fam_spawned_text[0..fam_spawned_text_len]);
         try std.testing.expect(isTurnLiveFor(io, "fm1__s2", 1));
         try std.testing.expect(familyWoken(io, "fm1__s2"));
     }
+    spawnFamilyTurn(app, 1, "fm1__s2", trio, "x"); // a turn without the tools starts a family turn without them
+    try std.testing.expect(!fam_spawned_garrett);
     // 3. s2 holds its slot but has not begun reading control: the message is queued in the ledger, not lost
     {
         const r = orchTool(app, 1, &ctx, "fm1", pdir, 0, trio, "message_subchat", "{\"sub\":\"s2\",\"text\":\"And the currents.\"}", false).?;
@@ -12004,6 +12017,7 @@ fn loopProvider(app: *App, uid: u64, trio: ModelTrio, fast: bool, arena: std.mem
         .prompt_model = trio.prompting.model,
         .prompt_api_key = schedKeyToStore(trio.prompting.base_url, trio.prompting.key, login_base),
         .fast = fast,
+        .garrett = turn_garrett,
     };
 }
 

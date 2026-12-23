@@ -27,6 +27,11 @@ let dashboardService;
 const clockQuestion = 'Calendar date?';
 const clockCalls = [];
 const testAccess = 'gto_' + 'ab'.repeat(32);
+// The signed-in account's hosted security tools, listed only while a test sets them.
+let hostedTools;
+const hostedLists = [];
+const hostedBelts = [];
+const hostedPrompt = 'Check the hosted lookup for example.invalid';
 const service = require('node:http').createServer(async (req, res) => {
   const json = data => {
     res.setHeader('Content-Type', 'application/json');
@@ -42,6 +47,10 @@ const service = require('node:http').createServer(async (req, res) => {
   if (req.headers.authorization !== 'Bearer ' + testAccess) {
     res.statusCode = 401;
     return json({ error: 'Unexpected test identity' });
+  }
+  if (hostedTools && req.url === '/mcp' && JSON.parse(body).method === 'tools/list') {
+    hostedLists.push(req.url);
+    return json({jsonrpc:'2.0', id: JSON.parse(body).id, result:{tools: hostedTools}});
   }
   if (dashboardService && req.url === '/mcp') {
     const {id, params} = JSON.parse(body);
@@ -78,6 +87,10 @@ const service = require('node:http').createServer(async (req, res) => {
       clockCalls.push({ phase: 'answer', stamp });
       message.content = 'The entry is dated December 12, 2020. ' + 'This example uses the date printed on the calendar entry. '.repeat(4);
     }
+  }
+  if (messages.some(m => m.role === 'user' && typeof m.content === 'string' && m.content.includes(hostedPrompt))) {
+    hostedBelts.push((tools || []).map(tool => tool.function?.name).filter(name => name?.startsWith('security_')));
+    if (!tools?.length) message.content = 'DONE';
   }
   const finish_reason = message.tool_calls ? 'tool_calls' : 'stop';
   if (!stream) return json({ choices: [{ message, finish_reason }] });
@@ -2249,4 +2262,33 @@ test('dashboard imports stay separate, finish pending replies and never start a 
   assert.equal(modelCalls.length, initialModels);
   assert.equal(calls.length, 6);
   assert.ok(calls.every(([name]) => ['garrett_chat_list','garrett_chat_get'].includes(name)));
+});
+
+test('a scheduled run carries the hosted security tools of the signed-in account', async t => {
+  const { desktop, api } = await connectTestHost(t);
+  hostedTools = [{ name: 'dns_lookup', description: 'Resolve a host name.',
+    inputSchema: { type: 'object', properties: { domain: { type: 'string' } }, required: ['domain'] } }];
+  t.after(() => { hostedTools = undefined; });
+  hostedLists.length = 0;
+  hostedBelts.length = 0;
+  const data = { name: 'Hosted lookup', prompt: hostedPrompt, kind: 'daily', hm: '23:07', enabled: false };
+  const created = await (await desktop.request.post(api + 'sched', { data })).json();
+  assert.ok(created.id);
+  const url = api + 'sched/' + created.id;
+  try {
+    const run = await desktop.request.post(url + '/run');
+    assert.ok(run.ok(), await run.text());
+    const { conv } = await run.json();
+    // The run writes its note for the next run after it records the outcome, so wait for the turn itself to end.
+    for (let i = 0; (await (await desktop.request.get(api + 'chat/convs/' + conv)).json()).live; i++) {
+      assert.ok(i < 300, 'The scheduled run did not finish.');
+      await delay(100);
+    }
+    const saved = (await (await desktop.request.get(api + 'sched')).json()).tasks.find(task => task.id === created.id);
+    assert.match(saved.last_status, /^ok/);
+    assert.ok(hostedLists.length > 0, 'The run never asked the account for its tools.');
+    assert.ok(hostedBelts.some(names => names.includes('security_dns_lookup')), JSON.stringify(hostedBelts));
+  } finally {
+    await desktop.request.delete(url);
+  }
 });

@@ -1011,7 +1011,10 @@ fn launchRun(app: *App, alloc: std.mem.Allocator, uid: u64, t: *Task, now: i64) 
     // nobody watching it start, which is exactly where looking before planning and re-checking course pay
     // for themselves. Fast mode is a choice about a latency a waiting human can feel; there is no human
     // waiting here.
-    chat_engine.spawnTurn(app, uid, conv, trio, text, 1, false, "", false, false, false, null, null); // tool_client=false: a scheduled run executes tools server-side (no client attached); tool map follows NL_TOOL_MAP, clef mode the server's default
+    // garrett=true: a scheduled run asks for the user's Agent Garrett tools, as a message typed in the desktop app
+    // does. runTurn puts them on the belt only when this account has them (cf_garrett.credsFor); without them the
+    // run is the one it was before.
+    chat_engine.spawnTurn(app, uid, conv, trio, text, 1, false, "", false, false, true, null, null); // tool_client=false: a scheduled run executes tools server-side (no client attached); tool map follows NL_TOOL_MAP, clef mode the server's default
 
     // Bookkeeping AFTER the spawn is committed, under the sched lock with a FRESH re-load: a concurrent
     // update (rename, toggle, prompt edit) between the caller's read and this save must not be clobbered by
@@ -1131,6 +1134,7 @@ pub const LoopProvider = struct {
     prompt_model: []const u8 = "",
     prompt_api_key: []const u8 = "",
     fast: bool = false,
+    garrett: bool = false, // that turn had the user's Agent Garrett tools
 };
 
 /// Apply one `/loop` command for `conv` and write what the user reads into `buf`. The engine calls this from the
@@ -1150,6 +1154,7 @@ pub fn loopCommand(app: *App, uid: u64, conv: []const u8, cmd: loop_mod.Cmd, pro
         .start => |s| {
             var l = loop_mod.begin(seg, s, now);
             l.fast = prov.fast;
+            l.garrett = prov.garrett;
             l.base_url = prov.base_url;
             l.model = prov.model;
             l.api_key = prov.api_key;
@@ -1208,7 +1213,8 @@ fn launchLoopTick(app: *App, alloc: std.mem.Allocator, uid: u64, l: loop_mod.Loo
     // A watch tick runs with the auto-loop OFF (loop=0): it is one look, and the repetition is this file's job. A
     // resume runs at the tier that handed off, so the auto-loop carries on exactly as it was.
     // tool_client=false: no client is attached to a tick, so its tools run server-side, as a scheduled run's do.
-    chat_engine.spawnTurn(app, uid, l.conv, trio, text, l.drive, false, "", l.fast, false, false, null, null);
+    // l.garrett: the tick asks for the user's Agent Garrett tools when the turn that set the loop had them.
+    chat_engine.spawnTurn(app, uid, l.conv, trio, text, l.drive, false, "", l.fast, false, l.garrett, null, null);
     return true;
 }
 
@@ -1234,6 +1240,7 @@ pub fn loopHandoff(app: *App, uid: u64, conv: []const u8, goal: []const u8, step
         .ok => |x| x,
     };
     l.fast = prov.fast;
+    l.garrett = prov.garrett;
     l.base_url = prov.base_url;
     l.model = prov.model;
     l.api_key = prov.api_key;
@@ -1904,4 +1911,42 @@ test "launchRun actually CONSULTS the live-run guard" {
         std.debug.print("\nlaunchRun no longer consults liveTurnWithPrefix — an overrunning task will pile up parallel runs again\n", .{});
         return error.LiveRunGuardNotWired;
     }
+}
+
+test "a loop keeps whether its starting turn had Agent Garrett's tools, from /loop and from a handoff; an older loop file reads as off" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(gpa, io, "zig-loop-garrett-tmp");
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid: u64 = 920_003;
+    const dir = try std.fmt.allocPrint(a, "{s}/u{d}/_loops", .{ ta.app.data, uid });
+    var buf: [600]u8 = undefined;
+    // /loop, from a turn that had the tools and from one that did not
+    _ = loopCommand(&ta.app, uid, "with", .{ .start = .{ .prompt = "check the feed" } }, .{ .model = "m", .garrett = true }, &buf);
+    _ = loopCommand(&ta.app, uid, "without", .{ .start = .{ .prompt = "check the feed" } }, .{ .model = "m" }, &buf);
+    try std.testing.expect(loop_mod.load(a, io, dir, "with").?.garrett);
+    try std.testing.expect(!loop_mod.load(a, io, dir, "without").?.garrett);
+    // an auto-loop handoff: the resume tick asks for what the turn that handed off had
+    try std.testing.expect(loopHandoff(&ta.app, uid, "handed", "the goal", "look again", 60, 1, .wait, false, .{ .model = "m", .garrett = true }) == .ok);
+    const handed = loop_mod.load(a, io, dir, "handed").?;
+    try std.testing.expect(handed.garrett and handed.drive == 1);
+    // a loop file written before the field existed
+    const old = try std.fmt.allocPrint(a, "{s}/old.json", .{dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = old, .data = "{\"conv\":\"old\",\"prompt\":\"p\",\"fast\":true}" });
+    const was = loop_mod.load(a, io, dir, "old").?;
+    try std.testing.expect(was.fast and !was.garrett);
+}
+
+test "a scheduled run and a loop tick ask for the account's Agent Garrett tools" {
+    // Wiring: both are unattended turns started here, and a literal false in that argument is how they lost the tools.
+    const SRC = @embedFile("sched.zig");
+    const run_at = std.mem.indexOf(u8, SRC, "fn launchRun") orelse return error.LaunchRunMissing;
+    const run_end = std.mem.indexOfPos(u8, SRC, run_at, "\n}\n") orelse SRC.len;
+    try std.testing.expect(std.mem.indexOf(u8, SRC[run_at..run_end], "text, 1, false, \"\", false, false, true, null, null);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, SRC, "text, l.drive, false, \"\", l.fast, false, l.garrett, null, null);") != null);
 }

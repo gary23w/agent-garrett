@@ -74,6 +74,7 @@ pub const Loop = struct {
     last_signal: Signal = .none,
     last_note: []const u8 = "",
     fast: bool = false,
+    garrett: bool = false, // the starting turn had the user's Agent Garrett tools; each tick asks for them again
     // AUTO-LOOP RESUME (see handoff): 0 = a /loop watch; 1 or 2 = one tick that resumes the auto-loop at that
     // tier, written when a drive step had to wait or a turn ran out of budget
     drive: u8 = 0,
