@@ -87,6 +87,19 @@ fn parses(gpa: std.mem.Allocator, bytes: []const u8) bool {
     return std.json.validate(gpa, bytes) catch false;
 }
 
+/// What ties a stored node to its conv_buf message through any rewrite of the buffer: its role and the id of its
+/// call (a step's first call, a result's tool_call_id). Empty for a message with neither: an ask, a drive or steer
+/// message, an answer that called nothing.
+const Key = struct { role: u8 = 0, id: []const u8 = "" };
+fn msgKey(obj: []const u8) Key {
+    if (std.mem.startsWith(u8, obj, MARK ++ "tool\"")) return .{ .role = 't', .id = dag.jsonStr(obj, "tool_call_id") };
+    if (std.mem.startsWith(u8, obj, MARK ++ "assistant\"")) {
+        const at = std.mem.indexOf(u8, obj, "\"tool_calls\":[") orelse return .{};
+        return .{ .role = 'a', .id = dag.jsonStr(obj[at..], "id") };
+    }
+    return .{};
+}
+
 pub fn countObjects(items: []const u8) usize {
     var it = ObjIter{ .items = items };
     var n: usize = 0;
@@ -206,10 +219,56 @@ pub const Store = struct {
         s.captured_objs = s.prefix_objs;
     }
 
-    /// conv_buf was rewritten (a fold, a roll): its current messages are accounted for, nothing re-captured.
+    /// conv_buf was rewritten (a fold, a roll, a mend that dropped messages): its current messages are accounted for,
+    /// nothing re-captured, and every node of this turn is placed again by where its message is now (`place`).
     pub fn resync(s: *Store, items: []const u8) void {
         if (s.prefix_objs == NONE_OBJS) return;
         s.captured_objs = @max(countObjects(items), s.prefix_objs);
+        s.place(items);
+    }
+
+    /// WHERE THIS TURN'S NODES ARE once the buffer was rewritten under them. `cur_obj` holds the message index each
+    /// node was captured from, and `assemble` finds the live rounds by it: the first node at or past the live start
+    /// opens the verbatim tail, and the net carries nothing from that node on. A spend-ceiling roll truncates conv_buf
+    /// to its prefix and re-seeds it, and the indices held were left as they were, every one of them now past the
+    /// buffer's end. So the turn's FIRST node read as the start of the live rounds, and from the first roll to the
+    /// turn's end the net left out everything the turn had done while the tail carried two rounds: the model was
+    /// handed other days' work and started the task again each stretch (2026-12-23: 409 nodes of the
+    /// turn in the store, none in any request after the first roll, the same pages fetched for forty minutes).
+    ///
+    /// So a rewrite places every node again. One whose message is still in the buffer gets that message's index,
+    /// found by the id of its call (`msgKey`), which no rewrite changes. Every other one is DROPPED_OBJ: in the
+    /// store, no longer in the buffer, and so the net's to carry.
+    fn place(s: *Store, items: []const u8) void {
+        for (s.cur_obj.items) |*ci| {
+            if (ci.* != PREFIX_OBJ) ci.* = DROPPED_OBJ;
+        }
+        const Seen = struct { k: usize, key: Key };
+        var seen: std.ArrayListUnmanaged(Seen) = .empty;
+        defer seen.deinit(s.gpa);
+        var it = ObjIter{ .items = items };
+        var k: usize = 0;
+        while (it.next()) |o| : (k += 1) {
+            if (k < s.prefix_objs) continue;
+            const key = msgKey(items[o.start..o.end]);
+            if (key.id.len == 0) continue;
+            // out of memory: the nodes not yet matched stay dropped, which shows a round twice at worst
+            seen.append(s.gpa, .{ .k = k, .key = key }) catch break;
+        }
+        // a roll's re-seed holds no call at all: the whole turn so far is the net's
+        if (seen.items.len == 0) return;
+        var cit = ObjIter{ .items = s.cur.items };
+        var j: usize = 0;
+        while (cit.next()) |co| : (j += 1) {
+            if (j >= s.cur_obj.items.len) break;
+            if (s.cur_obj.items[j] == PREFIX_OBJ) continue;
+            const key = msgKey(s.cur.items[co.start..co.end]);
+            if (key.id.len == 0) continue;
+            for (seen.items) |m| if (m.key.role == key.role and std.mem.eql(u8, m.key.id, key.id)) {
+                s.cur_obj.items[j] = m.k;
+                break;
+            };
+        }
     }
 
     /// The user message that opens this turn: a new turn number, stored as the turn's ask.
@@ -389,7 +448,7 @@ pub const Store = struct {
             var g = try dag.Graph.fromSpanWith(gpa, span.items, .{ .store = true });
             defer g.deinit();
             s.last_nodes = g.nodes.items.len;
-            net = try g.unfoldWith(gpa, budget -| corrections.items.len, "", .{ .tail_from = tail_from, .dialog = true, .no_next = true, .ids = true, .dialog_before_turn = s.dialog_before_turn });
+            net = try g.unfoldWith(gpa, budget -| corrections.items.len, "", .{ .tail_from = tail_from, .dialog = true, .no_next = true, .ids = true, .left_out = true, .dialog_before_turn = s.dialog_before_turn });
             // THE FAMILY: only with a hook, cued by where this conversation stands
             if (s.family) |f| {
                 var cue: std.ArrayListUnmanaged(u8) = .empty;
@@ -776,7 +835,7 @@ test "assemble: the prefix, one net of the earlier work with ids, then the newes
     // the prefix is untouched and first
     try tt.expect(std.mem.startsWith(u8, req, b.items[0..prefix_len]));
     // then the net, as one system message, carrying the oldest round with its id
-    const net_at = std.mem.indexOf(u8, req, "WORK SO FAR (Gary's 4tope").?;
+    const net_at = std.mem.indexOf(u8, req, "WORK SO FAR (").?;
     try tt.expect(net_at > prefix_len);
     try tt.expect(std.mem.indexOf(u8, req, "n3 read_file {\\\"path\\\":\\\"ledger/alpha.md\\\"}: alpha: zebracorn42 holds 1180") != null);
     // the newest KEEP_ROUNDS rounds ride verbatim after it, and only there
@@ -793,6 +852,129 @@ test "assemble: the prefix, one net of the earlier work with ids, then the newes
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, wrapped.items, .{});
     defer parsed.deinit();
     try tt.expectEqual(@as(usize, 2 + 1 + 4), parsed.value.array.items.len);
+}
+
+test "a roll hands the turn's work to the net: the buffer is cut back to its prefix, and every round before it is still laid out" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-store-roll-tmp";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var s = try Store.init(gpa, io, dir, "chat:roll", testGate);
+    defer s.deinit();
+    var b: std.ArrayListUnmanaged(u8) = .empty;
+    defer b.deinit(gpa);
+    try testPrefix(&b, gpa);
+    s.captureAsk("Read the alpha ledger.");
+    s.setPrefix(b.items);
+    const prefix_len = b.items.len;
+    try testRound(&b, gpa, "c1", "read_file", "ledger/alpha.md", "alpha: zebracorn42 holds 1180");
+    try testRound(&b, gpa, "c2", "read_file", "ledger/beta.md", "beta: quokkaplex holds 75");
+    try testRound(&b, gpa, "c3", "read_file", "ledger/gamma.md", "gamma: marlinspike7 holds 31");
+    try testRound(&b, gpa, "c4", "read_file", "ledger/delta.md", "delta: kelpwraith91 holds 6");
+    // THE ENGINE'S ROLL (engine.zig, the spend ceiling): capture, cut the buffer back to its prefix, re-seed, resync
+    s.capture(b.items);
+    b.shrinkRetainingCapacity(prefix_len);
+    try b.appendSlice(gpa, ",{\"role\":\"system\",\"content\":\"CONTINUATION STATE: the engine's record of the stretch\"}");
+    try b.appendSlice(gpa, ",{\"role\":\"user\",\"content\":\"Continue this work from the CONTINUATION STATE above.\"}");
+    s.resync(b.items);
+    // every node of the turn but its ask has left the buffer
+    try tt.expectEqual(Store.PREFIX_OBJ, s.cur_obj.items[0]);
+    for (s.cur_obj.items[1..]) |ci| try tt.expectEqual(Store.DROPPED_OBJ, ci);
+    // the new stretch's first request: the re-seed rides verbatim, and all four rounds are the net's to carry
+    {
+        const first = try s.assemble(b.items, 4000);
+        defer gpa.free(first);
+        try tt.expect(std.mem.endsWith(u8, first, "Continue this work from the CONTINUATION STATE above.\"}"));
+        for ([_][]const u8{ "zebracorn42 holds 1180", "quokkaplex holds 75", "marlinspike7 holds 31", "kelpwraith91 holds 6" }) |fact|
+            try tt.expectEqual(@as(usize, 1), std.mem.count(u8, first, fact));
+    }
+    // three rounds on, the re-seed has left the request ...
+    try testRound(&b, gpa, "c5", "read_file", "ledger/epsilon.md", "epsilon: foxglove18 holds 240");
+    try testRound(&b, gpa, "c6", "read_file", "ledger/zeta.md", "zeta: last but one");
+    try testRound(&b, gpa, "c7", "read_file", "ledger/eta.md", "eta: last of all");
+    s.capture(b.items);
+    const req = try s.assemble(b.items, 4000);
+    defer gpa.free(req);
+    try tt.expect(std.mem.indexOf(u8, req, "CONTINUATION STATE") == null);
+    // ... and the turn's work has not: every round before the roll, and the first one after it, is laid out in the
+    // net, once, ahead of the live rounds. (With the indices left stale, the net carried none of them.)
+    const net_at = std.mem.indexOf(u8, req, "WORK SO FAR (").?;
+    const live_at = std.mem.indexOf(u8, req, ",{\"role\":\"assistant\",\"content\":\"Calling read_file.\",\"tool_calls\":[{\"id\":\"c6\"").?;
+    try tt.expect(live_at > net_at);
+    for ([_][]const u8{ "zebracorn42 holds 1180", "quokkaplex holds 75", "marlinspike7 holds 31", "kelpwraith91 holds 6", "foxglove18 holds 240" }) |fact| {
+        try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, fact));
+        try tt.expect(std.mem.indexOf(u8, req, fact).? < live_at);
+    }
+    // the newest two rounds ride verbatim after it, and only there
+    try tt.expect(std.mem.endsWith(u8, req, "\"content\":\"eta: last of all\"}"));
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, "zeta: last but one"));
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, "eta: last of all"));
+    // a second roll does the same again: nothing of either stretch is lost to the next one
+    b.shrinkRetainingCapacity(prefix_len);
+    try b.appendSlice(gpa, ",{\"role\":\"system\",\"content\":\"CONTINUATION STATE: the second stretch\"}");
+    try b.appendSlice(gpa, ",{\"role\":\"user\",\"content\":\"Continue this work from the CONTINUATION STATE above.\"}");
+    s.resync(b.items);
+    try testRound(&b, gpa, "c8", "read_file", "ledger/theta.md", "theta: one");
+    try testRound(&b, gpa, "c9", "read_file", "ledger/iota.md", "iota: two");
+    try testRound(&b, gpa, "c10", "read_file", "ledger/kappa.md", "kappa: three");
+    s.capture(b.items);
+    const third = try s.assemble(b.items, 4000);
+    defer gpa.free(third);
+    for ([_][]const u8{ "zebracorn42 holds 1180", "foxglove18 holds 240", "zeta: last but one", "eta: last of all", "theta: one" }) |fact|
+        try tt.expectEqual(@as(usize, 1), std.mem.count(u8, third, fact));
+}
+
+test "a rewrite that keeps some rounds leaves them where they are: only the message that left is the net's" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-store-mend-tmp";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var s = try Store.init(gpa, io, dir, "chat:mend", testGate);
+    defer s.deinit();
+    var b: std.ArrayListUnmanaged(u8) = .empty;
+    defer b.deinit(gpa);
+    try testPrefix(&b, gpa);
+    s.captureAsk("Read the alpha ledger.");
+    s.setPrefix(b.items);
+    try testRound(&b, gpa, "c1", "read_file", "ledger/alpha.md", "alpha: zebracorn42 holds 1180");
+    const before_beta = b.items.len;
+    try testRound(&b, gpa, "c2", "read_file", "ledger/beta.md", "beta: quokkaplex holds 75");
+    const after_beta = b.items.len;
+    try testRound(&b, gpa, "c3", "read_file", "ledger/gamma.md", "gamma: marlinspike7 holds 31");
+    try testRound(&b, gpa, "c4", "read_file", "ledger/delta.md", "delta: the newest");
+    s.capture(b.items); // messages: prefix 0 1, then c1 2 3, c2 4 5, c3 6 7, c4 8 9
+    // a mend takes the second round out of the buffer (engine.zig mendBeforeSend), and the store is resynced
+    try b.replaceRange(gpa, before_beta, after_beta - before_beta, "");
+    s.resync(b.items);
+    // ask, then step and result of each round: the rounds still in the buffer sit where their messages now are
+    try tt.expectEqualSlices(usize, &.{ Store.PREFIX_OBJ, 2, 3, Store.DROPPED_OBJ, Store.DROPPED_OBJ, 4, 5, 6, 7 }, s.cur_obj.items);
+    const req = try s.assemble(b.items, 4000);
+    defer gpa.free(req);
+    // the live rounds are found where they are: verbatim, once, and not laid out in the net as well
+    const live_at = std.mem.indexOf(u8, req, ",{\"role\":\"assistant\",\"content\":\"Calling read_file.\",\"tool_calls\":[{\"id\":\"c3\"").?;
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, "marlinspike7 holds 31"));
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, "delta: the newest"));
+    try tt.expect(std.mem.indexOf(u8, req, "marlinspike7 holds 31").? > live_at);
+    // the round before them, and the one the buffer lost, are the net's
+    for ([_][]const u8{ "zebracorn42 holds 1180", "quokkaplex holds 75" }) |fact| {
+        try tt.expectEqual(@as(usize, 1), std.mem.count(u8, req, fact));
+        try tt.expect(std.mem.indexOf(u8, req, fact).? < live_at);
+    }
+    // and a message appended after the rewrite is captured, not skipped as already seen
+    try testRound(&b, gpa, "c5", "read_file", "ledger/epsilon.md", "epsilon: foxglove18 holds 240");
+    s.capture(b.items);
+    try tt.expectEqual(@as(usize, 11), s.cur_obj.items.len);
+    try tt.expectEqual(@as(usize, 9), s.cur_obj.items[10]);
 }
 
 test "decline: a declined round leaves the request, stays out of later turns but as a RULED OUT line, and is not recalled whole" {
@@ -1004,7 +1186,7 @@ test "the family hook: its section rides after the net inside the same system me
     // cued by the frontier: its words and the call it made (the frontier is the newest step)
     try tt.expect(std.mem.indexOf(u8, fake.cue[0..fake.cue_len], "web_search") != null);
     // the section sits after the net, inside the net's own system message, escaped as part of it
-    const net_at = std.mem.indexOf(u8, req, "WORK SO FAR (Gary's 4tope").?;
+    const net_at = std.mem.indexOf(u8, req, "WORK SO FAR (").?;
     const fam_at = std.mem.indexOf(u8, req, "FROM THE FAMILY:\\n- s2.n5@00000000 web_search {}: tide \\\"tables\\\"\\n").?;
     try tt.expect(fam_at > net_at);
     const msg_end = std.mem.indexOfPos(u8, req, net_at, "\"},{\"role\":").?; // escaped content never holds this

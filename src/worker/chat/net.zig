@@ -58,6 +58,9 @@ pub const Node = struct {
     /// a result's tool name and (unescaped, clipped) arguments; "" otherwise
     name: []const u8 = "",
     args: []const u8 = "",
+    /// a result's WHOLE arguments as one number (argsSig): `args` is clipped for display, and two calls are the same
+    /// call only when all of their arguments are
+    sig: u64 = 0,
     /// the message content, unescaped, one line: a result's PAYLOAD (payloadOf) kept head and tail to RESULT_KEEP,
     /// a step's or note's words to NEXT_MAX. The net renders a result at this length only when it is on the
     /// critical chain; everything else is clipped to EXCERPT_MAX at render time (see `shown`).
@@ -67,6 +70,10 @@ pub const Node = struct {
     deps: std.ArrayListUnmanaged(Dep) = .empty,
     superseded: bool = false,
     dead: bool = false,
+    /// THE ENGINE REFUSED this call in place of running it (isRefusal): its content is the refusal, not an answer.
+    /// It stales no earlier result (markSuperseded), is never laid out, and points at the result it stands in
+    /// for (linkRefused), which then rides at length.
+    refused: bool = false,
     /// THE PROVIDER DECLINED the request this node was the newest work in (store mode: a DECLINED_KIND marker line
     /// names its id range). A declined node is never the frontier, nothing later links to it, and a declined result
     /// is a dead end whose payload is never shown again (DECLINED_SHOWN): a request that carries it is the request
@@ -226,7 +233,7 @@ pub const Graph = struct {
     frontier: u32 = NONE,
 
     pub const NONE: u32 = std.math.maxInt(u32);
-    const Call = struct { id: []const u8, name: []const u8, args: []const u8, step: u32 };
+    const Call = struct { id: []const u8, name: []const u8, args: []const u8, step: u32, sig: u64 = 0 };
 
     pub fn deinit(g: *Graph) void {
         for (g.nodes.items) |*n| n.deps.deinit(g.gpa);
@@ -298,11 +305,13 @@ pub const Graph = struct {
                 const raw = jsonStr(obj, "content");
                 n.text = try g.resultText(a, raw);
                 n.dead = looksDead(n.text);
+                n.refused = isRefusal(raw);
                 n.round = round;
                 // name/args from the issuing step's call list
                 if (g.callOf(n.id)) |c| {
                     n.name = c.name;
                     n.args = c.args;
+                    n.sig = c.sig;
                     if (std.mem.eql(u8, c.name, "read_file")) {
                         n.lines = Lines.of(c.args);
                         // looksDead judges the excerpt, and a read's excerpt is the FILE's opening lines: a bug-site
@@ -356,8 +365,30 @@ pub const Graph = struct {
             prev_step = idx;
         }
         if (opts.store) try g.linkRare();
+        try g.linkRefused();
         g.markSuperseded(raws.items);
         return g;
+    }
+
+    /// A REFUSED REPEAT POINTS AT THE RESULT IT STANDS IN FOR: the newest earlier result of the identical call that
+    /// did run. The refusal tells the model to use the result it already has, and by then that result has often
+    /// left the request: the link puts it a hop from the refusal, so the next request lays it out again. The link
+    /// is weak (W_WEAK): it brings the result near without lengthening any dependency path, so the critical
+    /// chain runs where it ran.
+    fn linkRefused(g: *Graph) !void {
+        const items = g.nodes.items;
+        for (items, 0..) |*r, i| {
+            if (r.kind != .result or !r.refused or r.name.len == 0) continue;
+            var j = i;
+            while (j > 0) {
+                j -= 1;
+                const o = items[j];
+                if (o.kind != .result or o.refused or o.declined or o.sig != r.sig) continue;
+                if (!std.mem.eql(u8, o.name, r.name) or !std.mem.eql(u8, o.args, r.args)) continue;
+                try r.deps.append(g.gpa, .{ .to = @intCast(j), .w = W_WEAK });
+                break;
+            }
+        }
     }
 
     /// LONG-RANGE LINKS (store mode): one pass in node order with an inverted index of the distinctive tokens seen
@@ -478,6 +509,7 @@ pub const Graph = struct {
                 .name = try a.dupe(u8, jsonStr(call, "name")),
                 .args = try excerpt(a, args_raw, 160),
                 .step = step,
+                .sig = argsSig(args_raw),
             });
         }
     }
@@ -489,13 +521,22 @@ pub const Graph = struct {
     }
 
     /// What makes an earlier result stale:
-    ///   * an IDENTICAL later call: the newer answer to the same question is the current one;
+    ///   * an IDENTICAL later call: the newer answer to the same question is the current one. Identical means the
+    ///     WHOLE arguments (`sig`), not the clipped excerpt kept for display: scripts that open with the same helper
+    ///     and then fetch different pages shared their first 160 bytes, so each one staled the result of the one
+    ///     before it and the net dropped pages the work still rested on (15 of the first 28 results of one live
+    ///     turn, none of them a repeated call), which the model then fetched again;
     ///   * a later write, edit or delete of the same path that LANDED (`mutationLanded`): every earlier view of the
     ///     file, and every earlier change record of it, describes a file that is no longer that way. One that was
     ///     refused changed nothing, so it stales nothing: an edit the tag guard rejected (SymPy's edit #24 in the
     ///     same baseline) used to stale every earlier read of the file as surely as a landed one;
     ///   * a later READ of the path only when it shows everything the earlier read showed (`readCovers`), and a
     ///     later listing of a directory an earlier listing of it.
+    /// A REFUSED call is none of these (Node.refused): the engine answered it without running the tool, so it is
+    /// not a newer answer to anything. While it counted as one, a read the model repeated because the first had
+    /// left its view came back as the loop guard's refusal, the refusal staled the only copy of the file's text,
+    /// and the net dropped it: in a live run of a 40-file task (2026-12-23) each refused repeat took one more
+    /// file out of the model's reach, and it read the same files up to twelve times.
     /// Reading another region of a file is gathering more evidence, not replacing it. While ANY later call on a path
     /// superseded every earlier result on it, a read of lines 820-845 staled the read of the bug site at 1230-1290
     /// of the same file: the prune was free to stub it, the carry dropped it, and the segment after the spend
@@ -509,8 +550,8 @@ pub const Graph = struct {
             var j = i + 1;
             while (j < items.len) : (j += 1) {
                 const newer = items[j];
-                if (newer.kind != .result or newer.name.len == 0) continue;
-                if (std.mem.eql(u8, newer.name, older.name) and std.mem.eql(u8, newer.args, older.args)) {
+                if (newer.kind != .result or newer.name.len == 0 or newer.refused) continue;
+                if (std.mem.eql(u8, newer.name, older.name) and newer.sig == older.sig and std.mem.eql(u8, newer.args, older.args)) {
                     older.superseded = true;
                     break;
                 }
@@ -603,6 +644,9 @@ pub const Graph = struct {
         no_next: bool = false,
         /// every carried line names its store id (`n<id>`), so recall_node can return the node whole
         ids: bool = false,
+        /// say how many results of the turn in progress the room left out (LEFT_OUT_FMT): the store's prompt net,
+        /// where the reader is the model at work and what is not shown is otherwise simply absent
+        left_out: bool = false,
     };
 
     /// unfold with Opts. The critical chain's results render at RESULT_KEEP (what the frontier rests on is the
@@ -669,6 +713,14 @@ pub const Graph = struct {
         if (g.nodes.items[g.frontier].kind == .note) for (g.nodes.items[g.frontier].deps.items) |d| {
             if (g.nodes.items[d.to].kind == .result) on_chain[d.to] = true;
         };
+        // and the result a refused repeat stands in for (linkRefused): the model asked for it again because it could
+        // not see it, so an excerpt of it would send it asking a third time
+        for (g.nodes.items) |node| {
+            if (node.kind != .result or !node.refused) continue;
+            for (node.deps.items) |d| if (g.nodes.items[d.to].kind == .result) {
+                on_chain[d.to] = true;
+            };
+        }
         // SELECT in distance order under the budget: NEXT, ON DISK and EARLIER are reserved first (NEXT gets at
         // most a third, ON DISK a quarter, EARLIER a third, and the section headers their room)
         const words = g.nearestWords();
@@ -698,9 +750,25 @@ pub const Graph = struct {
                 return x > y; // nearer ties: newer first
             }
         }.lt);
-        for (order) |i| {
+        // THE TURN IN PROGRESS HAS FIRST CALL ON HALF THE ROOM. Distance is hops, and a long turn's own rounds are a
+        // hop apiece along the thread, while a rare word reaches any earlier turn in one hop and that turn's
+        // neighbouring rounds in two or three more. So the further a turn runs, the more of the room goes to other
+        // turns: replayed on one live turn's store (2026-12-23), 458 results into the turn the net
+        // held 5 of them in 7 KB beside 34 results of other days in 76 KB, and the model set about the turn's research
+        // again. The first pass takes the turn's own nodes, nearest first and exactly as the second would, until
+        // they hold half of what the reserved sections left; the second is the selection as it always was, over
+        // everything not yet chosen. A net whose nodes are all one turn's (every carry within a turn) comes out as
+        // it did: the first pass only takes a prefix of the same order.
+        const cur_turn = g.nodes.items[g.frontier].turn;
+        const first_call = spent + (budget -| spent) / 2;
+        var pass: u8 = 0;
+        while (pass < 2) : (pass += 1) for (order) |i| {
             if (dist[i] == std.math.maxInt(u32)) break;
+            if (chosen[i]) continue;
             const node = g.nodes.items[i];
+            const own = pass == 0;
+            const room = if (own) first_call else budget;
+            if (own and node.turn != cur_turn) continue;
             // the caller's verbatim tail rides whole after the note: never carried twice
             if (i >= opts.tail_from) continue;
             // of a declined round only its calls ride, each as a RULED OUT line without its payload (shown)
@@ -708,7 +776,10 @@ pub const Graph = struct {
             // DIALOG (the store's net): an earlier ask, or an earlier answer, outside the recency window
             if (opts.dialog and i != g.frontier and isDialog(node) and node.turn < opts.dialog_before_turn and node.text.len > 0) {
                 const cost = node.text.len + 40;
-                if (spent + cost > budget) continue;
+                if (spent + cost > room) {
+                    if (own) break;
+                    continue;
+                }
                 spent += cost;
                 chosen[i] = true;
                 full[i] = true;
@@ -720,10 +791,14 @@ pub const Graph = struct {
             if (i == g.frontier or node.kind == .user or node.kind == .engine or node.kind == .step or node.superseded) continue;
             if (node.kind == .note and (!isDistillation(node.text) or isNetNote(node.text))) continue;
             if (node.kind == .result and node.text.len == 0) continue;
+            // a refusal is not something the work rests on: the result it stands in for rides instead
+            if (node.kind == .result and node.refused) continue;
             // a chain result rides at length when the budget holds it, and as an excerpt when it does not: the
             // node the frontier rests on most is never the one a tight budget drops whole
             var s = shown(node, on_chain[i]);
             var cost = s.text.len + @as(usize, if (s.more) 3 else 0) + @as(usize, if (s.lead) 3 else 0) + node.name.len + node.args.len + 24;
+            // the first pass stops at the first node its half cannot hold as the second pass would show it
+            if (own and spent + cost > room) break;
             if (spent + cost > budget and on_chain[i]) {
                 s = shown(node, false);
                 cost = s.text.len + @as(usize, if (s.more) 3 else 0) + @as(usize, if (s.lead) 3 else 0) + node.name.len + node.args.len + 24;
@@ -732,7 +807,7 @@ pub const Graph = struct {
             spent += cost;
             chosen[i] = true;
             full[i] = !s.more;
-        }
+        };
         // LAY OUT: NEXT (the frontier's own words), ON DISK, the dialog oldest first (the store's net), RULED OUT
         // (dead ends, nearest first), then ESTABLISHED in shortest-path-tree order — a depth-first walk from the
         // frontier, children by distance — and EARLIER last
@@ -804,6 +879,27 @@ pub const Graph = struct {
             try out.appendSlice(gpa, EARLIER_HEAD);
             try out.appendSlice(gpa, earlier);
             try out.append(gpa, '\n');
+        }
+        if (opts.left_out) {
+            // results of the turn in progress, live and outside the verbatim tail, that the room took: left out, or
+            // cut to an excerpt where they would have ridden at length
+            var out_of_view: usize = 0;
+            for (g.nodes.items, 0..) |node, i| {
+                if (node.kind != .result or node.turn != cur_turn or i >= opts.tail_from) continue;
+                if (node.superseded or node.refused or node.declined or node.dead or node.text.len == 0) continue;
+                // an excerpt off the critical chain is the net's design, not a lack of room
+                if (!chosen[i] or (on_chain[i] and !full[i])) out_of_view += 1;
+            }
+            if (out_of_view > 0) {
+                // the turn's results since its last write or edit of a file that was not refused or failed
+                var unwritten: usize = 0;
+                for (g.nodes.items) |node| {
+                    if (node.kind != .result or node.turn != cur_turn or node.refused or node.declined or node.dead) continue;
+                    if (isFileMutation(node.name)) unwritten = 0 else unwritten += 1;
+                }
+                var lb: [LEFT_OUT_FMT.len + 48]u8 = undefined;
+                try out.appendSlice(gpa, std.fmt.bufPrint(&lb, LEFT_OUT_FMT, .{ out_of_view, unwritten }) catch "");
+            }
         }
         return out.toOwnedSlice(gpa);
     }
@@ -1137,6 +1233,34 @@ fn isDistillation(text: []const u8) bool {
     return isNetNote(text) or std.mem.startsWith(u8, text, "FACTS LEDGER") or std.mem.startsWith(u8, text, "PROGRESS") or std.mem.indexOf(u8, text[0..@min(text.len, 80)], "PROGRESS") != null;
 }
 
+/// THE LINE THAT SAYS WHAT THE ROOM LEFT OUT (Opts.left_out). The net shows the results nearest the frontier and
+/// is silent about the rest, so a model that needs many results at once sees some of them gone, reads them again,
+/// and pushes others out: on a 40-file task (2026-12-23) it read every file, then cycled through re-reads with
+/// about half of them in view at any time and never wrote its answer. The line states the count, why reading a
+/// result again does not help, and the one thing that ends the cycle: put what is needed from each result on
+/// disk while it is in view. It ends on how many results have come in since the turn last wrote a file, because
+/// a model that noted the first twenty and read on (the same task, another run) had nothing telling it that the
+/// next twenty were not in its notes.
+pub const LEFT_OUT_FMT = "NOT IN VIEW: {d} more results of this turn do not fit here. This view keeps the results nearest the current step, and each new one pushes another out, so you cannot hold them all at once. When the work needs what many results say together, keep a notes file in your work folder: add what you need from the results above to it before they leave (write_file with mode \"append\"), do the same for any result you have to fetch again, and write your answer from that file. Results of this turn that came in after its last file write (all of them if it has written none): {d}.\n";
+
+/// How the engine opens a tool result when it REFUSED the call in place of running it (engine.zig: the echo guard,
+/// the repeat-call guard, the research budget, the poll budget, a steer that skipped the rest of a batch). Such a
+/// result is not an answer (Node.refused). The engine's texts are checked against this list by its own test.
+pub const REFUSAL_LEADS = [_][]const u8{
+    "(loop guard: ",
+    "(you already ran this EXACT call",
+    "(this scheduled run's RESEARCH budget is exhausted",
+    "(NOT executed",
+    "(skipped — the user steered",
+};
+
+/// Whether a tool result's content is one of the engine's refusals. `content` may be the raw JSON string or its
+/// unescaped text: the leads hold nothing a JSON string escapes.
+pub fn isRefusal(content: []const u8) bool {
+    for (REFUSAL_LEADS) |lead| if (std.mem.startsWith(u8, content, lead)) return true;
+    return false;
+}
+
 /// Does a result read as a failure? Judged on its opening, where every executor in this codebase puts it.
 pub fn looksDead(text: []const u8) bool {
     const head = text[0..@min(text.len, 400)];
@@ -1297,6 +1421,37 @@ fn excerpt(a: std.mem.Allocator, raw: []const u8, max: usize) ![]const u8 {
         return try std.fmt.allocPrint(a, "{s}...", .{std.mem.trimEnd(u8, s, " ")});
     }
     return std.mem.trimEnd(u8, s, " ");
+}
+
+/// A call's WHOLE arguments as one number: the raw JSON string read exactly as `unescapeAlloc` reads it for one
+/// line (escapes resolved, runs of spaces collapsed, a leading space dropped) and hashed, never stored. Two calls
+/// whose arguments read the same get the same number; `Node.args` cannot tell two calls apart past its clip.
+fn argsSig(raw: []const u8) u64 {
+    var h = std.hash.Fnv1a_64.init();
+    var i: usize = 0;
+    var last_space = false;
+    var any = false;
+    while (i < raw.len) : (i += 1) {
+        var c = raw[i];
+        if (c == '\\' and i + 1 < raw.len) {
+            i += 1;
+            switch (raw[i]) {
+                'n', 't', 'r' => c = ' ',
+                'u' => {
+                    c = '?';
+                    i += @min(4, raw.len - i - 1);
+                },
+                else => c = raw[i],
+            }
+        }
+        if (c == ' ') {
+            if (last_space or !any) continue;
+            last_space = true;
+        } else last_space = false;
+        any = true;
+        h.update(&.{c});
+    }
+    return h.final();
 }
 
 fn clip(s: []const u8, max: usize) []const u8 {
@@ -1868,6 +2023,168 @@ test "a later read stales an earlier one only when it shows all of it; a write, 
     try tt.expect(!(try tStaleAfter(gpa, at_site, .{ "delete_file", T_REC ++ "}", "could not delete (not found?)" })));
 }
 
+/// A script's arguments: the helper every script of a research turn opens with (more than the 160 bytes `args`
+/// keeps), then `tail`.
+const T_SCRIPT_HEAD = "{\\\"code\\\":\\\"import urllib.request, re, html\\\\n\\\\ndef get(u):\\\\n    r = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})\\\\n    return urllib.request.urlopen(r, timeout=45).read().decode('utf-8', 'ignore')\\\\n\\\\n";
+
+test "two scripts that open alike are two calls: the later one leaves the earlier result live, a repeat stales it" {
+    const gpa = tt.allocator;
+    const alpha: [3][]const u8 = .{ "run_python", T_SCRIPT_HEAD ++ "page = get('https://one.example/alpha')\\\\nprint(page[:4000])\\\"}", "exit=0 stdout: alpha page: zebracorn42 holds 1180" };
+    const beta: [3][]const u8 = .{ "run_python", T_SCRIPT_HEAD ++ "page = get('https://two.example/beta')\\\\nprint(page[:4000])\\\"}", "exit=0 stdout: beta page: quokkaplex holds 75" };
+    // the two calls differ only past what `args` keeps of them
+    {
+        const span = try tRounds(gpa, &.{ alpha, beta });
+        defer gpa.free(span);
+        var g = try Graph.fromSpan(gpa, span);
+        defer g.deinit();
+        const r1 = try tResultNode(&g, "r1");
+        const r2 = try tResultNode(&g, "r2");
+        try tt.expectEqualStrings(r1.args, r2.args);
+        try tt.expect(r1.sig != r2.sig);
+        // the page fetched first is still what the work rests on: live, and carried beside the second
+        try tt.expect(!r1.superseded);
+        const net = try g.unfold(gpa, 1400, "");
+        defer gpa.free(net);
+        try tt.expect(std.mem.indexOf(u8, net, "alpha page: zebracorn42 holds 1180") != null);
+        try tt.expect(std.mem.indexOf(u8, net, "beta page: quokkaplex holds 75") != null);
+    }
+    // the same script run again is the same question: the newer answer is the current one
+    try tt.expect(try tStaleAfter(gpa, alpha, .{ "run_python", alpha[1], "exit=0 stdout: alpha page: zebracorn42 holds 1180 (updated)" }));
+    // spacing alone does not make it another call (the arguments are read as `args` reads them)
+    try tt.expect(try tStaleAfter(gpa, alpha, .{ "run_python", T_SCRIPT_HEAD ++ "page  =  get('https://one.example/alpha')\\\\nprint(page[:4000])\\\"}", "exit=0 stdout: again" }));
+}
+
+const T_SEVEN = "{\\\"path\\\":\\\"reports/seven.txt\\\"}";
+const T_SEVEN_TEXT = "report seven opens here. " ++ ("a line about belts and bays that says little. " ** 10) ++ "units shipped: 1559 ospreylane6";
+const T_LOOP_GUARD = "(loop guard: you have made this EXACT call repeatedly and it returned the IDENTICAL result every time. If its result is still above, use it.)";
+
+test "a refused repeat is not an answer: the result it stands in for stays live and is laid out, the refusal is not" {
+    const gpa = tt.allocator;
+    const fill = "a line about docks and cranes that says little. " ** 10;
+    const seven: [3][]const u8 = .{ "read_file", T_SEVEN, T_SEVEN_TEXT };
+    const refused: [3][]const u8 = .{ "read_file", T_SEVEN, T_LOOP_GUARD };
+    // the engine's refusals, and nothing a tool returned
+    for (REFUSAL_LEADS) |lead| try tt.expect(isRefusal(lead));
+    try tt.expect(isRefusal(T_LOOP_GUARD));
+    try tt.expect(!isRefusal(T_SEVEN_TEXT));
+    try tt.expect(!isRefusal("loop guard: quoted by a page"));
+    // a repeat that ran is the newer answer; one the engine refused is no answer at all
+    try tt.expect(try tStaleAfter(gpa, seven, seven));
+    try tt.expect(!try tStaleAfter(gpa, seven, refused));
+    // seven is read first, six other files after it, then seven is asked for again and refused
+    const rounds = [_][3][]const u8{
+        seven,
+        .{ "read_file", "{\\\"path\\\":\\\"reports/eight.txt\\\"}", "report eight opens here. " ++ fill ++ "units shipped: 1956 calderfen7" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/nine.txt\\\"}", "report nine opens here. " ++ fill ++ "units shipped: 2511 calderfen21" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/ten.txt\\\"}", "report ten opens here. " ++ fill ++ "units shipped: 2750 lynxmoor9" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/eleven.txt\\\"}", "report eleven opens here. " ++ fill ++ "units shipped: 3544 otterburn11" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/twelve.txt\\\"}", "report twelve opens here. " ++ fill ++ "units shipped: 5132 quokkaplex15" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/thirteen.txt\\\"}", "report thirteen opens here. " ++ fill ++ "units shipped: 5529 foxglove16" },
+        refused,
+    };
+    const span = try tRounds(gpa, &rounds);
+    defer gpa.free(span);
+    var g = try Graph.fromSpan(gpa, span);
+    defer g.deinit();
+    const r1 = try tResultNode(&g, "r1");
+    const r8 = try tResultNode(&g, "r8");
+    try tt.expect(r8.refused and !r1.refused and !r1.superseded);
+    // the refusal points at the read it stands in for, weakly: no dependency path gets longer by it
+    var points = false;
+    for (r8.deps.items) |d| {
+        if (g.nodes.items[d.to].kind != .result) continue;
+        try tt.expectEqualStrings("r1", g.nodes.items[d.to].id);
+        try tt.expectEqual(W_WEAK, d.w);
+        points = true;
+    }
+    try tt.expect(points);
+    // with room for everything: the file's text to its last line, and the refusal's words nowhere
+    const net = try g.unfold(gpa, 9000, "");
+    defer gpa.free(net);
+    try tt.expectEqual(@as(usize, 7), std.mem.count(u8, net, "units shipped: "));
+    try tt.expect(std.mem.indexOf(u8, net, "loop guard") == null);
+    // with room for four results at length: the newest three, and the one the model asked for again. The three
+    // read just after it, nearer along the thread, are the ones that give way
+    const tight = try g.unfold(gpa, 2900, "");
+    defer gpa.free(tight);
+    try tt.expect(std.mem.indexOf(u8, tight, "units shipped: 1559 ospreylane6") != null);
+    for ([_][]const u8{ "calderfen7", "calderfen21", "lynxmoor9" }) |gone| try tt.expect(std.mem.indexOf(u8, tight, gone) == null);
+    for ([_][]const u8{ "otterburn11", "quokkaplex15", "foxglove16" }) |kept| try tt.expect(std.mem.indexOf(u8, tight, kept) != null);
+    try tt.expect(std.mem.indexOf(u8, tight, "loop guard") == null);
+}
+
+test "the net says how many of the turn's results the room took, only when asked and only when it took some" {
+    const gpa = tt.allocator;
+    const fill = "a line that carries nothing anyone needs later. " ** 9;
+    const rounds = [_][3][]const u8{
+        .{ "read_file", "{\\\"path\\\":\\\"reports/one.txt\\\"}", "report one. " ++ fill ++ "units shipped: 4180 zebracorn0" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/two.txt\\\"}", "report two. " ++ fill ++ "units shipped: 4577 quokkaplex1" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/three.txt\\\"}", "report three. " ++ fill ++ "units shipped: 2020 foxglove2" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/four.txt\\\"}", "report four. " ++ fill ++ "units shipped: 5371 marmoset3" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/five.txt\\\"}", "report five. " ++ fill ++ "units shipped: 5768 heronwick4" },
+        .{ "read_file", "{\\\"path\\\":\\\"reports/six.txt\\\"}", "report six. " ++ fill ++ "units shipped: 3311 tamarind5" },
+    };
+    const span = try tRounds(gpa, &rounds);
+    defer gpa.free(span);
+    var g = try Graph.fromSpan(gpa, span);
+    defer g.deinit();
+    const lead = "NOT IN VIEW: ";
+    // room for all six: nothing to say
+    const wide = try g.unfoldWith(gpa, 8000, "", .{ .left_out = true });
+    defer gpa.free(wide);
+    try tt.expectEqual(@as(usize, 6), std.mem.count(u8, wide, "units shipped: "));
+    try tt.expect(std.mem.indexOf(u8, wide, lead) == null);
+    // room for some: the line counts exactly the ones whose last line is not there
+    const tight = try g.unfoldWith(gpa, 2200, "", .{ .left_out = true });
+    defer gpa.free(tight);
+    const whole = std.mem.count(u8, tight, "units shipped: ");
+    try tt.expect(whole >= 1 and whole < 6);
+    const at = std.mem.indexOf(u8, tight, lead).?;
+    const digits = tight[at + lead.len ..];
+    const said = try std.fmt.parseInt(usize, digits[0..std.mem.indexOfScalar(u8, digits, ' ').?], 10);
+    try tt.expectEqual(6 - whole, said);
+    // and how many results the turn has not followed with a file write: all six, it wrote none
+    try tt.expect(std.mem.endsWith(u8, tight, "(all of them if it has written none): 6.\n"));
+    // not asked (a fold's carry, a handoff): the same net without the line
+    const plain = try g.unfold(gpa, 2200, "");
+    defer gpa.free(plain);
+    try tt.expect(std.mem.indexOf(u8, plain, lead) == null);
+    try tt.expectEqualStrings(plain, tight[0..at]);
+    // a file write starts that count again: two reads after the notes were written
+    const noted = [_][3][]const u8{
+        rounds[0], rounds[1], rounds[2], rounds[3],
+        .{ "write_file", "{\\\"path\\\":\\\"notes.txt\\\",\\\"content\\\":\\\"one 4180, two 4577, three 2020, four 5371\\\"}", "wrote notes.txt - file is now 41 bytes" },
+        rounds[4], rounds[5],
+    };
+    const span2 = try tRounds(gpa, &noted);
+    defer gpa.free(span2);
+    var g2 = try Graph.fromSpan(gpa, span2);
+    defer g2.deinit();
+    const after = try g2.unfoldWith(gpa, 2200, "", .{ .left_out = true });
+    defer gpa.free(after);
+    try tt.expect(std.mem.indexOf(u8, after, lead) != null);
+    try tt.expect(std.mem.endsWith(u8, after, "(all of them if it has written none): 2.\n"));
+}
+
+test "argsSig reads the arguments as unescapeAlloc does, whole" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raws = [_][]const u8{
+        "",
+        "   ",
+        "{\\\"path\\\":\\\"pkg/records.py\\\"}",
+        "  {\\\"code\\\":\\\"a\\\\n\\\\n  b\\\\tc\\\\u2192 d\\\"}  ",
+        T_SCRIPT_HEAD ++ "print(1)\\\"}",
+    };
+    for (raws) |raw| {
+        const read = try unescapeAlloc(a, raw, raw.len + 1, false);
+        try tt.expectEqual(std.hash.Fnv1a_64.hash(read), argsSig(raw));
+    }
+    // one byte past the clip is enough to tell two calls apart
+    try tt.expect(argsSig(T_SCRIPT_HEAD ++ "print(1)\\\"}") != argsSig(T_SCRIPT_HEAD ++ "print(2)\\\"}"));
+}
+
 test "a re-read stales the earlier view by its line numbers, even after the file changed outside the file tools" {
     const gpa = tt.allocator;
     // read the bug site, patch it with run_python (no file tool: the net sees no write), re-read a wider window
@@ -2313,6 +2630,75 @@ test "the store's net finds a fact sixty lines into an output by its rare word, 
     // the window around it, cut before and after (not the whole output, not just its head)
     try tt.expect(std.mem.indexOf(u8, net, "n3 read_file {\"path\":\"ledger/part2.md\"}: ...") != null);
     try tt.expect(std.mem.indexOf(u8, net, "row 0:") == null);
+}
+
+test "the turn in progress has first call on half the net: an earlier turn the frontier points at takes the other half" {
+    const gpa = tt.allocator;
+    var s: std.ArrayListUnmanaged(u8) = .empty;
+    defer s.deinit(gpa);
+    var st: std.ArrayListUnmanaged(u8) = .empty;
+    defer st.deinit(gpa);
+    var b: [256]u8 = undefined;
+    var ob: [512]u8 = undefined;
+    var id: u64 = 0;
+    // turn 1: four ledgers read, each result holding a word nothing else has
+    const old = [_][2][]const u8{ .{ "o1", "zebracorn42" }, .{ "o2", "quokkaplex7" }, .{ "o3", "foxglove18" }, .{ "o4", "marmoset95" } };
+    id += 1;
+    try tStored(&s, gpa, "{\"role\":\"user\",\"content\":\"Read the four ledgers.\"", 1, id, true);
+    for (old) |o| {
+        st.clearRetainingCapacity();
+        const args = try std.fmt.allocPrint(gpa, "{{\\\"path\\\":\\\"ledger/{s}.md\\\"}}", .{o[0]});
+        defer gpa.free(args);
+        try tStep(&st, gpa, "Reading the next ledger.", tCall(o[0], "read_file", args, &b));
+        id += 1;
+        try tStored(&s, gpa, st.items[1 .. st.items.len - 1], 1, id, false);
+        id += 1;
+        try tStored(&s, gpa, try std.fmt.bufPrint(&ob, "{{\"role\":\"tool\",\"tool_call_id\":\"{s}\",\"content\":\"ledger {s}: account {s} holds 1180 units, checked against the balance sheet and the carried total of the month before, with nothing left over\"", .{ o[0], o[0], o[1] }), 1, id, false);
+    }
+    id += 1;
+    try tStored(&s, gpa, "{\"role\":\"assistant\",\"content\":\"The four ledgers are read.\"", 1, id, false);
+    // turn 2, in progress: four rounds of its own, then a step that names all four of turn 1's words
+    id += 1;
+    try tStored(&s, gpa, "{\"role\":\"user\",\"content\":\"Check the four accounts against the four files of the day.\"", 2, id, true);
+    const own = [_][]const u8{ "d1", "d2", "d3", "d4" };
+    for (own) |d| {
+        st.clearRetainingCapacity();
+        const args = try std.fmt.allocPrint(gpa, "{{\\\"path\\\":\\\"today/{s}.md\\\"}}", .{d});
+        defer gpa.free(args);
+        try tStep(&st, gpa, "Reading the next file.", tCall(d, "read_file", args, &b));
+        id += 1;
+        try tStored(&s, gpa, st.items[1 .. st.items.len - 1], 2, id, false);
+        id += 1;
+        try tStored(&s, gpa, try std.fmt.bufPrint(&ob, "{{\"role\":\"tool\",\"tool_call_id\":\"{s}\",\"content\":\"file {s} of the day: the entry counted here stands at 75 units after the morning run, and the evening run has not been posted to it so far\"", .{ d, d }), 2, id, false);
+    }
+    st.clearRetainingCapacity();
+    try tStep(&st, gpa, "Comparing zebracorn42, quokkaplex7, foxglove18 and marmoset95 with the files.", tCall("d5", "read_file", "{\\\"path\\\":\\\"today/sum.md\\\"}", &b));
+    id += 1;
+    try tStored(&s, gpa, st.items[1 .. st.items.len - 1], 2, id, false);
+    var g = try Graph.fromSpanWith(gpa, s.items, .{ .store = true });
+    defer g.deinit();
+    // the frontier points straight at all four of turn 1's results; its own turn's results are a round apiece away
+    const front = g.nodes.items[g.frontier];
+    try tt.expectEqual(@as(u32, 2), front.turn);
+    var pointed: usize = 0;
+    for (front.deps.items) |d| if (g.nodes.items[d.to].turn == 1 and g.nodes.items[d.to].kind == .result and d.w == W_USED) {
+        pointed += 1;
+    };
+    try tt.expectEqual(@as(usize, 4), pointed);
+    // room for five results in all: by distance alone turn 1 took four of them and the turn in progress one
+    const net = try g.unfoldWith(gpa, 1300, "", .{ .tail_from = g.frontier, .dialog = true, .no_next = true, .ids = true, .dialog_before_turn = 2 });
+    defer gpa.free(net);
+    // the turn's two nearest rounds are there ...
+    try tt.expect(std.mem.indexOf(u8, net, "file d4 of the day") != null);
+    try tt.expect(std.mem.indexOf(u8, net, "file d3 of the day") != null);
+    // ... and the rest of the room is still the earlier turn's, nearest first as before
+    try tt.expectEqual(@as(usize, 2), std.mem.count(u8, net, " of the day: "));
+    try tt.expectEqual(@as(usize, 3), std.mem.count(u8, net, "holds 1180 units"));
+    // with room for everything, everything is there: the first call changes the order, never what a net can hold
+    const wide = try g.unfoldWith(gpa, 6000, "", .{ .tail_from = g.frontier, .dialog = true, .no_next = true, .ids = true, .dialog_before_turn = 2 });
+    defer gpa.free(wide);
+    try tt.expectEqual(@as(usize, 4), std.mem.count(u8, wide, "holds 1180 units"));
+    try tt.expectEqual(@as(usize, 4), std.mem.count(u8, wide, " of the day: "));
 }
 
 test "the store's links follow rare words only: a word in many earlier nodes points at none of them" {

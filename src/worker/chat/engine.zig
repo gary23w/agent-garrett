@@ -185,6 +185,30 @@ const TURN_CONTINUE_HARD_MAX_DEFAULT: u32 = 10;
 /// where the work stands has already been said there, grounded, by the engine.
 const CONTINUE_SEGMENT_MSG = "Continue this work from the CONTINUATION STATE above. It is the engine's record of what you already established, what is already on disk, and what you already ruled out — treat all of it as done and do NOT redo it. Begin at the NEXT step it names. Your earlier working context is gone, so rely on that record and on re-reading files you need rather than repeating the searches that produced it.";
 
+/// What introduces the step in progress in a rolled segment's opening message (rollOpening). Engine-attributed and
+/// third person, like the message it follows.
+const ROLL_STEP_LEAD = "\n\nTHE STEP IN PROGRESS when the context was folded, as the engine's step picker gave it. The CONTINUATION STATE shows how far it got: carry it on from there, and do NOT redo what the state records as done.\nSTEP: ";
+/// How much of the picked step rides in that message.
+const ROLL_STEP_MAX: usize = 600;
+
+/// THE USER TURN A ROLLED SEGMENT OPENS ON: CONTINUE_SEGMENT_MSG and, when the driver had picked a step that had not
+/// settled, that step.
+///
+/// The step picker's instruction is a user-role drive message. The net never lays those out (they are the engine's
+/// steering, not the conversation), and the continuation state's NEXT is the model's own last words, so a roll
+/// dropped the instruction with the buffer. A pass is capped at MAX_ITERS rounds and the spend ceiling allows a
+/// couple of calls more than that, so on a long turn the two fall into step: research to the cap, the picker says
+/// "write the file now", and the ceiling falls one or two calls later. Each of the thirteen rolls of one live turn
+/// (2026-12-23) came one or two calls after such an instruction, and each new segment opened on
+/// "continue" alone and went back to researching.
+fn rollOpening(gpa: std.mem.Allocator, picked: []const u8, out: *std.ArrayListUnmanaged(u8)) !void {
+    try out.appendSlice(gpa, CONTINUE_SEGMENT_MSG);
+    const step = std.mem.trim(u8, clipBytes(picked, ROLL_STEP_MAX), " \r\n\t");
+    if (step.len == 0) return;
+    try out.appendSlice(gpa, ROLL_STEP_LEAD);
+    try out.appendSlice(gpa, step);
+}
+
 /// What the spend ceiling writes when it settles a turn. Third person and engine-attributed for the same reason
 /// LOOP_STOP_NOTE is: it is committed as a system/engine row, never in the model's voice, so the next turn reads
 /// a machine event rather than an apparent confession of failure.
@@ -4177,6 +4201,10 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // the route, cleared once the next pass starts. If the drive ends the loop instead of naming a step, the loop
     // exit gives the turn its end (ReplyTurn.pickEnd); a Stop before the step runs ends it as stopped.
     var pick_unanswered = false;
+    // The step the driver last picked, while its pass has not settled: a segment that opens after a spend-ceiling
+    // roll is told it (rollOpening). Set where the step is appended, dropped when its pass settles.
+    var picked_step: []u8 = &[_]u8{};
+    defer if (picked_step.len > 0) gpa.free(picked_step);
     outer: while (drive < max_steps) : (drive += 1) {
         // Reaching a SECOND drive step means the answer captured last step was not the turn's answer — drop it
         // (see the capture site). This clear is what makes "still held at the completion site" mean "the turn
@@ -4580,7 +4608,11 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                             seed.appendSlice(gpa, ",{\"role\":\"system\",\"content\":") catch break :roll;
                             http.jstr(gpa, &seed, row) catch break :roll;
                             seed.appendSlice(gpa, "},{\"role\":\"user\",\"content\":") catch break :roll;
-                            http.jstr(gpa, &seed, CONTINUE_SEGMENT_MSG) catch break :roll;
+                            // ... and the step the driver had picked, which the roll would otherwise drop
+                            var opening: std.ArrayListUnmanaged(u8) = .empty;
+                            defer opening.deinit(gpa);
+                            rollOpening(gpa, picked_step, &opening) catch break :roll;
+                            http.jstr(gpa, &seed, opening.items) catch break :roll;
                             seed.appendSlice(gpa, "}") catch break :roll;
                             // Drop the span that tripped the ceiling. The seed is orders of magnitude smaller than
                             // what was just dropped, so the append reuses retained capacity rather than growing.
@@ -4624,6 +4656,11 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // replaced the reply (the watermark fold, a sentinel wrapper, leaked markup, a memory directive).
         const settled_claims = claimsWork(inner.content);
         var answer = inner.content;
+        // the pass that settled was the picked step's: no step is in progress until the driver picks the next one
+        if (picked_step.len > 0) {
+            gpa.free(picked_step);
+            picked_step = &[_]u8{};
+        }
 
         // WATERMARK FOLD on the committed answer: the streamed deltas were folded at the edge, but the
         // settled text takes its own path into the transcript, the .hist archive, memory, and the narrator —
@@ -5261,6 +5298,11 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             conv_buf.appendSlice(gpa, ",{\"role\":\"user\",\"content\":") catch break :outer;
             http.jstr(gpa, &conv_buf, stept.items) catch break :outer;
             conv_buf.append(gpa, '}') catch break :outer;
+            // kept for a roll (rollOpening): the step as picked, without the weave
+            if (gpa.dupe(u8, clipBytes(next_step, ROLL_STEP_MAX))) |kept| {
+                if (picked_step.len > 0) gpa.free(picked_step);
+                picked_step = kept;
+            } else |_| {}
         }
         var sbuf: [128]u8 = undefined;
         const status = std.fmt.bufPrint(&sbuf, "continuing: {s}", .{clipBytes(next_step, 80)}) catch "continuing";
@@ -15734,15 +15776,36 @@ fn runInnerAgentic(
     // friendly note, only if the summary itself fails.
     // These salvage returns follow a full tool loop, so tools_ran reflects the real work (any_tool) — the drive
     // loop must keep its multi-step continuation, not be short-circuited by the no-tools fast path.
-    if (summarizeTurn(app, run_root, think.base_url, think.key, think.model, conv_buf.items)) |sum| return .{ .outcome = .settled, .content = sum, .tools_ran = any_tool };
+    if (summarizeTurn(app, run_root, think.base_url, think.key, think.model, conv_buf.items, file_ledger)) |sum| return .{ .outcome = .settled, .content = sum, .tools_ran = any_tool };
     const fallback: []const u8 = if (last_content.len > 0) last_content else "I did as much as I could this turn — say \"continue\" if there's more you want.";
     return .{ .outcome = .settled, .content = gpa.dupe(u8, fallback) catch empty, .tools_ran = any_tool };
+}
+
+const SUMMARY_ASK = "In 1-3 sentences, tell the user what you accomplished this turn and what (if anything) remains. Do not call any tools.";
+const SUMMARY_RECORD_LEAD = "\n\nENGINE RECORD: the messages above are only the LAST PART of this turn, so they may not show it. The turn's file tools wrote or edited these files, and the summary must not say that nothing was written. ";
+
+/// What the round-cap summary is asked: SUMMARY_ASK and, when this turn's file tools changed files, the engine's
+/// record of them (the ledger's own line: the turn's changes by name, the rest by count).
+fn summaryAsk(gpa: std.mem.Allocator, ledger: *const FileLedger, out: *std.ArrayListUnmanaged(u8)) !void {
+    try out.appendSlice(gpa, SUMMARY_ASK);
+    var own = false;
+    for (ledger.files.items) |f| {
+        if (f.turn) own = true;
+    }
+    if (!own) return;
+    try out.appendSlice(gpa, SUMMARY_RECORD_LEAD);
+    ledgerPaths(gpa, ledger, out);
 }
 
 /// A brief no-tools completion asking the model to summarize what it just did — used when the tool loop hits its
 /// round cap, so the reply is a real closing message instead of a raw step-limit note. gpa-owned text or null (a
 /// failed/empty summary lets the caller fall back to the last narration).
-fn summarizeTurn(app: *App, run_root: []const u8, base_url: []const u8, key: []const u8, model: []const u8, conv_items: []const u8) ?[]u8 {
+///
+/// THE ENGINE'S RECORD RIDES WITH THE QUESTION (summaryAsk). The summary reads the tail of the pass, and on a long
+/// pass a file written early in it is not in that tail: a pass reported "nothing was written or committed" two
+/// minutes after it had written and committed a file (2026-12-23). That sentence is what the
+/// user reads, and it is the model's last words when the next roll writes NEXT.
+fn summarizeTurn(app: *App, run_root: []const u8, base_url: []const u8, key: []const u8, model: []const u8, conv_items: []const u8, ledger: *const FileLedger) ?[]u8 {
     const gpa = app.gpa;
     var msgs: std.ArrayListUnmanaged(u8) = .empty;
     defer msgs.deinit(gpa);
@@ -15750,7 +15813,10 @@ fn summarizeTurn(app: *App, run_root: []const u8, base_url: []const u8, key: []c
     // freshest boundary-aligned slice (which holds this turn's work) instead of re-prefilling all of it.
     msgs.appendSlice(gpa, msgTail(conv_items, SUMMARY_CTX_BYTES)) catch return null;
     msgs.appendSlice(gpa, ",{\"role\":\"user\",\"content\":") catch return null;
-    http.jstr(gpa, &msgs, "In 1-3 sentences, tell the user what you accomplished this turn and what (if anything) remains. Do not call any tools.") catch return null;
+    var ask: std.ArrayListUnmanaged(u8) = .empty;
+    defer ask.deinit(gpa);
+    summaryAsk(gpa, ledger, &ask) catch return null;
+    http.jstr(gpa, &msgs, ask.items) catch return null;
     msgs.append(gpa, '}') catch return null;
     const summary_cm = meterBegin(app.io);
     announcePhase(app, "summary");
@@ -15761,6 +15827,69 @@ fn summarizeTurn(app: *App, run_root: []const u8, base_url: []const u8, key: []c
     const t = std.mem.trim(u8, step.content, " \r\n\t");
     if (t.len == 0) return null;
     return gpa.dupe(u8, t) catch null;
+}
+
+test "the round-cap summary is asked with the engine's record of the files this turn changed" {
+    const gpa = std.testing.allocator;
+    var ledger: FileLedger = .{};
+    defer ledger.deinit(gpa);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    // nothing changed this turn: the question as it always was, whatever earlier turns left on disk
+    try summaryAsk(gpa, &ledger, &out);
+    try std.testing.expectEqualStrings(SUMMARY_ASK, out.items);
+    try ledger.files.append(gpa, .{ .path = try gpa.dupe(u8, "notes/earlier.md"), .bytes = 7100 });
+    out.clearRetainingCapacity();
+    try summaryAsk(gpa, &ledger, &out);
+    try std.testing.expectEqualStrings(SUMMARY_ASK, out.items);
+    // a file written this turn is named with the question, so a summary that sees only the pass's tail cannot
+    // report that nothing was written
+    try ledger.files.append(gpa, .{ .path = try gpa.dupe(u8, "notes/report.md"), .bytes = 8870, .turn = true });
+    out.clearRetainingCapacity();
+    try summaryAsk(gpa, &ledger, &out);
+    try std.testing.expect(std.mem.startsWith(u8, out.items, SUMMARY_ASK ++ SUMMARY_RECORD_LEAD));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "changed this turn: notes/report.md (8870 B)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "notes/earlier.md") == null);
+    // the record is the engine's, never in the assistant's voice
+    for ([_][]const u8{ "I ", "I'", " my ", " me " }) |fp|
+        try std.testing.expect(std.mem.indexOf(u8, SUMMARY_RECORD_LEAD, fp) == null);
+}
+
+test "every refusal the engine writes in a tool result's place opens as the net knows a refusal" {
+    // The net sets a refused call aside by how its result opens (net.zig REFUSAL_LEADS, Node.refused). A refusal
+    // reworded here and not there would count as an answer again, and stale the real result of the call it refused.
+    const SRC = @embedFile("engine.zig");
+    for (dag.REFUSAL_LEADS) |lead| {
+        var buf: [96]u8 = undefined;
+        const literal = try std.fmt.bufPrint(&buf, "\"{s}", .{lead});
+        try std.testing.expect(std.mem.indexOf(u8, SRC, literal) != null);
+    }
+}
+
+test "a rolled segment opens on the step the driver had picked, when one was in progress" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    // no step picked (the turn's first pass, or one that settled): the message as it always was
+    try rollOpening(gpa, "", &out);
+    try std.testing.expectEqualStrings(CONTINUE_SEGMENT_MSG, out.items);
+    out.clearRetainingCapacity();
+    try rollOpening(gpa, " \n\t ", &out);
+    try std.testing.expectEqualStrings(CONTINUE_SEGMENT_MSG, out.items);
+    // a step in progress rides after it, named as the picker's
+    out.clearRetainingCapacity();
+    try rollOpening(gpa, "Write the report file `notes/report.md` now.\n", &out);
+    try std.testing.expectEqualStrings(CONTINUE_SEGMENT_MSG ++ ROLL_STEP_LEAD ++ "Write the report file `notes/report.md` now.", out.items);
+    // a long step is clipped, never dropped
+    out.clearRetainingCapacity();
+    const long = "x" ** (ROLL_STEP_MAX + 400);
+    try rollOpening(gpa, long, &out);
+    try std.testing.expectEqual(CONTINUE_SEGMENT_MSG.len + ROLL_STEP_LEAD.len + ROLL_STEP_MAX, out.items.len);
+    // the lead keeps the re-seed's two rules and the engine's voice
+    try std.testing.expect(std.mem.indexOf(u8, ROLL_STEP_LEAD, "CONTINUATION STATE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ROLL_STEP_LEAD, "do NOT redo") != null);
+    for ([_][]const u8{ "I ", "I'", " my ", " me " }) |fp|
+        try std.testing.expect(std.mem.indexOf(u8, ROLL_STEP_LEAD, fp) == null);
 }
 
 /// STREAK-ESCALATED MICRO-ARBITER: after a tool has failed its OUTCOME three times running, one bounded
