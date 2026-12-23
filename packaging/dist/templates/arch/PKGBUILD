@@ -1,6 +1,6 @@
 # Maintainer: Garrett Stimpson <info@garrettstimpson.ca>
 pkgname=agent-garrett-bin
-pkgver=1.1.65
+pkgver=1.1.66
 pkgrel=1
 pkgdesc='Desktop AI assistant for chat, scheduled tasks and local tools'
 arch=('x86_64' 'aarch64')
@@ -12,8 +12,8 @@ conflicts=('agent-garrett')
 options=('!strip' '!debug')
 source_x86_64=("$url/releases/download/v$pkgver/agent-garrett-$pkgver-linux-x86_64.tar.gz")
 source_aarch64=("$url/releases/download/v$pkgver/agent-garrett-$pkgver-linux-arm64.tar.gz")
-sha256sums_x86_64=('8bb01b38d7df0febc36c3ce97a211a13a38a7acffaef6bad16a5dcc6692d6c3e')
-sha256sums_aarch64=('a604878a4552883bf914d4b34cca3521293152cf3f0a084ef3c478900f50bd10')
+sha256sums_x86_64=('709e770940344a686d3a54a7e8e9fcac69eb062852c2921b2c9e64eb608e7475')
+sha256sums_aarch64=('fe6f1abe9b96af9a19445f722cf45c8b6e29b248a0977e1cb45bbf81cbc55af9')
 
 package() {
   cd "$srcdir/agent-garrett"
