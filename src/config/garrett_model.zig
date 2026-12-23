@@ -665,7 +665,8 @@ const Streamed = struct {
     }
 };
 
-fn relayStream(app: *App, res: *httpz.Response, url: []const u8, token: []const u8, body: []const u8) !void {
+/// A call's own copies of what its two threads need. The caller owns the result.
+fn newStreamed(app: *App, url: []const u8, token: []const u8, body: []const u8) !*Streamed {
     const gpa = app.gpa;
     var raw: [8]u8 = undefined;
     app.io.random(&raw);
@@ -678,9 +679,19 @@ fn relayStream(app: *App, res: *httpz.Response, url: []const u8, token: []const 
     const token_c = try gpa.dupe(u8, token);
     errdefer gpa.free(token_c);
     const body_c = try gpa.dupe(u8, body);
-    errdefer gpa.free(body_c);
     c.* = .{ .app = app, .url = url_c, .token = token_c, .body = body_c, .sink = sink };
-    const fetcher = threads.spawn("garrett-model", fetchStream, .{c}) catch return refuse(res, 502, "Agent Garrett could not be reached.");
+    return c;
+}
+
+fn relayStream(app: *App, res: *httpz.Response, url: []const u8, token: []const u8, body: []const u8) !void {
+    // No errdefer may free `c` here: once the fetch thread runs, `c` belongs to the threads, and the last of them frees
+    // it. The errdefers that built `c` used to stand in this function, so a Stop that landed as a reply was starting
+    // (the `return e` below) freed `c` under both threads, and the app crashed.
+    const c = try newStreamed(app, url, token, body);
+    const fetcher = threads.spawn("garrett-model", fetchStream, .{c}) catch {
+        c.destroy();
+        return refuse(res, 502, "Agent Garrett could not be reached.");
+    };
     fetcher.detach();
     res.startEventStream(c, followStream) catch |e| {
         // Nobody will read the answer: end the call, let the fetch thread finish, then free on a thread of its own.
@@ -925,6 +936,64 @@ test "a raised stop ends the call's watch at once; a call that ends on its own e
         try std.testing.expect(ms(io, t0) < 10_000);
         try std.testing.expect(!stop.load(.acquire));
     }
+}
+
+/// Counts the allocations still held through it, from any thread, and the frees the thread `relay_thread` makes of a
+/// block as long as the token: its own scratch buffers (allocPrint) are longer.
+const Held = struct {
+    inner: std.mem.Allocator,
+    relay_thread: std.Thread.Id,
+    token_len: usize,
+    n: std.atomic.Value(usize) = .init(0),
+    token_freed_by_relay: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(h: *Held) std.mem.Allocator {
+        return .{ .ptr = h, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(p: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(p));
+        const m = h.inner.rawAlloc(len, al, ra) orelse return null;
+        _ = h.n.fetchAdd(1, .acq_rel);
+        return m;
+    }
+    fn resize(p: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const h: *Held = @ptrCast(@alignCast(p));
+        return h.inner.rawResize(m, al, len, ra);
+    }
+    fn remap(p: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const h: *Held = @ptrCast(@alignCast(p));
+        return h.inner.rawRemap(m, al, len, ra);
+    }
+    fn free(p: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const h: *Held = @ptrCast(@alignCast(p));
+        if (m.len == h.token_len and std.Thread.getCurrentId() == h.relay_thread) _ = h.token_freed_by_relay.fetchAdd(1, .acq_rel);
+        h.inner.rawFree(m, al, ra);
+        _ = h.n.fetchSub(1, .acq_rel);
+    }
+};
+
+test "a caller that hangs up as its stream starts leaves the call to its threads, which free it once" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(a, io, "zig-relay-hangup-tmp");
+    defer ta.deinit();
+    const gpa = ta.app.gpa;
+    const token = "synthetic-token";
+    var held: Held = .{ .inner = a, .relay_thread = std.Thread.getCurrentId(), .token_len = token.len };
+    ta.app.gpa = held.allocator();
+    defer ta.app.gpa = gpa;
+    var web = httpz.testing.init(.{});
+    defer web.deinit();
+    try web.conn.stream.shutdown(io, .both); // the caller is gone: the reply's first write fails
+    // Port 9 has no listener, and the raised stop ends the fetch at its next look.
+    if (relayStream(&ta.app, web.res, "http://127.0.0.1:9/v1", token, "{}")) |_| return error.TestUnexpectedResult else |_| {}
+    // The relay itself frees none of the call: both threads are still reading it.
+    try std.testing.expectEqual(@as(usize, 0), held.token_freed_by_relay.load(.acquire));
+    var waited: u32 = 0;
+    while (held.n.load(.acquire) != 0 and waited < 20_000) : (waited += 10) nap(io, 10);
+    try std.testing.expectEqual(@as(usize, 0), held.n.load(.acquire)); // and the threads freed all of it
 }
 
 test "a keep-alive line is due only between the service's lines, after a quiet second" {
