@@ -755,6 +755,48 @@ pub fn noteLoopBusy(app: *App, uid: u64, conv: []const u8, told_s: u64) void {
     _ = loop_mod.save(app.gpa, app.io, dir_path, l);
 }
 
+/// A /loop tick of `conv` was refused by the Agent Garrett account: the loop waits for it like a scheduled run does
+/// (recordBillingPause) instead of counting toward the unanswered ticks that end a loop.
+pub fn noteLoopRefused(app: *App, uid: u64, conv: []const u8) void {
+    const seg = safeSeg(conv);
+    if (seg.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const dir_path = std.fmt.allocPrint(alloc, "{s}/u{d}/_loops", .{ app.data, uid }) catch return;
+    {
+        sched_mtx.lockUncancelable(app.io);
+        defer sched_mtx.unlock(app.io);
+        var l = loop_mod.load(alloc, app.io, dir_path, seg) orelse return;
+        if (!loop_mod.noteRefused(&l)) return;
+        if (!loop_mod.save(app.gpa, app.io, dir_path, l)) return;
+    }
+    garrett_account.noteRefused(app.io, uid); // outside the sched lock, as in recordBillingPause
+}
+
+/// Every active loop of `uid` that waits for the account is due now. One whose refused tick is not folded yet only
+/// loses the pause: its fold then sends it at once. Returns how many.
+fn wakeRefusedLoops(app: *App, arena: std.mem.Allocator, uid: u64, now: i64) usize {
+    const dir_path = std.fmt.allocPrint(arena, "{s}/u{d}/_loops", .{ app.data, uid }) catch return 0;
+    var dir = std.Io.Dir.cwd().openDir(app.io, dir_path, .{ .iterate = true }) catch return 0;
+    defer dir.close(app.io);
+    var woke: usize = 0;
+    var it = dir.iterate();
+    while (it.next(app.io) catch null) |ent| {
+        if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".json")) continue;
+        const conv = arena.dupe(u8, safeSeg(ent.name[0 .. ent.name.len - 5])) catch continue;
+        if (conv.len == 0) continue;
+        sched_mtx.lockUncancelable(app.io);
+        defer sched_mtx.unlock(app.io);
+        var l = loop_mod.load(arena, app.io, dir_path, conv) orelse continue;
+        if (!l.billing_paused or l.status != .active) continue;
+        l.billing_paused = false;
+        if (!l.awaiting) l.next_due = @min(l.next_due, now);
+        if (loop_mod.save(app.gpa, app.io, dir_path, l)) woke += 1;
+    }
+    return woke;
+}
+
 /// Record a run the Agent Garrett ACCOUNT refused: signed out, no active plan, or the allowance and the bought
 /// credits spent (llm.ACCOUNT_STOP). Written from the chat engine's completion path, like recordRunOutcome, but
 /// it is not a failure of the task. Nothing in the task broke and nothing in it can fix this, so fail_streak
@@ -783,16 +825,16 @@ pub fn recordBillingPause(app: *App, uid: u64, id: []const u8, note: []const u8)
 }
 
 /// The account changed and can pay again (garrett_account, after an answer from the service): every enabled task
-/// of `uid` that the account paused is due NOW, so the scheduler's next tick (~5 s) starts it. Returns how many.
+/// and loop of `uid` that the account paused is due NOW, so the scheduler's next tick (~5 s) starts it. Returns how many.
 pub fn wakeBillingPaused(app: *App, uid: u64) usize {
     var arena_state = std.heap.ArenaAllocator.init(app.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const now = nowSecs(app.io);
-    const sd = std.fmt.allocPrint(arena, "{s}/u{d}/_sched", .{ app.data, uid }) catch return 0;
-    var dir = std.Io.Dir.cwd().openDir(app.io, sd, .{ .iterate = true }) catch return 0;
+    var woke: usize = wakeRefusedLoops(app, arena, uid, now);
+    const sd = std.fmt.allocPrint(arena, "{s}/u{d}/_sched", .{ app.data, uid }) catch return woke;
+    var dir = std.Io.Dir.cwd().openDir(app.io, sd, .{ .iterate = true }) catch return woke;
     defer dir.close(app.io);
-    var woke: usize = 0;
     var it = dir.iterate();
     while (it.next(app.io) catch null) |ent| {
         if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".json")) continue;
@@ -1397,7 +1439,10 @@ fn tickLoops(app: *App, arena: std.mem.Allocator, uid: u64, now: i64) void {
                 } else |_| {}
                 // A tick the hosted model had no room for is not a failed tick (noteLoopBusy): it goes out again when
                 // the service said to ask, on the same rule a scheduled run waits by (busyRetryDue).
-                if (l.busy and !rep.answered) {
+                // A tick the account refused waits for the account (noteLoopRefused), whatever it had said before.
+                if (l.refused) {
+                    _ = loop_mod.foldRefused(&l, billingRetryDue(l.last_fire + l.every_s, now), now);
+                } else if (l.busy and !rep.answered) {
                     const wait = busyRetryDue(now, l.busy_told_s, @as(i64, l.busy_waits) + 1, spreadSecs(conv)) - now;
                     _ = loop_mod.foldBusy(&l, wait, now);
                 } else _ = loop_mod.fold(&l, rep, now);
@@ -2128,6 +2173,20 @@ test "a run the account refused pauses its task: no failure, no repair posture, 
     _ = recordRunOutcome(&ta.app, uid, "watch-every", true, "ok");
     const ran = loadTask(&ta.app, a, uid, "watch-every").?;
     try std.testing.expect(!ran.billing_paused and ran.fail_streak == 0);
+
+    // A loop the account refused waits beside them, and the same change wakes it.
+    const ld = try std.fmt.allocPrint(a, "{s}/u{d}/_loops", .{ ta.app.data, uid });
+    try std.testing.expect(loop_mod.save(gpa, io, ld, .{ .conv = "conv-paid", .prompt = "p", .every_s = 60, .runs = 1, .last_fire = now, .awaiting = true, .expires = now + 90_000 }));
+    noteLoopRefused(&ta.app, uid, "conv-paid");
+    noteLoopRefused(&ta.app, uid, "conv-none");
+    var paused = loop_mod.load(a, io, ld, "conv-paid").?;
+    try std.testing.expect(paused.refused and paused.billing_paused and paused.fails == 0);
+    _ = loop_mod.foldRefused(&paused, billingRetryDue(now + 60, now), now);
+    try std.testing.expect(loop_mod.save(gpa, io, ld, paused));
+    try std.testing.expectEqual(now + BILLING_RETRY_S, paused.next_due);
+    try std.testing.expectEqual(@as(usize, 1), wakeBillingPaused(&ta.app, uid));
+    const resumed = loop_mod.load(a, io, ld, "conv-paid").?;
+    try std.testing.expect(!resumed.billing_paused and resumed.status == .active and resumed.next_due <= nowSecs(io));
 
     // Never sooner than the task's own cadence, and at most once an hour while the account cannot pay.
     try std.testing.expectEqual(now + BILLING_RETRY_S, billingRetryDue(now - 5, now));

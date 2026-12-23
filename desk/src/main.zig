@@ -4586,7 +4586,7 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
             if (fill >= 1) t.fillRect(@intFromFloat(x), @intFromFloat(y), @intFromFloat(fill), 8, tint);
             y += 14;
         }
-        if (a.usageLine(&ub)) |line| {
+        if (a.stopLine(&ub) orelse a.usageLine(&ub)) |line| {
             t.text(t.z("{s}", .{line}), @intFromFloat(x), @intFromFloat(y), 13, if (u.level == .fine) t.fg else tint);
             y += t.textH(13) + 6;
         }
@@ -4594,7 +4594,13 @@ fn drawAccountRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     if (!a.canSpend()) {
         const hint: []const u8 = if (!a.active)
             "Choose a plan to use hosted chat and tools. Purchased credits need an active plan."
-        else if (a.offersCredits())
+        else if (a.stopDoor() == .upgrade) up: {
+            const p = a.roomier() orelse break :up "Wait for your allowance to reset or check your billing options.";
+            break :up if (a.day_extra > 0 and a.offersCredits())
+                t.z("{s} allows {d} requests a day. Buying credits allows up to {d} more today.", .{ p.name.str(), p.daily, a.day_extra })
+            else
+                t.z("{s} allows {d} requests a day.", .{ p.name.str(), p.daily });
+        } else if (a.stopDoor() == .credits)
             "Wait for your allowance to reset or buy more credits to continue."
         else
             "Wait for your allowance to reset or check your billing options.";
@@ -7627,9 +7633,11 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         // same billing link the Settings buttons ask for. Nothing is charged from here.
         var ub: [96]u8 = undefined;
         var mb: [96]u8 = undefined;
-        const why = chat_acct.usageLine(&ub) orelse break :stop;
+        const why = chat_acct.stopLine(&ub) orelse break :stop;
+        const up: garrett_setup.Account.Plan = chat_acct.roomier() orelse .{};
         const full: [:0]const u8 = switch (door) {
             .plans => "See plans",
+            .upgrade => t.z("Move to {s} ({d} requests a day)", .{ up.name.str(), up.daily }),
             .credits => t.zs(chat_acct.creditLabel(&mb)),
             .billing => "Manage billing",
         };
@@ -7637,6 +7645,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         const why_w: f32 = @floatFromInt(t.measure(t.zs(why), 12));
         const label: [:0]const u8 = if (t.btnW(full, 18) + 10 + why_w <= room) full else switch (door) {
             .plans => "Plans",
+            .upgrade => "Upgrade",
             .credits => "Buy credits",
             .billing => "Billing",
         };
@@ -7646,7 +7655,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         const br = t.Rect{ .x = r.x + 4 + text_w + (if (text_w >= 1) @as(f32, 10) else 0), .y = sy - 3, .width = bw, .height = 18 };
         if (br.x + bw <= r.x + 4 + room and t.buttonGhost(br, label, t.green, true)) {
             if (door.intent()) |intent| {
-                store.pushCmd(store_mod.mkCmd(.garrett_billing, intent, ""));
+                store.pushCmd(store_mod.mkCmd(.garrett_billing, intent, if (door == .upgrade) up.id.str() else ""));
             } else store.pushCmd(store_mod.mkCmd(.open_url, "", garrett_setup.plans));
         }
     }

@@ -79,6 +79,11 @@ pub const Loop = struct {
     busy: bool = false,
     busy_told_s: i64 = 0,
     busy_waits: u32 = 0,
+    // The fired tick was refused by the Agent Garrett ACCOUNT (noteRefused: no plan, or the allowance and the credits
+    // spent). Nothing in the loop broke, so it is no failure either (foldRefused). `billing_paused` holds the loop
+    // until the account can pay again (sched.wakeBillingPaused), with a slow retry behind it.
+    refused: bool = false,
+    billing_paused: bool = false,
     // WATCH (watchNext): the target the user gave with --watch. Before a tick is sent the app looks at it with no
     // model, and the tick goes to the model only when it looks different from the last look the model answered, or
     // the full look is due. "" = no watch: every tick goes to the model, as before.
@@ -511,6 +516,8 @@ pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
     l.awaiting = false;
     l.busy = false; // a mark that was not folded as busy never outlives its tick
     l.busy_told_s = 0;
+    l.refused = false;
+    l.billing_paused = false;
     if (!rep.answered) {
         l.fails += 1;
         l.last_signal = .none;
@@ -731,6 +738,7 @@ pub fn foldBusy(l: *Loop, wait_s: i64, now: i64) ?Status {
     l.awaiting = false;
     l.busy = false;
     l.busy_told_s = 0;
+    l.billing_paused = false; // the account let the call through: the model is what it waits for now
     l.busy_waits +|= 1;
     l.runs -|= 1; // fire counted a tick that never ran
     if (l.expires > 0 and now >= l.expires) {
@@ -780,6 +788,68 @@ test "loop: a tick the busy model turned away is neither an answer nor a failure
     try tt.expect(noteBusy(&l, 30));
     try tt.expectEqual(@as(?Status, .expired), foldBusy(&l, 60, 100000));
     try tt.expectEqual(Status.expired, l.status);
+}
+
+/// Mark the tick that is out as refused by the account. False when no tick is out (see noteBusy). Pure.
+pub fn noteRefused(l: *Loop) bool {
+    if (l.status != .active or !l.awaiting) return false;
+    l.refused = true;
+    l.billing_paused = true; // cleared by a wake that comes before the fold: then the tick is due at once
+    return true;
+}
+
+/// Fold a tick the account refused (`l.refused`). Like a busy model's it is no answer, no failure and no spent run.
+/// The loop goes out again at `retry_at` (the caller's sched.billingRetryDue), or now when the account was already
+/// seen to pay again. A loop whose lifetime ran out meanwhile still ends. Pure.
+pub fn foldRefused(l: *Loop, retry_at: i64, now: i64) ?Status {
+    l.awaiting = false;
+    l.refused = false;
+    l.runs -|= 1; // fire counted a tick that never finished
+    if (l.expires > 0 and now >= l.expires) {
+        l.status = .expired;
+        l.billing_paused = false;
+        return .expired;
+    }
+    l.next_due = if (l.billing_paused) @max(retry_at, now) else now;
+    l.delay_s = l.next_due - now;
+    return null;
+}
+
+test "loop: ticks the account refused never fail the loop, and it goes out again when the account can pay" {
+    var idle: Loop = .{ .conv = "c", .prompt = "p" };
+    try tt.expect(!noteRefused(&idle)); // no tick is out
+    var l: Loop = .{ .conv = "c", .prompt = "p", .every_s = 60, .max_runs = 5, .runs = 2, .fails = 2, .last_fire = 1000, .awaiting = true, .expires = 99999, .watch_base = 7, .watch_seen = 9 };
+    var i: u32 = 0;
+    while (i < 5) : (i += 1) {
+        try tt.expect(noteRefused(&l));
+        try tt.expectEqual(@as(?Status, null), foldRefused(&l, 4600, 1010));
+        try tt.expect(l.status == .active and l.billing_paused and !l.awaiting and !l.refused);
+        try tt.expectEqual(@as(u32, 2), l.fails);
+        try tt.expectEqual(@as(u32, 1), l.runs); // not spent from the run cap
+        try tt.expectEqual(@as(i64, 4600), l.next_due);
+        try tt.expectEqual(@as(u64, 7), l.watch_base); // a watched change is still owed
+        l.awaiting = true;
+        l.runs += 1;
+    }
+    var buf: [1200]u8 = undefined;
+    l.awaiting = false;
+    try tt.expect(std.mem.indexOf(u8, statusText(&buf, l, 1010), "Waiting for your Agent Garrett account") != null);
+    // paid between the refusal and the fold: due at once
+    l.awaiting = true;
+    try tt.expect(noteRefused(&l));
+    l.billing_paused = false;
+    _ = foldRefused(&l, 4600, 1020);
+    try tt.expectEqual(@as(i64, 1020), l.next_due);
+    // an answer clears the pause
+    l.billing_paused = true;
+    l.awaiting = true;
+    l.runs += 1;
+    _ = fold(&l, .{ .answered = true, .signal = .quiet }, 5000);
+    try tt.expect(!l.billing_paused and l.fails == 0);
+    // a lifetime that ran out while waiting still ends the loop
+    l.awaiting = true;
+    try tt.expect(noteRefused(&l));
+    try tt.expectEqual(@as(?Status, .expired), foldRefused(&l, 200000, 100000));
 }
 
 /// The newest assistant message at or after `since` in a conversation's messages.jsonl text, parsed into `arena`.
@@ -938,6 +1008,8 @@ pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
         ""
     else if (l.awaiting)
         "\nA tick is running now."
+    else if (l.billing_paused)
+        "\nWaiting for your Agent Garrett account. It continues when the allowance resets, or after you sign in again, buy credits or change plan."
     else
         (std.fmt.bufPrint(&wb, "\nNext tick in {s}; the loop lives another {s}.", .{ fmtDuration(&nb, @max(0, l.next_due - now)), fmtDuration(&xb, @max(0, l.expires - now)) }) catch "");
     // only offer what apply() will do from this state: a done loop is never resumed

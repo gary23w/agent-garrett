@@ -48,6 +48,7 @@ pub const Account = struct {
     month_remaining: i64 = 0,
     month_reset: i64 = 0,
     wallet: i64 = -1,
+    day_extra: i64 = -1, // requests bought credits still allow today past the plan's own; -1: not reported
     pack_credits: i64 = 0,
     pack_cents: i64 = 0,
     pack_currency: []const u8 = "",
@@ -63,7 +64,7 @@ pub const Account = struct {
     n_plans: usize = 0,
 };
 
-pub const Plan = struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0 };
+pub const Plan = struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0, daily: i64 = 0 };
 /// The plans the billing route takes.
 const PLANS = [_][]const u8{ "chat", "agent", "security", "max", "family" };
 
@@ -131,7 +132,7 @@ pub fn flatten(v: std.json.Value) Account {
             const name = str(e.value_ptr.*, "name");
             const cents = int(e.value_ptr.*, "amount_cad", 0);
             if (!buyable(e.key_ptr.*) or name.len == 0 or cents <= 0) continue;
-            a.plans[a.n_plans] = .{ .id = e.key_ptr.*, .name = name, .cents = cents };
+            a.plans[a.n_plans] = .{ .id = e.key_ptr.*, .name = name, .cents = cents, .daily = int(e.value_ptr.*, "daily_model_calls", 0) };
             a.n_plans += 1;
         }
     }
@@ -159,6 +160,7 @@ pub fn flatten(v: std.json.Value) Account {
     }
     const credits = obj(allowance, "credits");
     a.wallet = int(credits, "balance", -1);
+    a.day_extra = int(credits, "additional_requests", -1);
     const offer = obj(credits, "offer");
     a.pack_credits = int(offer, "credits", 0);
     a.pack_cents = int(offer, "amount", 0);
@@ -184,6 +186,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), signed_i
     try out.print(gpa, ",\"access_until\":{d},\"cancel\":{},\"saved_chats\":{d}", .{ a.access_until, a.cancel, a.saved_chats });
     try out.print(gpa, ",\"day_on\":{},\"day_used\":{d},\"day_limit\":{d},\"day_remaining\":{d},\"day_reset\":{d}", .{ a.day_on, a.day_used, a.day_limit, a.day_remaining, a.day_reset });
     try out.print(gpa, ",\"month_on\":{},\"month_limit\":{d},\"month_used\":{d},\"month_remaining\":{d},\"month_reset\":{d}", .{ a.month_on, a.month_limit, a.month_used, a.month_remaining, a.month_reset });
+    try out.print(gpa, ",\"day_extra\":{d}", .{a.day_extra});
     try out.print(gpa, ",\"wallet\":{d},\"pack_credits\":{d},\"pack_cents\":{d},\"pack_currency\":", .{ a.wallet, a.pack_credits, a.pack_cents });
     try http.jstr(gpa, out, a.pack_currency);
     try out.appendSlice(gpa, ",\"agent_name\":");
@@ -202,7 +205,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), signed_i
         try http.jstr(gpa, out, p.id);
         try out.appendSlice(gpa, ",\"name\":");
         try http.jstr(gpa, out, p.name);
-        try out.print(gpa, ",\"cents\":{d}}}", .{p.cents});
+        try out.print(gpa, ",\"cents\":{d},\"daily\":{d}}}", .{ p.cents, p.daily });
     }
     try out.print(gpa, "],\"checked_at\":{d}}}", .{checked_at});
 }
@@ -273,10 +276,98 @@ fn fingerprint(a: Account) u64 {
 /// Whether the account can pay for a hosted model request: the desk's own test (desk/src/garrett.zig canSpend).
 pub fn spendable(a: Account) bool {
     if (!a.ok or !a.active) return false;
+    if (a.day_on and a.day_remaining == 0 and a.day_extra == 0) return false; // credits do not lift this ceiling
     if (a.wallet > 0) return true;
     if (a.day_on and a.day_remaining == 0) return false;
     if (a.month_on and a.month_remaining == 0) return false;
     return true;
+}
+
+/// "about 5 h", for the time left until a reset. Pure.
+fn about(buf: []u8, secs: i64) []const u8 {
+    const s = @max(secs, 60);
+    if (s >= 2 * 86400) return std.fmt.bufPrint(buf, "about {d} days", .{@divFloor(s + 43200, 86400)}) catch "";
+    if (s >= 5400) return std.fmt.bufPrint(buf, "about {d} h", .{@divFloor(s + 1800, 3600)}) catch "";
+    return std.fmt.bufPrint(buf, "about {d} min", .{@divFloor(s + 59, 60)}) catch "";
+}
+
+/// The cheapest plan that allows more requests a day than this account's own, where the account can change plan
+/// here. Family is left out: it is bought for several people, not for a higher limit.
+fn roomier(a: *const Account) ?*const Plan {
+    if (a.member or std.mem.eql(u8, a.plan, "family")) return null;
+    var best: ?*const Plan = null;
+    for (a.plans[0..a.n_plans]) |*p| {
+        if (p.daily <= a.day_limit or std.mem.eql(u8, p.id, "family")) continue;
+        if (best == null or p.cents < best.?.cents) best = p;
+    }
+    return best;
+}
+
+/// What a chat says when the allowance ended its turn: which one, when it comes back, and what raises it. Null when
+/// the account does not show a spent allowance: the caller then shows the service's own sentence. Pure.
+fn advice(buf: []u8, a: Account, now: i64) ?[]const u8 {
+    if (!a.ok or !a.active or spendable(a)) return null;
+    var w: std.Io.Writer = .fixed(buf);
+    var tb: [32]u8 = undefined;
+    if (a.month_on and a.month_remaining == 0 and a.wallet <= 0) {
+        w.writeAll("You have used this period's AI credits.") catch return null;
+        if (a.month_reset > now) w.print(" They renew in {s}.", .{about(&tb, a.month_reset - now)}) catch return null;
+        w.writeAll(" To continue sooner, open Settings > Agent Garrett to buy credits or change your plan.") catch return null;
+        return w.buffered();
+    }
+    w.writeAll("You have used today's requests.") catch return null;
+    if (a.day_reset > now) w.print(" New ones arrive in {s}.", .{about(&tb, a.day_reset - now)}) catch return null;
+    const plan = roomier(&a);
+    const pack = a.pack_credits > 0 and a.wallet <= 0 and a.day_extra > 0;
+    if (plan == null and !pack) return w.buffered();
+    w.writeAll(" To continue sooner, open Settings > Agent Garrett:") catch return null;
+    if (plan) |p| w.print(" the {s} plan allows {d} requests a day", .{ p.name, p.daily }) catch return null;
+    if (pack) w.print("{s} buying credits allows up to {d} more today", .{ if (plan != null) ", and" else "", a.day_extra }) catch return null;
+    w.writeAll(".") catch return null;
+    return w.buffered();
+}
+
+/// `advice` for `uid`, from the account read now. The answer is kept, so a run that waits for the account compares
+/// later answers with the account as it stood at the refusal.
+pub fn stopAdvice(app: *App, uid: u64, buf: []u8) ?[]const u8 {
+    const gen = garrett_seal.generation();
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const creds = garrett_oauth.credsFor(app, uid, a) orelse return null;
+    const c: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = creds.mcp_url, .token = creds.token };
+    const raw = garrett.rpc(c, "tools/call", "{\"name\":\"garrett_account\",\"arguments\":{}}") orelse return null;
+    defer app.gpa.free(raw);
+    const acct = flatten(structured(a, raw) orelse return null);
+    if (!acct.ok) return null;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    if (render(a, &out, true, acct, nowS(app.io))) |_| keep(app.io, uid, out.items, acct.member, gen, acct.email, fingerprint(acct)) else |_| {}
+    return advice(buf, acct, nowS(app.io));
+}
+
+test "a spent allowance says when it comes back and what raises it" {
+    var buf: [500]u8 = undefined;
+    var a: Account = .{ .ok = true, .active = true, .plan = "chat", .day_on = true, .day_limit = 60, .day_remaining = 0, .day_reset = 1000 + 5 * 3600, .day_extra = 60, .month_on = true, .month_limit = 700, .month_remaining = 680, .month_reset = 1000 + 9 * 86400, .wallet = 0, .pack_credits = 800 };
+    a.plans[0] = .{ .id = "agent", .name = "Agent", .cents = 499, .daily = 60 };
+    a.plans[1] = .{ .id = "max", .name = "Max", .cents = 3500, .daily = 600 };
+    a.plans[2] = .{ .id = "security", .name = "Security", .cents = 1337, .daily = 300 };
+    a.plans[3] = .{ .id = "family", .name = "Family", .cents = 100, .daily = 1000 };
+    a.n_plans = 4;
+    try tt.expectEqualStrings("You have used today's requests. New ones arrive in about 5 h. To continue sooner, open Settings > Agent Garrett: the Security plan allows 300 requests a day, and buying credits allows up to 60 more today.", advice(&buf, a, 1000).?);
+    // credits are left but the day's extra requests are used too: buying more would not help, and is not offered
+    a.wallet = 797;
+    a.day_extra = 0;
+    try tt.expect(!spendable(a));
+    try tt.expectEqualStrings("You have used today's requests. New ones arrive in about 5 h. To continue sooner, open Settings > Agent Garrett: the Security plan allows 300 requests a day.", advice(&buf, a, 1000).?);
+    a.n_plans = 0;
+    try tt.expectEqualStrings("You have used today's requests. New ones arrive in about 5 h.", advice(&buf, a, 1000).?);
+    a.day_extra = 12; // credits still pay for requests: nothing is spent
+    try tt.expect(spendable(a) and advice(&buf, a, 1000) == null);
+    a.wallet = 0;
+    a.month_remaining = 0;
+    try tt.expectEqualStrings("You have used this period's AI credits. They renew in about 9 days. To continue sooner, open Settings > Agent Garrett to buy credits or change your plan.", advice(&buf, a, 1000).?);
+    a.active = false;
+    try tt.expect(advice(&buf, a, 1000) == null);
 }
 
 /// A scheduled run of `uid`'s was refused by the account: its tasks wait for the account to change.

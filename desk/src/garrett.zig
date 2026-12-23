@@ -112,6 +112,10 @@ pub const Account = struct {
     month_limit: i64 = 0,
     month_used: i64 = 0,
     month_remaining: i64 = 0,
+    day_reset: i64 = 0,
+    month_reset: i64 = 0,
+    checked_at: i64 = 0, // when the server read this: the resets are counted from it
+    day_extra: i64 = -1, // requests bought credits still allow today past the plan's own; -1: not reported
     wallet: i64 = -1,
     pack_credits: i64 = 0,
     pack_cents: i64 = 0,
@@ -132,10 +136,10 @@ pub const Account = struct {
     /// The account's setup switches (GET /api/v1/garrett/settings), kept beside the plan.
     set: Switches = .{},
 
-    pub const Plan = struct { id: Text(16) = .{}, name: Text(32) = .{}, cents: i64 = 0 };
+    pub const Plan = struct { id: Text(16) = .{}, name: Text(32) = .{}, cents: i64 = 0, daily: i64 = 0 };
 
     const Wire = struct {
-        plans: []const struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0 } = &.{},
+        plans: []const struct { id: []const u8 = "", name: []const u8 = "", cents: i64 = 0, daily: i64 = 0 } = &.{},
         known: bool = false,
         member: bool = false,
         active: bool = false,
@@ -150,6 +154,10 @@ pub const Account = struct {
         month_limit: i64 = 0,
         month_used: i64 = 0,
         month_remaining: i64 = 0,
+        day_reset: i64 = 0,
+        month_reset: i64 = 0,
+        checked_at: i64 = 0,
+        day_extra: i64 = -1,
         wallet: i64 = -1,
         pack_credits: i64 = 0,
         pack_cents: i64 = 0,
@@ -172,6 +180,10 @@ pub const Account = struct {
         defer p.deinit();
         const w = p.value;
         var a: Account = .{ .known = w.known, .member = w.member, .active = w.active, .agent_active = w.agent_active, .cancel = w.cancel, .access_until = w.access_until, .day_on = w.day_on, .day_used = w.day_used, .day_limit = w.day_limit, .day_remaining = w.day_remaining, .month_on = w.month_on, .month_limit = w.month_limit, .month_used = w.month_used, .month_remaining = w.month_remaining, .wallet = w.wallet, .pack_credits = w.pack_credits, .pack_cents = w.pack_cents, .agent_cents = w.agent_cents, .max_cents = w.max_cents };
+        a.day_reset = w.day_reset;
+        a.month_reset = w.month_reset;
+        a.checked_at = w.checked_at;
+        a.day_extra = w.day_extra;
         a.plan.set(w.plan);
         a.plan_name.set(w.plan_name);
         a.agent_name.set(w.agent_name);
@@ -181,6 +193,7 @@ pub const Account = struct {
         a.workspace.set(w.workspace);
         for (w.plans[0..@min(w.plans.len, a.plans.len)]) |plan| {
             a.plans[a.n_plans].cents = plan.cents;
+            a.plans[a.n_plans].daily = plan.daily;
             a.plans[a.n_plans].id.set(plan.id);
             a.plans[a.n_plans].name.set(plan.name);
             a.n_plans += 1;
@@ -195,6 +208,7 @@ pub const Account = struct {
     /// purchased credits to fall back on.
     pub fn canSpend(a: *const Account) bool {
         if (!a.known or !a.active) return false;
+        if (a.day_on and a.day_remaining == 0 and a.day_extra == 0) return false; // credits do not lift this ceiling
         if (a.wallet > 0) return true;
         if (a.day_on and a.day_remaining == 0) return false;
         if (a.month_on and a.month_remaining == 0) return false;
@@ -291,6 +305,7 @@ pub const Account = struct {
     /// The billing page that ends a refusal: where the chat sends an account that cannot run hosted work.
     pub const Door = enum {
         plans,
+        upgrade,
         credits,
         billing,
 
@@ -298,6 +313,7 @@ pub const Account = struct {
         pub fn intent(d: Door) ?[]const u8 {
             return switch (d) {
                 .plans => null,
+                .upgrade => "plan",
                 .credits => "credits",
                 .billing => "manage",
             };
@@ -309,7 +325,46 @@ pub const Account = struct {
     pub fn stopDoor(a: *const Account) ?Door {
         if (!a.known or a.canSpend()) return null;
         if (!a.active) return .plans;
+        if (a.dayStop()) {
+            if (a.roomier() != null) return .upgrade;
+            if (a.day_extra == 0) return .billing; // a pack would not help today
+        }
         return if (a.offersCredits()) .credits else .billing;
+    }
+
+    /// The day's request limit is what stops the account, not the month's credits.
+    fn dayStop(a: *const Account) bool {
+        return a.day_on and a.day_remaining == 0 and !(a.month_on and a.month_remaining == 0 and a.wallet <= 0);
+    }
+
+    /// The cheapest plan that allows more requests a day than this one. Family is bought for several people, not
+    /// for a higher limit, so it is never the answer here.
+    pub fn roomier(a: *const Account) ?Plan {
+        var buf: [5]Plan = undefined;
+        var best: ?Plan = null;
+        for (a.planChoices(&buf)) |p| {
+            if (p.daily <= a.day_limit or std.mem.eql(u8, p.id.str(), "family")) continue;
+            if (best == null or p.cents < best.?.cents) best = p;
+        }
+        return best;
+    }
+
+    /// Why the account is stopped, with the time until it can go on. Null while it can spend.
+    pub fn stopLine(a: *const Account, buf: []u8) ?[]const u8 {
+        if (!a.known or a.canSpend()) return null;
+        if (!a.active) return "No active plan";
+        const day = a.dayStop();
+        const what: []const u8 = if (day) "Today's requests are used up" else "Out of credits";
+        const left = (if (day) a.day_reset else a.month_reset) - a.checked_at;
+        if (a.checked_at <= 0 or left <= 0) return what;
+        var tb: [32]u8 = undefined;
+        const when = if (left >= 2 * 86400)
+            std.fmt.bufPrint(&tb, "{d} days", .{@divFloor(left + 43200, 86400)}) catch return what
+        else if (left >= 5400)
+            std.fmt.bufPrint(&tb, "{d} h", .{@divFloor(left + 1800, 3600)}) catch return what
+        else
+            std.fmt.bufPrint(&tb, "{d} min", .{@divFloor(left + 59, 60)}) catch return what;
+        return std.fmt.bufPrint(buf, "{s}. {s} in about {s}", .{ what, if (day) "New ones" else "They renew", when }) catch what;
     }
 };
 
@@ -333,6 +388,29 @@ test "an account that cannot spend is shown the page that ends it" {
     try std.testing.expectEqual(Account.Door.billing, a.stopDoor().?);
     try std.testing.expectEqualStrings("manage", a.stopDoor().?.intent().?);
     try std.testing.expect(Account.Door.plans.intent() == null);
+}
+
+test "a spent day offers the plan that raises it, and never a pack that would not help" {
+    var buf: [96]u8 = undefined;
+    var a = Account.parse(std.testing.allocator,
+        \\{"known":true,"active":true,"plan":"chat","day_on":true,"day_limit":60,"day_remaining":0,"day_reset":19000,"day_extra":60,"month_on":true,"month_limit":700,"month_remaining":680,"month_reset":800000,"checked_at":1000,"wallet":0,"pack_credits":800,"plans":[{"id":"agent","name":"Agent","cents":499,"daily":60},{"id":"family","name":"Family","cents":100,"daily":900},{"id":"max","name":"Max","cents":3500,"daily":600},{"id":"security","name":"Security","cents":1337,"daily":300}]}
+    );
+    try std.testing.expectEqual(Account.Door.upgrade, a.stopDoor().?);
+    try std.testing.expectEqualStrings("plan", a.stopDoor().?.intent().?);
+    try std.testing.expectEqualStrings("security", a.roomier().?.id.str());
+    try std.testing.expectEqualStrings("Today's requests are used up. New ones in about 5 h", a.stopLine(&buf).?);
+    a.wallet = 797;
+    try std.testing.expect(a.canSpend() and a.stopDoor() == null and a.stopLine(&buf) == null); // the pack pays for more
+    a.day_extra = 0; // and those are used too
+    try std.testing.expect(!a.canSpend());
+    try std.testing.expectEqual(Account.Door.upgrade, a.stopDoor().?);
+    a.n_plans = 0;
+    try std.testing.expectEqual(Account.Door.billing, a.stopDoor().?);
+    // the month's credits are gone: the pack is the way on, as before
+    a.wallet = 0;
+    a.month_remaining = 0;
+    try std.testing.expectEqual(Account.Door.credits, a.stopDoor().?);
+    try std.testing.expectEqualStrings("Out of credits. They renew in about 9 days", a.stopLine(&buf).?);
 }
 
 test "credit offers show the quoted currency and never show an empty price or offer a pack in place of a plan" {

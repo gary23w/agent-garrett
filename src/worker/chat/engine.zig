@@ -49,6 +49,7 @@ const deploy_service = @import("../deploy/service.zig");
 const chat_service = @import("service.zig"); // private mode: which chats stay off the hosted models
 const HostClock = @import("host_clock").Snapshot;
 const sched = @import("../sched.zig"); // mutual import (sched spawns turns here); Zig resolves it lazily
+const garrett_account = @import("../../config/garrett_account.zig"); // what a spent allowance tells the user
 const metrics = @import("../metrics.zig"); // per-turn LLM usage lines behind the desk Dashboard
 const cpaths = @import("paths.zig"); // conv → build-tree mapping (scheduled runs live under _sched/{task}/runs/)
 const family = @import("family.zig"); // the read-only family view: members, true status words, the NL_FAMILY_* flags
@@ -4387,6 +4388,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                 // A /loop tick that ended on a busy model is marked before the turn stops being live, so the scheduler
                 // folds it as a wait for the model and not as one of the three unanswered ticks that pause a loop.
                 if (inner.busy_retry_s) |told_s| sched.noteLoopBusy(app, uid, conv, told_s);
+                if (inner.account_stop) sched.noteLoopRefused(app, uid, conv); // likewise: it waits for the account
                 finishTurn(app, conv_dir, usage_t0);
                 return;
             },
@@ -15008,7 +15010,11 @@ fn runInnerAgentic(
                 // Signed out (the relay's code 401) is ended by signing in, which its own sentence already says.
                 const signed_out = std.mem.indexOf(u8, step.content, "\"code\":\"401\"") != null;
                 const next: []const u8 = if (signed_out) "Then send your message again." else "Open Settings > Agent Garrett to buy credits or change your plan, then send your message again.";
-                const text = std.fmt.bufPrint(&sb, "{s}{s}{s}", .{ clipBytes(why, 300), if (why.len > 0) " " else "", next }) catch "Your Agent Garrett plan or credits need attention. Open Settings > Agent Garrett.";
+                // A spent allowance, with the account read again: how long until it resets, and what raises it.
+                var ab: [500]u8 = undefined;
+                const spent = std.mem.indexOf(u8, step.content, "\"code\":\"429\"") != null;
+                const advice: ?[]const u8 = if (spent) garrett_account.stopAdvice(app, uid, &ab) else null;
+                const text = advice orelse std.fmt.bufPrint(&sb, "{s}{s}{s}", .{ clipBytes(why, 300), if (why.len > 0) " " else "", next }) catch "Your Agent Garrett plan or credits need attention. Open Settings > Agent Garrett.";
                 emitKV(app, conv_dir, "error", "err", text);
             } else {
                 // Provider errors quote ACCOUNT MATERIAL back at us — observed live: a suspension error
