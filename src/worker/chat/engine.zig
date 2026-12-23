@@ -3104,7 +3104,10 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         const loop_cmd = loop_mod.parseCommand(user_text_in, &loop_cmd_buf);
         if (loop_cmd != .none) {
             var lrb: [1800]u8 = undefined;
-            const reply = loopCommandReply(app, uid, conv, trio, fast, is_admin, loop_cmd, &lrb);
+            // A watch is a look the app repeats by itself, with no turn to show for it, so only a message the user
+            // typed may set one. A scheduled run opens with its task's own text, which a model may have written.
+            const watch_untyped = loop_cmd == .start and loop_cmd.start.watch.len > 0 and sched_task != null;
+            const reply = if (watch_untyped) loop_mod.WATCH_TYPED else loopCommandReply(app, uid, conv, trio, fast, is_admin, loop_cmd, &lrb);
             appendMsg(app, conv_dir, "assistant", reply, "veil", nowSecs(app.io));
             emitAssistant(app, conv_dir, reply);
             finishTurn(app, conv_dir, usage_t0);

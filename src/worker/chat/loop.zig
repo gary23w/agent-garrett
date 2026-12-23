@@ -36,6 +36,11 @@ pub const LIFE_S: i64 = 7 * 86400;
 pub const LIFE_MAX_S: i64 = 90 * 86400;
 /// Ticks in a row with no answer that pause a loop.
 pub const FAILS_MAX: u32 = 3;
+/// The longest a watched loop goes without a look by the model, whatever the app's own checks say. A check sees
+/// only what it was pointed at; this is what bounds how long anything else can go unseen.
+pub const WATCH_FULL_S: i64 = 24 * 3600;
+/// Checks in a row that could not look at the target before the model is asked to look.
+pub const WATCH_BLIND_MAX: u32 = 3;
 
 pub const Status = enum { active, done, stopped, budget, expired, failed };
 /// Why an auto-loop handed off to a resume tick.
@@ -53,6 +58,9 @@ pub const WAIT_CLAUSE = " If the next step can only be taken after something OUT
     "(a CI run, a deploy, a build on another machine, a reply), reply exactly `WAIT <minutes>m <the step to take then>` " ++
     "instead: the engine pauses this loop and resumes it then. Never WAIT for work you can do now.";
 pub const Signal = enum { none, changed, quiet, done };
+/// Why a watched loop sent a tick: its first look, a target that looks different, the full look, or a target the
+/// app could not look at.
+pub const WatchWhy = enum { none, first, changed, full, blind };
 
 /// One loop, exactly as stored. Every field has a default so an older or hand-edited file still parses.
 pub const Loop = struct {
@@ -71,6 +79,16 @@ pub const Loop = struct {
     busy: bool = false,
     busy_told_s: i64 = 0,
     busy_waits: u32 = 0,
+    // WATCH (watchNext): the target the user gave with --watch. Before a tick is sent the app looks at it with no
+    // model, and the tick goes to the model only when it looks different from the last look the model answered, or
+    // the full look is due. "" = no watch: every tick goes to the model, as before.
+    watch: []const u8 = "",
+    watch_base: u64 = 0, // how the target looked at the last tick the model answered; 0 = none yet
+    watch_seen: u64 = 0, // how it looked when the tick that is out was sent; 0 = it could not be looked at
+    watch_checks: u32 = 0, // checks since the last tick that found it unchanged
+    watch_blind: u32 = 0, // checks in a row that could not look at it
+    watch_full: i64 = 0, // when the model next looks whatever the checks say
+    watch_why: WatchWhy = .none, // why the tick that is out was sent
     created: i64 = 0,
     expires: i64 = 0,
     last_fire: i64 = 0,
@@ -115,6 +133,7 @@ pub const Start = struct {
     until: []const u8 = "",
     max_runs: u32 = 0,
     life_s: i64 = LIFE_S,
+    watch: []const u8 = "", // --watch: what the app looks at itself before each tick (borrows from the command)
 };
 pub const Cmd = union(enum) {
     none,
@@ -185,6 +204,21 @@ pub fn parseCommand(text: []const u8, buf: []u8) Cmd {
     var n: usize = 0;
     var it = std.mem.tokenizeAny(u8, body, " \t\r\n");
     while (it.next()) |tok| {
+        if (std.mem.eql(u8, tok, "--watch")) {
+            // one word, or several inside double quotes (a path with spaces)
+            if (it.next()) |v| {
+                var span = v;
+                if (v[0] == '"' and (v.len == 1 or v[v.len - 1] != '"')) {
+                    const from = @intFromPtr(v.ptr) - @intFromPtr(body.ptr);
+                    while (it.next()) |more| {
+                        span = body[from .. @intFromPtr(more.ptr) - @intFromPtr(body.ptr) + more.len];
+                        if (more[more.len - 1] == '"') break;
+                    }
+                }
+                s.watch = std.mem.trim(u8, span, "\"");
+            }
+            continue;
+        }
         if (std.mem.eql(u8, tok, "--max")) {
             if (it.next()) |v| s.max_runs = std.fmt.parseInt(u32, v, 10) catch s.max_runs;
             continue;
@@ -392,6 +426,13 @@ pub fn tickMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
             out.print(gpa, "The previous {d} tick(s) ended without an answer. Check that the tools and inputs this needs still work before repeating the same steps.\n", .{l.fails}) catch break :build false
         else
             out.print(gpa, "Previous tick: {s}{s}{s}\n", .{ signalWord(l.last_signal), if (l.last_note.len > 0) " - " else "", clip(l.last_note, 200) }) catch break :build false;
+        // a watched loop: the app's own look, stated as the app's fact. The target is the user's own text.
+        if (l.watch.len > 0) switch (l.watch_why) {
+            .changed => out.print(gpa, "The app looked at {s} itself before sending this tick and it looks different from your last look. That is why this tick was sent.\n", .{clip(l.watch, 200)}) catch break :build false,
+            .full => out.print(gpa, "The app looks at {s} itself before each tick and has seen no change since your last look ({d} checks). This tick is a full look all the same.\n", .{ clip(l.watch, 200), l.watch_checks }) catch break :build false,
+            .blind => out.print(gpa, "The app could not look at {s} on its last {d} checks, so this tick was sent for you to look.\n", .{ clip(l.watch, 200), l.watch_blind }) catch break :build false,
+            .first, .none => {},
+        };
         out.appendSlice(gpa, "Do the check now with tools: a claim with no tool result behind it is not a check. Report only what is NEW since the previous tick; when nothing is, say so in one line.\n") catch break :build false;
         if (l.until.len > 0)
             out.print(gpa, "STOP CONDITION: {s}. Signal DONE only when a tool result in THIS tick shows it is met.\n", .{clip(l.until, 400)}) catch break :build false;
@@ -476,6 +517,14 @@ pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
     } else {
         l.fails = 0;
         l.busy_waits = 0; // the model had room
+        if (l.watch.len > 0) {
+            // The model answered: what the target looked like when its tick was sent is what later checks compare
+            // with. Only an answered tick moves it, so a tick that failed or waited never loses a change.
+            if (l.watch_seen != 0) l.watch_base = l.watch_seen;
+            l.watch_full = now + WATCH_FULL_S;
+            l.watch_checks = 0;
+            l.watch_blind = 0;
+        }
         l.last_signal = rep.signal;
         l.last_note = rep.note;
         l.quiet = if (rep.signal == .quiet) l.quiet + 1 else 0;
@@ -495,6 +544,174 @@ pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
     // longer than its interval is followed by one tick, not a burst
     l.next_due = @max(now, l.last_fire + l.delay_s);
     return null;
+}
+
+/// A watched loop is due and the app has looked at its target (`seen`: watch.observe's number, or null when the
+/// look failed). true = send the tick to the model; false = nothing to send, the caller schedules the next check
+/// (foldWatchQuiet). The model is asked when it has never answered a look, when the full look is due, when the
+/// target looks different from the last look it answered, or when the app could not look WATCH_BLIND_MAX times in
+/// a row. A failed look is never counted as "unchanged". Pure.
+pub fn watchNext(l: *Loop, seen: ?u64, now: i64) bool {
+    l.watch_seen = seen orelse 0;
+    if (l.watch_base == 0) {
+        l.watch_why = .first;
+        return true;
+    }
+    if (now >= l.watch_full) {
+        l.watch_why = .full;
+        return true;
+    }
+    const s = seen orelse {
+        l.watch_blind +|= 1;
+        if (l.watch_blind < WATCH_BLIND_MAX) return false;
+        l.watch_why = .blind;
+        return true;
+    };
+    l.watch_blind = 0;
+    if (s != l.watch_base) {
+        l.watch_why = .changed;
+        return true;
+    }
+    l.watch_checks +|= 1;
+    return false;
+}
+
+/// The check found nothing to send: the next one is one interval on (the pace a self-paced loop last chose). No
+/// model was asked, so this is not a tick: `runs`, `quiet` and `fails` stay as they were. Pure.
+pub fn foldWatchQuiet(l: *Loop, now: i64) void {
+    const pace = if (l.every_s > 0 or l.delay_s <= 0) baseDelay(l.*) else l.delay_s;
+    l.next_due = now + std.math.clamp(pace, MIN_S, MAX_S);
+}
+
+test "loop: a watched loop asks the model on its first look, on a change, on the full look and when it cannot look, and never otherwise" {
+    var l = begin("c", .{ .prompt = "tell me when the build log changes", .every_s = 300, .watch = "C:\\work\\build.log" }, 1000);
+    try tt.expectEqualStrings("C:\\work\\build.log", l.watch);
+    // the first look always goes to the model, and its answer sets what later checks compare with
+    try tt.expect(watchNext(&l, 111, 1000));
+    try tt.expectEqual(WatchWhy.first, l.watch_why);
+    l.awaiting = true;
+    l.runs = 1;
+    l.last_fire = 1000;
+    _ = fold(&l, .{ .answered = true, .signal = .quiet }, 1010);
+    try tt.expectEqual(@as(u64, 111), l.watch_base);
+    try tt.expectEqual(@as(i64, 1010 + WATCH_FULL_S), l.watch_full);
+    // unchanged: no tick, the check is counted, and the next check is one interval on with no run spent
+    try tt.expect(!watchNext(&l, 111, 1300));
+    foldWatchQuiet(&l, 1300);
+    try tt.expectEqual(@as(u32, 1), l.watch_checks);
+    try tt.expectEqual(@as(i64, 1600), l.next_due);
+    try tt.expectEqual(@as(u32, 1), l.runs);
+    try tt.expect(!watchNext(&l, 111, 1600));
+    try tt.expectEqual(@as(u32, 2), l.watch_checks);
+    // a look that failed is neither: two wait, the third asks the model
+    try tt.expect(!watchNext(&l, null, 1900));
+    try tt.expect(!watchNext(&l, null, 2200));
+    try tt.expectEqual(@as(u32, 2), l.watch_checks); // not counted as unchanged
+    try tt.expect(watchNext(&l, null, 2500));
+    try tt.expectEqual(WatchWhy.blind, l.watch_why);
+    // one good look in between starts that count again
+    l.watch_blind = 2;
+    try tt.expect(!watchNext(&l, 111, 2600));
+    try tt.expectEqual(@as(u32, 0), l.watch_blind);
+    // changed: the tick goes out, and a tick that is NOT answered keeps the old look, so the change is asked again
+    try tt.expect(watchNext(&l, 222, 2800));
+    try tt.expectEqual(WatchWhy.changed, l.watch_why);
+    l.awaiting = true;
+    _ = fold(&l, .{}, 2810); // no answer
+    try tt.expectEqual(@as(u64, 111), l.watch_base);
+    try tt.expect(watchNext(&l, 222, 3100));
+    l.awaiting = true;
+    try tt.expect(noteBusy(&l, 30));
+    _ = foldBusy(&l, 60, 3110); // the model was busy
+    try tt.expectEqual(@as(u64, 111), l.watch_base);
+    try tt.expect(watchNext(&l, 222, 3200));
+    l.awaiting = true;
+    _ = fold(&l, .{ .answered = true, .signal = .changed }, 3210);
+    try tt.expectEqual(@as(u64, 222), l.watch_base);
+    try tt.expectEqual(@as(u32, 0), l.watch_checks);
+    try tt.expect(!watchNext(&l, 222, 3500));
+    // the full look: due a day after the last answer whatever the checks say, and at once after "/loop now"
+    try tt.expect(watchNext(&l, 222, 3210 + WATCH_FULL_S));
+    try tt.expectEqual(WatchWhy.full, l.watch_why);
+    l.watch_full = 3210 + WATCH_FULL_S;
+    try tt.expect(!watchNext(&l, 222, 4000));
+    try tt.expect(apply(&l, .now, 4000));
+    try tt.expect(watchNext(&l, 222, 4000));
+    try tt.expectEqual(WatchWhy.full, l.watch_why);
+    // a look the app never managed at tick time leaves the old look in place
+    l.awaiting = true;
+    l.watch_seen = 0;
+    _ = fold(&l, .{ .answered = true, .signal = .quiet }, 4010);
+    try tt.expectEqual(@as(u64, 222), l.watch_base);
+    // a self-paced loop checks at the pace it last chose
+    var sp = begin("c", .{ .prompt = "watch the port", .watch = "port:8080" }, 0);
+    sp.delay_s = 1200;
+    foldWatchQuiet(&sp, 100);
+    try tt.expectEqual(@as(i64, 1300), sp.next_due);
+    // a loop with no watch is untouched by an answer
+    var plain = begin("c", .{ .prompt = "check the deploy", .every_s = 300 }, 0);
+    plain.awaiting = true;
+    _ = fold(&plain, .{ .answered = true, .signal = .quiet }, 10);
+    try tt.expect(plain.watch_full == 0 and plain.watch_base == 0);
+}
+
+test "loop: --watch takes one word or a quoted path, and the tick and the status say what the app saw" {
+    var buf: [400]u8 = undefined;
+    const a = parseCommand("/loop 5m --watch C:\\work\\build.log tell me what changed", &buf).start;
+    try tt.expectEqualStrings("C:\\work\\build.log", a.watch);
+    try tt.expectEqualStrings("tell me what changed", a.prompt);
+    try tt.expectEqual(@as(i64, 300), a.every_s);
+    var buf2: [400]u8 = undefined;
+    const b = parseCommand("/loop --watch \"C:\\my work\\out dir\" every 10m summarise new files --max 20", &buf2).start;
+    try tt.expectEqualStrings("C:\\my work\\out dir", b.watch);
+    try tt.expectEqualStrings("summarise new files", b.prompt);
+    try tt.expectEqual(@as(i64, 600), b.every_s);
+    try tt.expectEqual(@as(u32, 20), b.max_runs);
+    var buf3: [400]u8 = undefined;
+    const c = parseCommand("/loop 5m --watch https://example.com/status say when it is back --until it answers 200", &buf3).start;
+    try tt.expectEqualStrings("https://example.com/status", c.watch);
+    try tt.expectEqualStrings("say when it is back", c.prompt);
+    try tt.expectEqualStrings("it answers 200", c.until);
+    var buf4: [400]u8 = undefined;
+    try tt.expectEqualStrings("", parseCommand("/loop 5m check the deploy", &buf4).start.watch);
+
+    var l = begin("c", a, 1000);
+    l.runs = 3;
+    l.watch_checks = 7;
+    l.watch_why = .changed;
+    const changed = tickMessage(tt.allocator, l).?;
+    defer tt.allocator.free(changed);
+    try tt.expect(std.mem.indexOf(u8, changed, "looks different from your last look") != null);
+    try tt.expect(std.mem.indexOf(u8, changed, "C:\\work\\build.log") != null);
+    l.watch_why = .full;
+    const full = tickMessage(tt.allocator, l).?;
+    defer tt.allocator.free(full);
+    try tt.expect(std.mem.indexOf(u8, full, "7 checks") != null and std.mem.indexOf(u8, full, "full look") != null);
+    l.watch_why = .blind;
+    const blind = tickMessage(tt.allocator, l).?;
+    defer tt.allocator.free(blind);
+    try tt.expect(std.mem.indexOf(u8, blind, "could not look at") != null);
+    l.watch_why = .first;
+    const first = tickMessage(tt.allocator, l).?;
+    defer tt.allocator.free(first);
+    try tt.expect(std.mem.indexOf(u8, first, "The app") == null);
+    l.watch = "";
+    l.watch_why = .changed;
+    const plain = tickMessage(tt.allocator, l).?;
+    defer tt.allocator.free(plain);
+    try tt.expect(std.mem.indexOf(u8, plain, "The app") == null); // no watch, no such line
+
+    l.watch = a.watch;
+    l.watch_base = 9; // the model has answered a look
+    l.watch_full = 1000 + 3600;
+    l.next_due = 1300;
+    var sb: [2048]u8 = undefined;
+    const st = statusText(&sb, l, 1000);
+    try tt.expect(std.mem.indexOf(u8, st, "Watching C:\\work\\build.log") != null);
+    try tt.expect(std.mem.indexOf(u8, st, "7 checks found no change") != null);
+    var tb: [2048]u8 = undefined;
+    const started = startText(&tb, l);
+    try tt.expect(std.mem.indexOf(u8, started, "the app looks at C:\\work\\build.log itself") != null);
 }
 
 /// Mark the tick that is out as ended by a busy model. False when no tick is out (the loop is not active, or its
@@ -624,6 +841,7 @@ pub fn begin(conv: []const u8, s: Start, now: i64) Loop {
         .conv = conv,
         .prompt = s.prompt,
         .until = s.until,
+        .watch = s.watch,
         .every_s = s.every_s,
         .max_runs = s.max_runs,
         .created = now,
@@ -649,10 +867,12 @@ pub fn apply(l: *Loop, cmd: Cmd, now: i64) bool {
             l.fails = 0;
             l.quiet = 0;
             if (!l.awaiting) l.next_due = now;
+            l.watch_full = 0; // a loop that was asked to carry on looks with the model first
         },
         .now => {
             if (l.status != .active or l.awaiting) return false;
             l.next_due = now;
+            l.watch_full = 0; // "now" asks for the model's look, not for the app's check
         },
         .every => |secs| {
             l.every_s = if (secs > 0) std.math.clamp(secs, MIN_S, MAX_S) else 0;
@@ -686,7 +906,11 @@ fn statusWord(s: Status) []const u8 {
     };
 }
 
-pub const NO_LOOP = "No loop is set for this conversation. Start one with: /loop 5m <what to check>  (leave the interval out and the loop paces itself; --until <condition> ends it when that is true, --max N caps the ticks, --for 2h sets how long it lives)";
+pub const NO_LOOP = "No loop is set for this conversation. Start one with: /loop 5m <what to check>  (leave the interval out and the loop paces itself; --until <condition> ends it when that is true, --max N caps the ticks, --for 2h sets how long it lives, --watch <a full path, an http(s) address, port:N or proc:name> sends a tick only when that looks different)";
+/// What the user reads when --watch names something the app cannot look at.
+pub const WATCH_BAD = "Loop not set: --watch takes the full path of a file or folder, an http(s) address, port:<number> or proc:<name>.";
+/// What a scheduled run reads when its task's text tries to set a watch.
+pub const WATCH_TYPED = "Loop not set: --watch can only be set by a message you type in the conversation.";
 
 /// The loop's status as the user reads it. Pure.
 pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
@@ -701,6 +925,14 @@ pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
     const cap: []const u8 = if (l.max_runs > 0) (std.fmt.bufPrint(&mb, " of {d}", .{l.max_runs}) catch "") else "";
     const until: []const u8 = if (l.until.len > 0) (std.fmt.bufPrint(&ub, "\nEnds when: {s}", .{clip(l.until, 400)}) catch "") else "";
     const last: []const u8 = if (l.runs > 0 and !l.awaiting) (std.fmt.bufPrint(&lb, "\nLast tick: {s}{s}{s}", .{ signalWord(l.last_signal), if (l.last_note.len > 0) " - " else "", clip(l.last_note, 200) }) catch "") else "";
+    var hb: [48]u8 = undefined;
+    var vb: [420]u8 = undefined;
+    const watching: []const u8 = if (l.watch.len == 0)
+        ""
+    else if (l.watch_base == 0)
+        (std.fmt.bufPrint(&vb, "\nWatching {s}: the app looks at it itself before each tick.", .{clip(l.watch, 200)}) catch "")
+    else
+        (std.fmt.bufPrint(&vb, "\nWatching {s}: {d} checks found no change since the last tick; the model looks again in {s} at the latest.", .{ clip(l.watch, 200), l.watch_checks, fmtDuration(&hb, @max(0, l.watch_full - now)) }) catch "");
     var wb: [160]u8 = undefined;
     const when: []const u8 = if (l.status != .active)
         ""
@@ -718,8 +950,8 @@ pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
         .done => "This loop is over. A new /loop <prompt> starts another.",
         else => "/loop resume continues it, /loop every 10m (or every auto) retunes it.",
     };
-    return std.fmt.bufPrint(buf, "Loop ({s}, {s}): {s}\nTick {d}{s}, {d} quiet in a row.{s}{s}{s}\n{s}", .{
-        statusWord(l.status), pace, clip(l.prompt, 400), l.runs, cap, l.quiet, until, last, when, help,
+    return std.fmt.bufPrint(buf, "Loop ({s}, {s}): {s}\nTick {d}{s}, {d} quiet in a row.{s}{s}{s}{s}\n{s}", .{
+        statusWord(l.status), pace, clip(l.prompt, 400), l.runs, cap, l.quiet, until, watching, last, when, help,
     }) catch "loop status unavailable";
 }
 
@@ -733,8 +965,10 @@ pub fn startText(buf: []u8, l: Loop) []const u8 {
     const pace: []const u8 = if (l.every_s > 0) (std.fmt.bufPrint(&pb, "about every {s}", .{fmtDuration(&eb, l.every_s)}) catch "") else "at a pace that follows what it finds";
     const cap: []const u8 = if (l.max_runs > 0) (std.fmt.bufPrint(&mb, ", at most {d} ticks", .{l.max_runs}) catch "") else "";
     const until: []const u8 = if (l.until.len > 0) (std.fmt.bufPrint(&ub, " It ends when: {s}.", .{clip(l.until, 400)}) catch "") else "";
-    return std.fmt.bufPrint(buf, "Loop set: \"{s}\" runs in this conversation {s}{s}, for up to {s}.{s} The first tick starts within a few seconds. It keeps running while the server runs, with this window open or closed. /loop shows its status and /loop stop ends it.", .{
-        clip(l.prompt, 400), pace, cap, fmtDuration(&xb, l.expires - l.created), until,
+    var vb: [420]u8 = undefined;
+    const watching: []const u8 = if (l.watch.len > 0) (std.fmt.bufPrint(&vb, " Before each tick the app looks at {s} itself and sends the tick only when it looks different, and once a day whatever it sees.", .{clip(l.watch, 200)}) catch "") else "";
+    return std.fmt.bufPrint(buf, "Loop set: \"{s}\" runs in this conversation {s}{s}, for up to {s}.{s}{s} The first tick starts within a few seconds. It keeps running while the server runs, with this window open or closed. /loop shows its status and /loop stop ends it.", .{
+        clip(l.prompt, 400), pace, cap, fmtDuration(&xb, l.expires - l.created), until, watching,
     }) catch "Loop set.";
 }
 

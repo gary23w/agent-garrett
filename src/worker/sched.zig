@@ -33,6 +33,8 @@ const http = @import("../gateway/http.zig");
 const chat_engine = @import("chat/engine.zig");
 const cpaths = @import("chat/paths.zig"); // conv → build-tree mapping: a run builds in _sched/{task}/runs/{stamp}
 const loop_mod = @import("chat/loop.zig"); // loop mode: the /loop grammar, pace and stop rules this thread drives
+const watch = @import("watch.zig"); // a watched loop's own look at its target, with no model
+const vthread = @import("../threads.zig"); // every thread: small Windows stack commit + a name
 const chat_service = @import("chat/service.zig"); // a role's provider when the task names none: the host's default, and its key
 const garrett_model = @import("../config/garrett_model.zig"); // the Agent Garrett app runs every scheduled turn on its models
 const cf_oauth = @import("../config/cf_oauth.zig"); // a task owner's Cloudflare login covers their scheduled runs too
@@ -1240,6 +1242,7 @@ pub fn loopCommand(app: *App, uid: u64, conv: []const u8, cmd: loop_mod.Cmd, pro
     switch (cmd) {
         .none => return "",
         .start => |s| {
+            if (s.watch.len > 0 and watch.kindOf(s.watch) == null) return loop_mod.WATCH_BAD;
             var l = loop_mod.begin(seg, s, now);
             l.fast = prov.fast;
             l.garrett = prov.garrett;
@@ -1408,8 +1411,189 @@ fn tickLoops(app: *App, arena: std.mem.Allocator, uid: u64, now: i64) void {
             }
             if (l.next_due <= now) due = l;
         }
-        if (due) |l| _ = launchLoopTick(app, arena, uid, l, dir_path, now);
+        // A watched loop looks at its target itself first, off this thread, and sends the tick only when it must.
+        if (due) |l| {
+            if (l.watch.len > 0 and l.drive == 0) startWatchCheck(app, uid, l.conv) else _ = launchLoopTick(app, arena, uid, l, dir_path, now);
+        }
     }
+}
+
+// ---- the watched loop's own look ----------------------------------------------------------------------------
+
+/// The watch checks running now, by conversation. A look can take seconds (an address that answers slowly), the
+/// scheduler passes every few seconds, and a loop stays due until its look is folded: this is what keeps one look
+/// from being started twice. In memory only: a look dies with the process, and its loop is simply still due.
+const WATCH_LIVE_MAX = 16;
+var watch_live_mtx: std.Io.Mutex = .init;
+var watch_live: [WATCH_LIVE_MAX]u64 = [_]u64{0} ** WATCH_LIVE_MAX;
+
+fn watchKey(uid: u64, conv: []const u8) u64 {
+    const h = std.hash.Wyhash.hash(uid, conv);
+    return if (h == 0) 1 else h;
+}
+
+/// Take the slot for one look. false = this conversation's look is already running, or as many as may run at once
+/// are: the loop stays due and the next pass asks again.
+fn watchClaim(io: std.Io, key: u64) bool {
+    watch_live_mtx.lockUncancelable(io);
+    defer watch_live_mtx.unlock(io);
+    var free: ?usize = null;
+    for (watch_live, 0..) |k, i| {
+        if (k == key) return false;
+        if (k == 0 and free == null) free = i;
+    }
+    const i = free orelse return false;
+    watch_live[i] = key;
+    return true;
+}
+
+fn watchRelease(io: std.Io, key: u64) void {
+    watch_live_mtx.lockUncancelable(io);
+    defer watch_live_mtx.unlock(io);
+    for (&watch_live) |*k| if (k.* == key) {
+        k.* = 0;
+    };
+}
+
+const WatchArgs = struct { app: *App, uid: u64, key: u64, conv_len: usize, conv: [160]u8 };
+
+fn startWatchCheck(app: *App, uid: u64, conv: []const u8) void {
+    if (conv.len == 0 or conv.len > 160) return;
+    const key = watchKey(uid, conv);
+    if (!watchClaim(app.io, key)) return;
+    const args = app.gpa.create(WatchArgs) catch {
+        watchRelease(app.io, key);
+        return;
+    };
+    args.* = .{ .app = app, .uid = uid, .key = key, .conv_len = conv.len, .conv = undefined };
+    @memcpy(args.conv[0..conv.len], conv);
+    if (vthread.spawn("loop-watch", watchThread, .{args})) |th| {
+        th.detach();
+    } else |_| {
+        watchThread(args); // no thread to be had: look here, late, sooner than not at all
+    }
+}
+
+fn watchThread(args: *WatchArgs) void {
+    const app = args.app;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const conv = args.conv[0..args.conv_len];
+    if (watchLook(app, arena, args.uid, conv)) |l| {
+        const dir_path = std.fmt.allocPrint(arena, "{s}/u{d}/_loops", .{ app.data, args.uid }) catch "";
+        if (dir_path.len > 0) _ = launchLoopTick(app, arena, args.uid, l, dir_path, nowSecs(app.io));
+    }
+    watchRelease(app.io, args.key);
+    app.gpa.destroy(args);
+}
+
+/// A loop the scheduler may look at now: active, no tick out, a watch set, and due.
+fn watchDue(l: loop_mod.Loop, now: i64) bool {
+    return l.status == .active and !l.awaiting and l.drive == 0 and l.watch.len > 0 and l.next_due <= now and !(l.expires > 0 and now >= l.expires);
+}
+
+/// One look by the app at a watched loop's target, and what the look decides (loop.watchNext). Returns the loop
+/// when its tick must go to the model now; null when there is nothing to send, with the next check scheduled.
+/// The look itself runs OUTSIDE the lock (it can take seconds), so the loop is read again after it: a loop that
+/// was stopped, retuned to another target or sent meanwhile makes the look void.
+fn watchLook(app: *App, arena: std.mem.Allocator, uid: u64, conv: []const u8) ?loop_mod.Loop {
+    const dir_path = std.fmt.allocPrint(arena, "{s}/u{d}/_loops", .{ app.data, uid }) catch return null;
+    const target = blk: {
+        sched_mtx.lockUncancelable(app.io);
+        defer sched_mtx.unlock(app.io);
+        const l = loop_mod.load(arena, app.io, dir_path, conv) orelse return null;
+        if (!watchDue(l, nowSecs(app.io))) return null;
+        break :blk l.watch;
+    };
+    const seen = watch.observe(app.gpa, app.io, target);
+    const now = nowSecs(app.io);
+    sched_mtx.lockUncancelable(app.io);
+    defer sched_mtx.unlock(app.io);
+    var l = loop_mod.load(arena, app.io, dir_path, conv) orelse return null;
+    if (!watchDue(l, now) or !std.mem.eql(u8, l.watch, target)) return null;
+    if (chat_engine.isTurnLive(app.io, conv)) return null; // the user's own turn is running: look again next pass
+    const send = loop_mod.watchNext(&l, seen, now);
+    if (!send) loop_mod.foldWatchQuiet(&l, now);
+    _ = loop_mod.save(app.gpa, app.io, dir_path, l);
+    return if (send) l else null;
+}
+
+test "a watched loop looks at its file itself: the first look and a change go to the model, an unchanged file does not" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ta = try http.testApp(gpa, io, "zig-watch-loop-tmp");
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid: u64 = 920_004;
+    const cwd = std.Io.Dir.cwd();
+    const scratch = "zig-watch-loop-files";
+    cwd.deleteTree(io, scratch) catch {};
+    defer cwd.deleteTree(io, scratch) catch {};
+    _ = cwd.createDirPathStatus(io, scratch, .default_dir) catch {};
+    const file = scratch ++ "/build.log";
+    try cwd.writeFile(io, .{ .sub_path = file, .data = "build 41 passed" });
+    const loops_dir = try std.fmt.allocPrint(a, "{s}/u{d}/_loops", .{ ta.app.data, uid });
+    const now = nowSecs(io);
+
+    // a target the app cannot look at is refused when the loop is set
+    var rb: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(loop_mod.WATCH_BAD, loopCommand(&ta.app, uid, "conv-bad", .{ .start = .{ .prompt = "watch it", .watch = "build.log" } }, .{}, &rb));
+    try std.testing.expect(loop_mod.load(a, io, loops_dir, "conv-bad") == null);
+
+    try std.testing.expect(std.mem.startsWith(u8, loopCommand(&ta.app, uid, "conv-w", .{ .start = .{ .prompt = "tell me when the build log changes", .every_s = 300, .watch = file } }, .{}, &rb), "Loop set:"));
+    // the first look goes to the model
+    const first = watchLook(&ta.app, a, uid, "conv-w").?;
+    try std.testing.expectEqual(loop_mod.WatchWhy.first, first.watch_why);
+    try std.testing.expect(first.watch_seen != 0);
+    // its tick is answered (the scheduler's fold), and the loop is due again
+    {
+        var l = loop_mod.load(a, io, loops_dir, "conv-w").?;
+        l.awaiting = true;
+        l.runs = 1;
+        l.last_fire = now;
+        _ = loop_mod.fold(&l, .{ .answered = true, .signal = .quiet }, now);
+        l.next_due = now;
+        try std.testing.expect(loop_mod.save(gpa, io, loops_dir, l));
+    }
+    // unchanged: nothing is sent, the check is counted, no run is spent, and the next check is an interval on
+    try std.testing.expect(watchLook(&ta.app, a, uid, "conv-w") == null);
+    const quiet = loop_mod.load(a, io, loops_dir, "conv-w").?;
+    try std.testing.expectEqual(@as(u32, 1), quiet.watch_checks);
+    try std.testing.expectEqual(@as(u32, 1), quiet.runs);
+    try std.testing.expect(!quiet.awaiting and quiet.next_due >= now + 300);
+    // not due: no look at all
+    try std.testing.expect(watchLook(&ta.app, a, uid, "conv-w") == null);
+    try std.testing.expectEqual(@as(u32, 1), loop_mod.load(a, io, loops_dir, "conv-w").?.watch_checks);
+    // the file changes: the next due check sends the tick, and says why
+    try cwd.writeFile(io, .{ .sub_path = file, .data = "build 42 FAILED" });
+    {
+        var l = loop_mod.load(a, io, loops_dir, "conv-w").?;
+        l.next_due = now;
+        try std.testing.expect(loop_mod.save(gpa, io, loops_dir, l));
+    }
+    const changed = watchLook(&ta.app, a, uid, "conv-w").?;
+    try std.testing.expectEqual(loop_mod.WatchWhy.changed, changed.watch_why);
+    try std.testing.expect(changed.watch_seen != changed.watch_base);
+    // a stopped loop is never looked at
+    {
+        var l = loop_mod.load(a, io, loops_dir, "conv-w").?;
+        l.status = .stopped;
+        try std.testing.expect(loop_mod.save(gpa, io, loops_dir, l));
+    }
+    try std.testing.expect(watchLook(&ta.app, a, uid, "conv-w") == null);
+
+    // one look per conversation at a time, and the slot comes back
+    const key = watchKey(uid, "conv-w");
+    try std.testing.expect(watchClaim(io, key));
+    try std.testing.expect(!watchClaim(io, key));
+    watchRelease(io, key);
+    try std.testing.expect(watchClaim(io, key));
+    watchRelease(io, key);
 }
 
 // ---- REST handlers (registered in main.zig beside the chat routes) ------------------------------------------
