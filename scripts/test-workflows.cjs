@@ -841,7 +841,11 @@ test('CLI schedules a future run, lists the entire ID, and removes it from the s
     const saved = (await tasks(page)).find(task => task.id === id);
     assert.equal(saved.kind, flags[0]);
     if (saved.kind === 'every') assert.equal(saved.every_min, 10080);
-    else assert.equal(saved.next_due, Math.floor(date.getTime() / 60000) * 60);
+    else {
+      // A daily task keeps the minute it was given and takes a second of its own inside it; a one-shot starts at :00.
+      const late = saved.next_due - Math.floor(date.getTime() / 60000) * 60;
+      assert.ok(saved.kind === 'daily' ? late >= 0 && late < 60 : late === 0, saved.kind + ' ' + late);
+    }
     await cli('sched', 'rm', id);
     assert.ok(!(await tasks(page)).some(task => task.id === id));
   }
@@ -2280,7 +2284,10 @@ test('a scheduled run carries the hosted security tools of the signed-in account
     assert.ok(run.ok(), await run.text());
     const { conv } = await run.json();
     // The run writes its note for the next run after it records the outcome, so wait for the turn itself to end.
-    for (let i = 0; (await (await desktop.request.get(api + 'chat/convs/' + conv)).json()).live; i++) {
+    // Until the run has made its conversation the answer is a 404, which is not an end.
+    for (let i = 0; ; i++) {
+      const reply = await desktop.request.get(api + 'chat/convs/' + conv);
+      if (reply.ok() && !(await reply.json()).live) break;
       assert.ok(i < 300, 'The scheduled run did not finish.');
       await delay(100);
     }
