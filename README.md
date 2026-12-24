@@ -23,6 +23,8 @@ Website and accounts: <https://agent.garrettstimpson.ca>
   account are available in the same chat.
 - **Dashboard chats.** Enable **Import recent web chats on this computer** in account settings to save read-only copies. Open **Dashboard chats** in the sidebar to read them without switching your active chat. Start and reply to dashboard chats on the [dashboard](https://agent.garrettstimpson.ca/chat). Importing stops at sign-out or restart. Existing copies remain.
 - **Tasks.** Give a prompt a schedule and the app runs it for you.
+- **Blue team prompts.** [Copy and paste prompts](https://github.com/gary23w/agent-garrett/tree/main/prompts/blue-team)
+  for defending your own systems, from a live attack to a phishing inbox.
 - **Swarms.** Several agents working one goal together. Swarms need the Max plan, and only
   the owner of the computer can start them.
 - **Your account in Settings.** Plan, usage, purchased credits and account settings are read from your
