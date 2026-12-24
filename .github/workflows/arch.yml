@@ -22,7 +22,7 @@ jobs:
           cp packaging/dist/templates/arch/PKGBUILD /home/packager/
           runuser -u packager -- bash -c 'cd "$HOME" && makepkg --printsrcinfo > .SRCINFO && makepkg --noconfirm'
           pacman -U --noconfirm /home/packager/agent-garrett-bin-*.pkg.tar.zst
-          runuser -u packager -- python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.67
+          runuser -u packager -- python3 packaging/dist/smoke-managed.py /usr/bin/agent-garrett 1.1.68
           pacman -R --noconfirm agent-garrett-bin
           cp /home/packager/.SRCINFO arch-srcinfo.txt
       - uses: actions/upload-artifact@v4
