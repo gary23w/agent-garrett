@@ -6019,6 +6019,27 @@ fn storeCaptureOn(env_value: ?[]const u8) bool {
     return !(v.len == 0 or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off"));
 }
 
+/// HOW FAR A HELD NET MAY TRAIL THE WORK (store.zig, "THE NET MOVES IN JUMPS"): the bytes of rounds, beyond the newest
+/// two, that ride word for word behind the net before it is unfolded again. By default the net's own budget, so a
+/// request is never more than one net's room larger than it was. NL_NET_HOLD=0 or off unfolds the net for every
+/// request, as it was before the hold; NL_NET_HOLD=<n> holds n KB.
+fn netHoldBytes(env_value: ?[]const u8, net_budget: usize) usize {
+    const v = std.mem.trim(u8, env_value orelse return net_budget, " \r\n\t");
+    if (v.len == 0) return net_budget;
+    if (std.ascii.eqlIgnoreCase(v, "off")) return 0;
+    const kb = std.fmt.parseInt(usize, v, 10) catch return net_budget;
+    return kb *| 1024;
+}
+
+test "the net is held by default for as many bytes as its own budget; NL_NET_HOLD turns it off or sizes it" {
+    try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes(null, 32 * 1024));
+    try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes("", 32 * 1024));
+    try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes("yes", 32 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), netHoldBytes("0", 32 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), netHoldBytes(" OFF\r\n", 32 * 1024));
+    try std.testing.expectEqual(@as(usize, 16 * 1024), netHoldBytes("16", 32 * 1024));
+}
+
 test "the store and its net are the default; NL_CONTEXT=fold or capture off restores the fold-and-carry path" {
     try std.testing.expect(netContextOn(null));
     try std.testing.expect(netContextOn(""));
@@ -14961,10 +14982,13 @@ fn runInnerAgentic(
             // work stands, so the net does not need the whole budget to carry what matters (measured: filling it
             // all made every request half again larger and carried filler)
             const net_budget = @max(NET_MIN_BUDGET_BYTES, span_budget / 3);
+            // the net is unfolded in jumps: between them the request keeps the net it has and only adds rounds, so
+            // the provider reads all but the newest round at its re-read price (store.zig)
+            s.hold_bytes = netHoldBytes(ctx.environ.get("NL_NET_HOLD"), net_budget);
             const r = s.assemble(conv_buf.items, net_budget) catch break :blk conv_buf.items;
             req_owned = r;
-            var tb: [220]u8 = undefined;
-            emitKV(app, conv_dir, "trace", "text", std.fmt.bufPrint(&tb, "context: request unfolded from the store — {d} nodes, net {d} KB of {d} KB, newest rounds {d} KB, request {d} KB", .{ s.last_nodes, s.last_net_bytes / 1024, net_budget / 1024, live / 1024, r.len / 1024 }) catch "context: request unfolded from the store");
+            var tb: [260]u8 = undefined;
+            emitKV(app, conv_dir, "trace", "text", std.fmt.bufPrint(&tb, "context: request unfolded from the store — {d} nodes, net {d} KB of {d} KB{s}, newest rounds {d} KB, request {d} KB", .{ s.last_nodes, s.last_net_bytes / 1024, net_budget / 1024, if (s.last_held) " (held)" else "", live / 1024, r.len / 1024 }) catch "context: request unfolded from the store");
             // NL_FAMILY_NET: what the family section carried in this request, against its cap
             if (s.family) |f| {
                 const fp: *family.Pool = @ptrCast(@alignCast(f.ctx));
