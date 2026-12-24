@@ -43,6 +43,7 @@ const cplan = @import("plan.zig");
 const clef = @import("clef.zig"); // clef mode: yes/no decisions answered as probabilities by Cloudflare's Clef (opt-in, NL_CLEF)
 const goal_mod = @import("goal.zig"); // goal mode: the auto-loop with a stored goal, an iteration log and a measure
 const loop_mod = @import("loop.zig"); // loop mode: /loop re-sends one prompt into this conversation on a pace
+const commands = @import("chat_commands"); // a MODULE (commands.zig): the table behind /help and the desk's command list
 const cync = @import("sync.zig");
 const toolperf = @import("toolperf.zig"); // per-machine tool latency/reliability learning (dynamic, emergent)
 const deploy_service = @import("../deploy/service.zig");
@@ -2050,6 +2051,151 @@ test "the drive picker is shown the request's requirements, not only its opening
     try std.testing.expect(long.len < PICKER_GOAL_BYTES + 200);
 }
 
+/// What introduces the engine's record of calls the picker's slice leaves out (pickerRecord).
+const PICKER_RECORD_HEAD = "TOOL RECORD, kept by the engine. These calls already ran for this request, before the part of the conversation that follows, and their results went to the assistant. They are left out below only for length: ";
+/// How much of that record names the calls one by one, newest kept. The counts always ride.
+const PICKER_RECORD_BYTES: usize = 3 * 1024;
+
+/// THE CALLS THIS TURN RAN THAT THE PICKER IS NOT SHOWN, or null when its slice shows them all. gpa-owned.
+///
+/// The picker reads LOOP_CTX_BYTES of the conversation and may not start inside a round's results (msgTail), so a
+/// round that read thirty files leaves it the final answer and nothing else, under a question that says an answer
+/// with no tool result above it is not work. It then sends the turn back to the first file. Observed live
+/// (2026-12-24): thirty reports read in one round, the right total given, and the turn went on to read them again
+/// one by one. Replayed on that model, a finished job was reopened 11 times in 24 without this record and never in
+/// 48 with it; unfinished work was still named every time.
+///
+/// `turn_span` is what this turn added to the conversation and `shown` the length of the slice at its end. The
+/// counts come from the turn's own tally, which outlives a fold of the span.
+fn pickerRecord(gpa: std.mem.Allocator, turn_span: []const u8, shown: usize, perf: *const toolperf.Acc) ?[]u8 {
+    const hidden = turn_span[0..turn_span.len -| shown];
+    var ran: usize = 0;
+    for (perf.slice()) |r| ran += r.calls;
+    if (ran <= std.mem.count(u8, turn_span[hidden.len..], "{\"role\":\"tool\"")) return null;
+    const counts = toolperf.ledger(perf, gpa) orelse return null;
+    defer gpa.free(counts);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    out.appendSlice(gpa, PICKER_RECORD_HEAD) catch return null;
+    out.appendSlice(gpa, counts) catch return null;
+    named: {
+        var g = dag.Graph.fromSpan(gpa, hidden) catch break :named;
+        defer g.deinit();
+        // the newest that fit, then in the order they ran
+        var from = g.nodes.items.len;
+        var bytes: usize = 0;
+        var left_out: usize = 0;
+        var i = g.nodes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = &g.nodes.items[i];
+            if (n.kind != .result or n.refused or n.name.len == 0) continue;
+            bytes += n.name.len + n.args.len + 3;
+            if (left_out > 0 or bytes > PICKER_RECORD_BYTES) left_out += 1 else from = i;
+        }
+        if (from == g.nodes.items.len) break :named;
+        out.appendSlice(gpa, "\nIn order: ") catch return null;
+        if (left_out > 0) out.print(gpa, "({d} earlier); ", .{left_out}) catch return null;
+        var first = true;
+        for (g.nodes.items[from..]) |*n| {
+            if (n.kind != .result or n.refused or n.name.len == 0) continue;
+            if (!first) out.appendSlice(gpa, "; ") catch return null;
+            first = false;
+            out.appendSlice(gpa, n.name) catch return null;
+            out.append(gpa, ' ') catch return null;
+            out.appendSlice(gpa, n.args) catch return null;
+        }
+    }
+    return out.toOwnedSlice(gpa) catch null;
+}
+
+/// What the drive picker is shown before its question: the goal, the record of calls its slice leaves out, and the
+/// newest part of the conversation. `turn_from` is where this turn's own work starts in `conv_items`.
+fn pickerContext(gpa: std.mem.Allocator, goal: []const u8, conv_items: []const u8, turn_from: usize, perf: *const toolperf.Acc, out: *std.ArrayListUnmanaged(u8)) !void {
+    const goal_line = try pickerGoalLine(gpa, goal);
+    defer gpa.free(goal_line);
+    try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
+    try http.jstr(gpa, out, goal_line);
+    try out.appendSlice(gpa, "},");
+    const tail = msgTail(conv_items, LOOP_CTX_BYTES);
+    if (pickerRecord(gpa, conv_items[@min(turn_from, conv_items.len)..], tail.len, perf)) |record| {
+        defer gpa.free(record);
+        try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
+        try http.jstr(gpa, out, record);
+        try out.appendSlice(gpa, "},");
+    }
+    try out.appendSlice(gpa, tail);
+}
+
+test "the drive picker is told which calls ran when its slice cannot show them" {
+    const gpa = std.testing.allocator;
+    const goal = "Read report-01.txt to report-30.txt and add up the units. Reply with the total only.";
+    var conv: std.ArrayListUnmanaged(u8) = .empty;
+    defer conv.deinit(gpa);
+    try conv.print(gpa, "{{\"role\":\"system\",\"content\":\"the app\"}},{{\"role\":\"user\",\"content\":\"{s}\"}}", .{goal});
+    const turn_from = conv.items.len;
+    var perf: toolperf.Acc = .{};
+    // thirty reads in one round, as the live turn made them
+    try conv.appendSlice(gpa, ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
+    for (1..31) |i| try conv.print(gpa, "{s}{{\"id\":\"c{d}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"C:/work/report-{d:0>2}.txt\\\"}}\"}}}}", .{ if (i > 1) "," else "", i, i });
+    try conv.appendSlice(gpa, "]}");
+    for (1..31) |i| {
+        try conv.print(gpa, ",{{\"role\":\"tool\",\"tool_call_id\":\"c{d}\",\"content\":\"WEEKLY SITE REPORT {d}. {s}\"}}", .{ i, i, "The belt ran without a stop. " ** 28 });
+        perf.record("read_file", true, true, 10);
+    }
+    try conv.appendSlice(gpa, ",{\"role\":\"assistant\",\"content\":\"109885\"}");
+
+    var ctx: std.ArrayListUnmanaged(u8) = .empty;
+    defer ctx.deinit(gpa);
+    try ctx.append(gpa, '[');
+    try pickerContext(gpa, goal, conv.items, turn_from, &perf, &ctx);
+    try ctx.append(gpa, ']');
+    const Msg = struct { role: []const u8, content: []const u8 = "" };
+    const seen = try std.json.parseFromSlice([]Msg, gpa, ctx.items, .{ .ignore_unknown_fields = true });
+    defer seen.deinit();
+    // the slice holds the answer alone: without the record nothing says a file was read
+    try std.testing.expectEqual(@as(usize, 3), seen.value.len);
+    try std.testing.expectEqualStrings("109885", seen.value[2].content);
+    const record = seen.value[1].content;
+    try std.testing.expect(std.mem.startsWith(u8, record, PICKER_RECORD_HEAD ++ "read_file x30 ok\nIn order: read_file"));
+    try std.testing.expect(std.mem.indexOf(u8, record, "report-01.txt") != null and std.mem.indexOf(u8, record, "report-30.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, record, "belt ran") == null); // the calls, never what they returned
+
+    // a turn's work that was folded away is still counted, with no call left to name
+    const folded = pickerRecord(gpa, ",{\"role\":\"assistant\",\"content\":\"109885\"}", 40, &perf).?;
+    defer gpa.free(folded);
+    try std.testing.expectEqualStrings(PICKER_RECORD_HEAD ++ "read_file x30 ok", folded);
+}
+
+test "the picker's record is silent when every call is in view, and bounded when there are many" {
+    const gpa = std.testing.allocator;
+    var conv: std.ArrayListUnmanaged(u8) = .empty;
+    defer conv.deinit(gpa);
+    try conv.appendSlice(gpa, "{\"role\":\"user\",\"content\":\"look\"}");
+    const turn_from = conv.items.len;
+    var perf: toolperf.Acc = .{};
+    try std.testing.expect(pickerRecord(gpa, "", 0, &perf) == null); // no tool ran
+    const one = ",{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c{d}\",\"type\":\"function\",\"function\":{{\"name\":\"web_fetch\",\"arguments\":\"{{\\\"url\\\":\\\"https://example.invalid/{d}/{s}\\\"}}\"}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"c{d}\",\"content\":\"ok\"}}";
+    try conv.print(gpa, one, .{ 1, 1, "page", 1 });
+    perf.record("web_fetch", true, true, 10);
+    var ctx: std.ArrayListUnmanaged(u8) = .empty;
+    defer ctx.deinit(gpa);
+    try pickerContext(gpa, "look", conv.items, turn_from, &perf, &ctx);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.items, "TOOL RECORD") == null); // a short turn is asked as before
+    try std.testing.expect(std.mem.endsWith(u8, ctx.items, conv.items));
+
+    for (2..101) |i| {
+        try conv.print(gpa, one, .{ i, i, "a-longer-page-name-" ** 4, i });
+        perf.record("web_fetch", true, true, 10);
+    }
+    const record = pickerRecord(gpa, conv.items[turn_from..], 0, &perf).?;
+    defer gpa.free(record);
+    try std.testing.expect(record.len < PICKER_RECORD_HEAD.len + PICKER_RECORD_BYTES + 200);
+    try std.testing.expect(std.mem.indexOf(u8, record, "web_fetch x100 ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, record, " earlier); web_fetch ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, record, "example.invalid/100/") != null and std.mem.indexOf(u8, record, "example.invalid/2/") == null);
+}
+
 /// The cut turn's working log, as HEAD + TAIL, for the continuation state (see handoffSpan). Both ends, weighted
 /// to the tail, because compaction has already shaped this span: compactWorking folds the older part into one
 /// <= cctx.SUMMARY_INJECT_CAP progress note and keeps the newest WORKING_KEEP_TAIL_BYTES (32 KB) verbatim. A
@@ -3122,6 +3268,13 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             }
         },
     }
+    // `/help` (commands.zig): the list of commands, answered here without a model call in every client.
+    if (commands.isHelp(user_text_in)) {
+        appendMsg(app, conv_dir, "assistant", commands.HELP, "veil", nowSecs(app.io));
+        emitAssistant(app, conv_dir, commands.HELP);
+        finishTurn(app, conv_dir, usage_t0);
+        return;
+    }
     // LOOP MODE (loop.zig): `/loop ...` sets, tunes or reports this conversation's loop and is answered here
     // without a model call. The scheduler thread (sched.zig) sends the ticks, each one an ordinary turn.
     {
@@ -3141,7 +3294,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // A message the user typed cancels a pending auto-loop resume here: a resume landing later would post a
         // step the conversation has moved past. Anything the scheduler sent (a watch tick, the resume) does not.
         if (!loop_mod.fromScheduler(user_text_in) and sched.cancelResume(app, uid, conv))
-            emitKV(app, conv_dir, "status", "text", "a pending auto-loop resume was cancelled: this message takes the conversation from here");
+            emitKV(app, conv_dir, "status", "text", "a planned resume was cancelled: this message takes the conversation from here");
     }
     // The afk tier IS a forever goal now: with none stored, the conversation's first message becomes one, so the
     // run-until-stopped promise holds and afk gains the iteration log and the measurement.
@@ -4078,7 +4231,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // most valuable next improvement" treadmill is what afkNextStep replaced, and leaving it live at one
     // stuck-hive site is how it kept reappearing.
     const afk_stuck_msg = std.fmt.bufPrint(&stuck_buf, AFK_STUCK_TMPL, .{goal_clip}) catch "You repeated the last step — try a DIFFERENT approach; recall_hive / web_search the actual blocker first.";
-    if (armed and !goal_on) emitKV(app, conv_dir, "status", "text", if (afk) "auto-loop (afk): driving toward the goal" else "auto-loop: driving toward the goal");
+    if (armed and !goal_on) emitKV(app, conv_dir, "status", "text", if (afk) "running (afk): driving toward the goal" else "running: driving toward the goal");
     var steer_cursor = ctrl_cursor; // moving cursor over control.jsonl for stop + mid-turn steer messages
     // On every exit from here: how far the drains got. What lies past it — a steer posted after the last drain,
     // during the closing review or the summary fold — is settled by runTurnChain (takeUnreadSteers), not lost.
@@ -5032,6 +5185,15 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             }
         }
 
+        // A LOOP TICK ENDS ON ITS OWN SIGNAL LINE. The reply says what the tick found and when to look again, so no
+        // verdict is asked. A verdict here names the next tick's check as the next step: the turn runs it at once,
+        // finds nothing new seconds after its own work, and that second line, a QUIET with a long wait, is what the
+        // loop keeps.
+        if (!goal_on and replies.tool_passes > 0 and loop_mod.tickReported(user_text, answer)) {
+            emitKV(app, conv_dir, "status", "text", "this loop run is reported - done");
+            break :outer;
+        }
+
         // GOAL MODE - MEASURE the iteration that just settled, RECORD it, and stop when the goal's own rules say
         // so (goal.zig). A judge reads this iteration's real tool results; an iteration that ran no tool changed
         // nothing, so it is SAME without a model call.
@@ -5057,12 +5219,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
         // context; the picker needs the goal + the tail, and the verify/repeat/cast guards below still gate it.
         var lq: std.ArrayListUnmanaged(u8) = .empty;
         defer lq.deinit(gpa);
-        lq.appendSlice(gpa, "{\"role\":\"system\",\"content\":") catch break :outer;
-        const goal_line = pickerGoalLine(gpa, goal_text) catch break :outer;
-        defer gpa.free(goal_line);
-        http.jstr(gpa, &lq, goal_line) catch break :outer;
-        lq.appendSlice(gpa, "},") catch break :outer;
-        lq.appendSlice(gpa, msgTail(conv_buf.items, LOOP_CTX_BYTES)) catch break :outer;
+        pickerContext(gpa, goal_text, conv_buf.items, assembled_len, &tool_perf, &lq) catch break :outer;
         lq.appendSlice(gpa, ",{\"role\":\"user\",\"content\":") catch break :outer;
         // In goal mode the question carries the iteration log and asks for the best improvement NOT yet tried.
         var goal_qbuf: [6400]u8 = undefined;
@@ -7016,7 +7173,8 @@ fn stepWeave(gpa: std.mem.Allocator, ctx: *tools.ToolCtx, ledger: *const FileLed
 fn continuationShaped(text: []const u8) bool {
     const t = std.mem.trim(u8, text, " \r\n\t");
     if (t.len == 0) return true;
-    if (std.mem.startsWith(u8, t, "Auto-loop armed")) return true;
+    // the desk's own note when the switch is turned on; before 1.1.69 it began "Auto-loop armed"
+    if (std.mem.startsWith(u8, t, "Running: continue driving toward the goal") or std.mem.startsWith(u8, t, "Auto-loop armed")) return true;
     if (std.mem.startsWith(u8, t, loop_mod.RESUME_HEAD)) return true; // an auto-loop resuming after a wait or a budget stop
     if (t.len > 80) return false;
     var lb: [80]u8 = undefined;
@@ -12137,6 +12295,85 @@ fn loopCommandReply(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, fast
     return sched.loopCommand(app, uid, conv, cmd, prov, buf);
 }
 
+/// What a message posted into a RUNNING turn is: words for the model, a command answered on the spot, or a command
+/// that needs a turn of its own once this one is over (`stop_first` when it asks for this one to end).
+pub const MidTurn = enum { guidance, answered, later, stop_first };
+
+/// A COMMAND POSTED WHILE A TURN RUNS. A steer is folded into the turn as the user's words, so `/loop stop` typed
+/// during the loop's own run reached the model as chat text and the loop went on. The forms that need no model are
+/// answered here, as an engine note: never as an assistant row, which would be read as the run's own answer
+/// (loop.lastAnswer). A new loop needs the turn's provider and a goal is held in the running turn's memory, so
+/// those wait for it to end.
+pub fn midTurnCommand(app: *App, uid: u64, conv: []const u8, is_admin: bool, text: []const u8) MidTurn {
+    var pb: [2048]u8 = undefined;
+    var rb: [2200]u8 = undefined;
+    var nb: [2300]u8 = undefined;
+    const what = midTurnKind(text);
+    if (what != .answered) return what;
+    const reply: []const u8 = if (commands.isHelp(text)) commands.HELP else said: {
+        const cmd = loop_mod.parseCommand(text, &pb);
+        const r = loopCommandReply(app, uid, conv, .{}, false, is_admin, cmd, rb[0..1800]);
+        break :said if (cmd == .stop) (std.fmt.bufPrint(&nb, "{s}\nThe run in progress finishes first. Stop ends it now.", .{r}) catch r) else r;
+    };
+    engineNote(app, uid, conv, reply);
+    return .answered;
+}
+
+/// midTurnCommand's sorting, without doing anything. Pure.
+fn midTurnKind(text: []const u8) MidTurn {
+    var pb: [2048]u8 = undefined;
+    if (commands.isHelp(text)) return .answered;
+    switch (loop_mod.parseCommand(text, &pb)) {
+        .none => {},
+        .start => return .later,
+        else => return .answered,
+    }
+    return switch (goal_mod.parseCommand(text, &pb)) {
+        .none => .guidance,
+        .stop => .stop_first,
+        else => .later,
+    };
+}
+
+/// STOP, PRESSED DURING A LOOP'S OWN RUN, STOPS THE LOOP. It used to end the one run, and the loop sent the next one
+/// a minute later. Stop during any other reply leaves the loop alone. True when a loop was stopped.
+pub fn stopLoopOfThisRun(app: *App, uid: u64, conv: []const u8) bool {
+    if (!sched.stopRunningLoop(app, uid, conv)) return false;
+    engineNote(app, uid, conv, "The loop is stopped. /loop resume starts it again.");
+    return true;
+}
+
+/// One line in the engine's voice, saved in the conversation and shown to whoever is watching it.
+fn engineNote(app: *App, uid: u64, conv: []const u8, text: []const u8) void {
+    const conv_dir = std.fmt.allocPrint(app.gpa, "{s}/u{d}/_chat/convs/{s}", .{ app.data, uid, conv }) catch return;
+    defer app.gpa.free(conv_dir);
+    appendMsg(app, conv_dir, "system", text, "engine", nowSecs(app.io));
+    emitEngineNote(app, conv_dir, text);
+}
+
+test "commands: every listed command is one the engine answers" {
+    var buf: [2048]u8 = undefined;
+    var line: [128]u8 = undefined;
+    for (commands.all) |c| {
+        const args: []const u8 = if (c.args.len == 0) "" else if (std.mem.eql(u8, c.text, "/loop every")) " 10m" else if (std.mem.eql(u8, c.text, "/goal budget")) " 5" else " look at the build";
+        const typed = try std.fmt.bufPrint(&line, "{s}{s}", .{ c.text, args });
+        if (commands.isHelp(typed)) continue;
+        const l = loop_mod.parseCommand(typed, &buf);
+        const g = goal_mod.parseCommand(typed, &buf);
+        // a word the grammar does not know becomes a task or a goal of its own, so only the rows that ask for one may start one
+        const starts = std.mem.eql(u8, c.text, "/loop") or std.mem.eql(u8, c.text, "/loop 5m") or std.mem.eql(u8, c.text, "/goal");
+        try std.testing.expect((l != .none) != (g != .none));
+        try std.testing.expectEqual(starts, l == .start or g == .start);
+    }
+}
+
+test "commands: posted into a running turn, a command is not guidance for the model" {
+    for ([_][]const u8{ "/loop stop", " /loop\n", "/loop now", "/loop every 10m", "/help" }) |x| try std.testing.expectEqual(MidTurn.answered, midTurnKind(x));
+    for ([_][]const u8{ "/loop 5m check the deploy", "/goal make the tests pass", "/goal", "/goal budget 9" }) |x| try std.testing.expectEqual(MidTurn.later, midTurnKind(x));
+    try std.testing.expectEqual(MidTurn.stop_first, midTurnKind("/goal stop"));
+    for ([_][]const u8{ "stop the loop", "use the other file", "/loops", "/etc/hosts is the file" }) |x| try std.testing.expectEqual(MidTurn.guidance, midTurnKind(x));
+}
+
 /// The provider an unattended loop tick runs on: this turn's trio, with the Cloudflare login's token never written
 /// to disk (schedKeyToStore), and this turn's fast choice.
 fn loopProvider(app: *App, uid: u64, trio: ModelTrio, fast: bool, arena: std.mem.Allocator) sched.LoopProvider {
@@ -12169,19 +12406,19 @@ fn autoLoopHandoff(app: *App, uid: u64, conv: []const u8, conv_dir: []const u8, 
     var db: [48]u8 = undefined;
     switch (sched.loopHandoff(app, uid, conv, goal_text, step, secs, tier, why, chained, prov)) {
         .ok => |h| {
-            const note = std.fmt.bufPrint(&nb, "engine: the auto-loop {s} and resumes in this conversation in {s} with: {s} (handoff {d} of {d} in a row). /loop shows it; /loop stop or any message you send cancels it.", .{
+            const note = std.fmt.bufPrint(&nb, "engine: this run {s} and resumes in this conversation in {s} with: {s} (handoff {d} of {d} in a row). /loop shows it; /loop stop or any message you send cancels it.", .{
                 if (why == .wait) "is waiting" else "handed the rest of this work to a new turn, which starts with a fresh budget",
                 loop_mod.fmtDuration(&db, h.secs),
                 clipBytes(step, 300),
                 h.hops,
                 loop_mod.HOPS_MAX,
-            }) catch "engine: the auto-loop handed off and resumes in this conversation later. /loop shows it.";
+            }) catch "engine: this run handed off and resumes in this conversation later. /loop shows it.";
             appendMsg(app, conv_dir, "system", note, "engine", nowSecs(app.io));
             emitEngineNote(app, conv_dir, note);
             return true;
         },
         .refused => |r| {
-            const note = std.fmt.bufPrint(&nb, "engine: the auto-loop could not hand off ({s}). Say continue to go on.", .{r}) catch "engine: the auto-loop could not hand off. Say continue to go on.";
+            const note = std.fmt.bufPrint(&nb, "engine: this run could not hand off ({s}). Say continue to go on.", .{r}) catch "engine: this run could not hand off. Say continue to go on.";
             appendMsg(app, conv_dir, "system", note, "engine", nowSecs(app.io));
             emitEngineNote(app, conv_dir, note);
             return false;
@@ -18773,6 +19010,7 @@ test "continuation-shaped turns: resume phrasings match, real instructions do no
     try std.testing.expect(continuationShaped("finish your task"));
     try std.testing.expect(continuationShaped(""));
     // the desk's auto-loop arm note is longer than the 80-byte gate — matched by its prefix
+    try std.testing.expect(continuationShaped("Running: continue driving toward the goal — pick up the plan (or the last goal) where it left off."));
     try std.testing.expect(continuationShaped("Auto-loop armed: continue driving toward the goal — pick up the plan (or the last goal) where it left off."));
     try std.testing.expect(continuationShaped(loop_mod.RESUME_HEAD ++ " re-run the CI check and read its result, then carry on toward the goal with everything else this long message says"));
     try std.testing.expect(!continuationShaped("add a login page with NextAuth and bcrypt"));

@@ -1387,6 +1387,22 @@ pub fn loopHandoff(app: *App, uid: u64, conv: []const u8, goal: []const u8, step
     return .{ .ok = .{ .secs = l.every_s, .hops = l.hops } };
 }
 
+/// Stop was pressed while `conv`'s own loop run was in flight: the loop ends with it. False when no loop is active
+/// there, or when the running turn is not the loop's.
+pub fn stopRunningLoop(app: *App, uid: u64, conv: []const u8) bool {
+    const seg = safeSeg(conv);
+    if (seg.len == 0) return false;
+    var arena_state = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = std.fmt.allocPrint(arena, "{s}/u{d}/_loops", .{ app.data, uid }) catch return false;
+    sched_mtx.lockUncancelable(app.io);
+    defer sched_mtx.unlock(app.io);
+    var l = loop_mod.load(arena, app.io, dir, seg) orelse return false;
+    if (!loop_mod.stopRun(&l)) return false;
+    return loop_mod.save(app.gpa, app.io, dir, l);
+}
+
 /// A message the user typed ends a pending auto-loop resume in that conversation: they have taken the
 /// conversation somewhere, and a resume landing later would post a stale step into it. A /loop watch is theirs
 /// and stays. Returns true when a resume was cancelled.
@@ -1445,7 +1461,10 @@ fn tickLoops(app: *App, arena: std.mem.Allocator, uid: u64, now: i64) void {
                 } else if (l.busy and !rep.answered) {
                     const wait = busyRetryDue(now, l.busy_told_s, @as(i64, l.busy_waits) + 1, spreadSecs(conv)) - now;
                     _ = loop_mod.foldBusy(&l, wait, now);
-                } else _ = loop_mod.fold(&l, rep, now);
+                } else {
+                    l.trail = loop_mod.trailAdd(arena, l.trail, rep);
+                    _ = loop_mod.fold(&l, rep, now);
+                }
                 _ = loop_mod.save(app.gpa, app.io, dir_path, l); // `note` is copied into the file here, before it leaves scope
                 continue; // a tick that is due now goes out on the next pass
             }

@@ -65,6 +65,11 @@ pub fn build(b: *std.Build) void {
     modelcfg.addAnonymousImport("models.yaml", .{ .root_source_file = b.path("scripts/models.yaml") });
 
     const dashboard_chat = b.createModule(.{ .root_source_file = b.path("src/dashboard_chat.zig") });
+    const chat_commands = b.createModule(.{
+        .root_source_file = b.path("src/worker/chat/commands.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const host_clock = b.createModule(.{
         .root_source_file = b.path("src/host_clock.zig"),
         .target = target,
@@ -95,6 +100,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("models.json", .{ .root_source_file = b.path("web/public/models.json") });
     exe.root_module.addImport("host_clock", host_clock);
     exe.root_module.addImport("dashboard_chat", dashboard_chat);
+    exe.root_module.addImport("chat_commands", chat_commands);
     exe.root_module.addImport("modelcfg", modelcfg);
     // The Windows FILE icon (Explorer, shortcuts, pinned taskbar entries). setWindowIcon only dresses a
     // running window, so without this resource the shipped veil.exe sat on disk wearing the generic
@@ -137,6 +143,7 @@ pub fn build(b: *std.Build) void {
         desk_mod.addImport("raylib", raylib.module("raylib"));
         desk_mod.addImport("host_clock", host_clock);
         desk_mod.addImport("dashboard_chat", dashboard_chat);
+        desk_mod.addImport("chat_commands", chat_commands);
         desk_mod.addImport("modelcfg", modelcfg);
         addDeskAssets(b, desk_mod);
 
@@ -192,6 +199,7 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addImport("httpz", httpz.module("httpz"));
     tests.root_module.addImport("host_clock", host_clock);
     tests.root_module.addImport("dashboard_chat", dashboard_chat);
+    tests.root_module.addImport("chat_commands", chat_commands);
     tests.root_module.addImport("modelcfg", modelcfg); // the catalog module carries its own models.yaml embed
     // The SAME web assets the exe embeds (above). Without these the test module cannot even name
     // ASSET_HTML/ASSET_JS — `@embedFile("index.html")` fails to resolve — so no test could assert
@@ -224,6 +232,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(modelcfg_tests).step);
     const clock_tests = b.addTest(.{ .root_module = host_clock });
     test_step.dependOn(&b.addRunArtifact(clock_tests).step);
+    const command_tests = b.addTest(.{ .root_module = chat_commands });
+    test_step.dependOn(&b.addRunArtifact(command_tests).step);
 
     // Cross builds must link the test binaries without trying to execute foreign code.
     // In particular, a linker failure must reach the caller as a nonzero exit.
@@ -231,6 +241,7 @@ pub fn build(b: *std.Build) void {
     compile_tests.dependOn(&tests.step);
     compile_tests.dependOn(&modelcfg_tests.step);
     compile_tests.dependOn(&clock_tests.step);
+    compile_tests.dependOn(&command_tests.step);
 }
 
 /// The site's fonts and its 3D rain, embedded so the web app looks the same with no network. web_brand_assets is

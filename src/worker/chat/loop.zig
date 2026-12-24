@@ -11,10 +11,15 @@
 //!                        `/loop` (status), `/loop stop`, `/loop resume`, `/loop now`, `/loop every 10m`,
 //!                        `/loop every auto`
 //!
+//! A loop is a watch or it is work, and the prompt says which. `/loop 5m check the deploy` looks and reports. `/loop
+//! find new advisories and write them up` works: a tick that finds nothing new where it looked takes the next piece
+//! of the same task instead (WORK_CLAUSE), so the loop keeps finding things to do until it is stopped.
+//!
 //! One tick is fire -> answer -> fold. FIRE posts the prompt with an engine-authored LOOP CONTEXT (tick number,
-//! what the previous tick found, the stop condition). The ANSWER ends with one line the model writes:
+//! what the earlier ticks found or did, the stop condition). The ANSWER ends with one line the model writes:
 //! `LOOP: CHANGED | QUIET | DONE - <what it found> | next: <N>m`. FOLD reads that line from the transcript and
-//! decides what happens next: DONE ends the loop, QUIET and CHANGED feed the pace (nextDelay), a tick that
+//! decides what happens next: DONE ends a loop that was given an end (endsItself), QUIET and CHANGED feed the pace
+//! (nextDelay), a tick that
 //! produced no answer counts as a failure and three in a row pause the loop. A loop also ends on its run cap
 //! (`--max`) and on its lifetime (`--for`, seven days unless said otherwise). Ticks never overlap: the next one
 //! is not due until the last one was folded, and a conversation with a live turn is left alone.
@@ -54,6 +59,18 @@ pub const RESUME_HEAD = "[loop resume]";
 pub const TICK_HEAD = "[loop ";
 /// Handoffs in a row one auto-loop chain may make before it stops and waits for the user.
 pub const HOPS_MAX: u32 = 8;
+/// How much of what earlier ticks did rides in a tick's message (trailAdd). The newest is kept.
+const TRAIL_BYTES: usize = 1200;
+/// WHAT A TICK DOES WHEN IT FINDS NOTHING NEW. The message used to be a watch's alone: do the check, and say in one
+/// line when nothing is new. On a request for work that ended the tick too early: a look at what was already done,
+/// QUIET, and a long wait. So the task's own words decide: a request to look and report is still answered by a quiet
+/// line, and a request for work goes on to the next piece of it.
+const WORK_CLAUSE = "Do this tick now with tools: a claim with no tool result behind it does not count. Report only what is NEW since the previous tick.\n" ++
+    "The user expects this loop to keep going until they stop it. Its task is one of two kinds:\n" ++
+    "- It asks you to look, watch or report. Look, and when nothing is new say so in one line. That is a complete tick.\n" ++
+    "- It asks for work (find, write, build, fix, improve, keep going). Do one new piece of that work in this tick. Checking that finished work is still there is not a piece of work. When everything asked for is finished, the next piece is whatever would make that result better or more complete for the user: a gap, a mistake, something unclear, a part it still lacks, another source or another angle.\n" ++
+    "When the words above name no task of their own, the task is what the user last asked for in this conversation.\n" ++
+    "Stay inside that task and the kinds of action the user has already asked for here. Anything beyond them is a suggestion in your reply, never a step. Do not redo finished work.\n";
 /// What the drive question adds when the auto-loop may hand off a wait.
 pub const WAIT_CLAUSE = " If the next step can only be taken after something OUTSIDE this conversation finishes or changes " ++
     "(a CI run, a deploy, a build on another machine, a reply), reply exactly `WAIT <minutes>m <the step to take then>` " ++
@@ -103,6 +120,7 @@ pub const Loop = struct {
     delay_s: i64 = 0, // the wait chosen after the last fold
     last_signal: Signal = .none,
     last_note: []const u8 = "",
+    trail: []const u8 = "", // what earlier ticks found or did, one a line, newest last (trailAdd)
     fast: bool = false,
     garrett: bool = false, // the starting turn had the user's Agent Garrett tools; each tick asks for them again
     // AUTO-LOOP RESUME (see handoff): 0 = a /loop watch; 1 or 2 = one tick that resumes the auto-loop at that
@@ -336,7 +354,7 @@ pub fn handoff(conv: []const u8, goal: []const u8, step: []const u8, secs: i64, 
     }
     const carry = if (chained) (if (prev) |p| (if (p.drive > 0) p else null) else null) else null;
     const hops: u32 = if (carry) |p| p.hops + 1 else 1;
-    if (hops > HOPS_MAX) return .{ .refused = "the auto-loop has handed off 8 times in a row" };
+    if (hops > HOPS_MAX) return .{ .refused = "it has handed off 8 times in a row" };
     const delay = std.math.clamp(secs, MIN_S, MAX_S);
     return .{ .ok = .{
         .conv = conv,
@@ -427,11 +445,17 @@ pub fn tickMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
         else
             out.appendSlice(gpa, "It repeats at a pace that follows what the ticks find.\n") catch break :build false;
         if (l.runs == 0)
-            out.appendSlice(gpa, "This is the first tick: what you find now is the baseline later ticks compare against.\n") catch break :build false
+            out.appendSlice(gpa, "This is the first tick. When the task is a look, what you find now is the baseline later ticks compare against. When it is work, what this conversation has already finished is where you start from: go on from it in this tick.\n") catch break :build false
         else if (l.fails > 0)
             out.print(gpa, "The previous {d} tick(s) ended without an answer. Check that the tools and inputs this needs still work before repeating the same steps.\n", .{l.fails}) catch break :build false
         else
             out.print(gpa, "Previous tick: {s}{s}{s}\n", .{ signalWord(l.last_signal), if (l.last_note.len > 0) " - " else "", clip(l.last_note, 200) }) catch break :build false;
+        // the same check again finds the same nothing: a work task is looked at from its reader's side instead
+        if (l.quiet > 0 and l.fails == 0)
+            out.appendSlice(gpa, "That tick found nothing to do. When the task is work, do not repeat its check: take one finished piece, read it the way the person it is for would, and fix or add the first thing they would miss.\n") catch break :build false;
+        // a long conversation is folded, so what the loop has already done is kept here as well
+        if (l.trail.len > 0 and !std.mem.eql(u8, l.trail, l.last_note))
+            out.print(gpa, "Earlier ticks already found or did, newest last:\n{s}\n", .{l.trail}) catch break :build false;
         // a watched loop: the app's own look, stated as the app's fact. The target is the user's own text.
         if (l.watch.len > 0) switch (l.watch_why) {
             .changed => out.print(gpa, "The app looked at {s} itself before sending this tick and it looks different from your last look. That is why this tick was sent.\n", .{clip(l.watch, 200)}) catch break :build false,
@@ -439,14 +463,15 @@ pub fn tickMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
             .blind => out.print(gpa, "The app could not look at {s} on its last {d} checks, so this tick was sent for you to look.\n", .{ clip(l.watch, 200), l.watch_blind }) catch break :build false,
             .first, .none => {},
         };
-        out.appendSlice(gpa, "Do the check now with tools: a claim with no tool result behind it is not a check. Report only what is NEW since the previous tick; when nothing is, say so in one line.\n") catch break :build false;
+        out.appendSlice(gpa, WORK_CLAUSE) catch break :build false;
         if (l.until.len > 0)
             out.print(gpa, "STOP CONDITION: {s}. Signal DONE only when a tool result in THIS tick shows it is met.\n", .{clip(l.until, 400)}) catch break :build false;
-        out.appendSlice(gpa, "End your reply with exactly one line:\nLOOP: CHANGED | QUIET | DONE - <a few words on what you found>\n" ++
-            "CHANGED = something differs from the previous tick. QUIET = nothing new. DONE = ") catch break :build false;
-        out.appendSlice(gpa, if (l.until.len > 0) "the stop condition is met" else "there is nothing left to watch and the loop should end") catch break :build false;
+        const ends = endsItself(l);
+        out.print(gpa, "End your reply with exactly one line:\nLOOP: CHANGED | QUIET{s} - <a few words on what you found or did>\n" ++
+            "CHANGED = something differs from the previous tick, or this tick did a piece of the work. QUIET = nothing new, and you looked for another piece of the task and found none.", .{if (ends) " | DONE" else ""}) catch break :build false;
+        out.appendSlice(gpa, if (l.until.len > 0) " DONE = the stop condition is met" else if (ends) " DONE = the end the task names was reached, shown by a tool result in this tick; a tick that found nothing is QUIET, never DONE" else " Finished work does not end this loop: only the user does") catch break :build false;
         // only a self-paced loop follows the model's wait (nextDelay), so only it is offered one
-        out.appendSlice(gpa, if (l.every_s > 0) "." else ". You may add ` | next: <N>m` to that line when you know how long until another look is worth taking.") catch break :build false;
+        out.appendSlice(gpa, if (l.every_s > 0) "." else ". You may add ` | next: <N>m` to that line when you know how long until another tick is worth taking: 1m when more of the work can be done now.") catch break :build false;
         break :build true;
     };
     if (!ok) {
@@ -454,6 +479,27 @@ pub fn tickMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
         return null;
     }
     return out.toOwnedSlice(gpa) catch null;
+}
+
+/// `trail` with this tick's note at its end, when the tick changed something: one line per tick, the oldest dropped
+/// once it passes TRAIL_BYTES. Quiet ticks and unanswered ones leave it as it was. Borrows `trail` when nothing is
+/// added, else arena-owned. Pure.
+pub fn trailAdd(arena: std.mem.Allocator, trail: []const u8, rep: Report) []const u8 {
+    if (!rep.answered or rep.signal != .changed or rep.note.len == 0) return trail;
+    const last = if (std.mem.lastIndexOfScalar(u8, trail, '\n')) |nl| trail[nl + 1 ..] else trail;
+    if (std.mem.eql(u8, last, rep.note)) return trail; // the same words again say nothing new
+    if (trail.len == 0) return arena.dupe(u8, rep.note) catch trail;
+    const all = std.mem.concat(arena, u8, &.{ trail, "\n", rep.note }) catch return trail;
+    var from: usize = 0;
+    while (all.len - from > TRAIL_BYTES) from = (std.mem.indexOfScalarPos(u8, all, from, '\n') orelse break) + 1;
+    return all[from..];
+}
+
+/// Whether `answer` closes the tick `message` asked for: it is a tick, and the reply carries the signal line. Pure.
+pub fn tickReported(message: []const u8, answer: []const u8) bool {
+    if (tickPrompt(message) == null) return false;
+    var note: [8]u8 = undefined;
+    return parseSignal(answer, &note).signal != .none;
 }
 
 /// The prompt inside a message tickMessage built: the user's own words, without the header and the LOOP CONTEXT.
@@ -483,6 +529,20 @@ fn resumeMessage(gpa: std.mem.Allocator, l: Loop) ?[]u8 {
     , .{ RESUME_HEAD, l.prompt, why, fmtDuration(&db, l.every_s), l.hops, HOPS_MAX, if (l.goal.len > 0) clip(l.goal, 600) else "(the goal stated earlier in this conversation)" }) catch null;
 }
 
+/// Whether this loop may end itself: `--until` gave it a stop condition, or its own words name one ("check the build
+/// until it is green"). Any other loop goes on until it is stopped, its run cap or its lifetime. Pure.
+pub fn endsItself(l: Loop) bool {
+    if (l.until.len > 0) return true;
+    var words = std.mem.tokenizeAny(u8, l.prompt, " \t\r\n,.;:!?()\"");
+    var stop = false;
+    while (words.next()) |w| {
+        if (std.ascii.eqlIgnoreCase(w, "until") or std.ascii.eqlIgnoreCase(w, "till")) return true;
+        if (stop) for ([_][]const u8{ "when", "once", "after", "if" }) |t| if (std.ascii.eqlIgnoreCase(w, t)) return true;
+        stop = std.ascii.eqlIgnoreCase(w, "stop") or std.ascii.eqlIgnoreCase(w, "end") or std.ascii.eqlIgnoreCase(w, "finish");
+    }
+    return false;
+}
+
 /// Read the signal line out of a tick's answer: the LAST `LOOP:` in the reply that names a signal. An answer with
 /// no readable line is `.none` - never DONE, so a confused reply can not end a loop. `note` receives the note
 /// text. Pure.
@@ -494,8 +554,8 @@ pub fn parseSignal(reply: []const u8, note: []u8) Report {
     while (indexOfIgnoreCase(reply, "LOOP:", from)) |i| : (from = i + 1) {
         const after = reply[i + "LOOP:".len ..];
         const ln = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, after, '\n')) |nl| after[0..nl] else after, " \r\t`*");
-        // the format line itself ("CHANGED | QUIET | DONE") echoed back names all three: that is no answer
-        if (indexOfIgnoreCase(ln, "| QUIET |", 0) != null) continue;
+        // the format line itself ("CHANGED | QUIET | DONE") echoed back names them all: that is no answer
+        if (indexOfIgnoreCase(ln, "| QUIET", 0) != null) continue;
         var wb: [16]u8 = undefined;
         var k: usize = 0;
         while (k < ln.len and k < wb.len and std.ascii.isAlphabetic(ln[k])) : (k += 1) wb[k] = std.ascii.toUpper(ln[k]);
@@ -522,7 +582,10 @@ pub fn parseSignal(reply: []const u8, note: []u8) Report {
 
 /// Fold one tick's report into the loop: counters, status, and when the next tick is due. `l.runs` already counts
 /// this tick (fire did that). String fields alias `rep`. Returns why the loop ended now, or null. Pure.
-pub fn fold(l: *Loop, rep: Report, now: i64) ?Status {
+pub fn fold(l: *Loop, answer: Report, now: i64) ?Status {
+    var rep = answer;
+    // a loop with no end of its own ends when the user stops it: "done" from the model is one quiet tick
+    if (rep.signal == .done and l.drive == 0 and !endsItself(l.*)) rep.signal = .quiet;
     l.awaiting = false;
     l.busy = false; // a mark that was not folded as busy never outlives its tick
     l.busy_told_s = 0;
@@ -960,6 +1023,7 @@ pub fn apply(l: *Loop, cmd: Cmd, now: i64) bool {
         .stop => {
             if (l.status != .active) return false; // a loop that already ended keeps the reason it ended
             l.status = .stopped;
+            l.awaiting = false; // a run still out is not waited for: `/loop resume` starts a fresh one at once
         },
         .go_on => {
             if (l.status == .done) return false;
@@ -986,6 +1050,11 @@ pub fn apply(l: *Loop, cmd: Cmd, now: i64) bool {
     return true;
 }
 
+/// Stop, pressed while this loop's own run was in flight: `/loop stop`. False when no run of this loop is out. Pure.
+pub fn stopRun(l: *Loop) bool {
+    return l.awaiting and apply(l, .stop, 0);
+}
+
 // ------------------------------------------------------------------------------------------ what the user reads
 
 fn signalWord(s: Signal) []const u8 {
@@ -1008,7 +1077,7 @@ fn statusWord(s: Status) []const u8 {
     };
 }
 
-pub const NO_LOOP = "No loop is set for this conversation. Start one with: /loop 5m <what to check>  (leave the interval out and the loop paces itself; --until <condition> ends it when that is true, --max N caps the ticks, --for 2h sets how long it lives, --watch <a full path, an http(s) address, port:N or proc:name> sends a tick only when that looks different)";
+pub const NO_LOOP = "No loop is set for this conversation. Start one with: /loop 5m <what to check or do>  (leave the interval out and the loop paces itself; --until <condition> ends it when that is true, --max N caps the ticks, --for 2h sets how long it lives, --watch <a full path, an http(s) address, port:N or proc:name> sends a tick only when that looks different)";
 /// What the user reads when --watch names something the app cannot look at.
 pub const WATCH_BAD = "Loop not set: --watch takes the full path of a file or folder, an http(s) address, port:<number> or proc:<name>.";
 /// What a scheduled run reads when its task's text tries to set a watch.
@@ -1023,7 +1092,7 @@ pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
     var ub: [460]u8 = undefined;
     var lb: [300]u8 = undefined;
     var pb: [96]u8 = undefined;
-    const pace: []const u8 = if (l.drive > 0) "auto-loop resume" else if (l.every_s > 0) (std.fmt.bufPrint(&pb, "every {s}", .{fmtDuration(&eb, l.every_s)}) catch "") else "self-paced";
+    const pace: []const u8 = if (l.drive > 0) "one resume" else if (l.every_s > 0) (std.fmt.bufPrint(&pb, "every {s}", .{fmtDuration(&eb, l.every_s)}) catch "") else "self-paced";
     const cap: []const u8 = if (l.max_runs > 0) (std.fmt.bufPrint(&mb, " of {d}", .{l.max_runs}) catch "") else "";
     const until: []const u8 = if (l.until.len > 0) (std.fmt.bufPrint(&ub, "\nEnds when: {s}", .{clip(l.until, 400)}) catch "") else "";
     const last: []const u8 = if (l.runs > 0 and !l.awaiting) (std.fmt.bufPrint(&lb, "\nLast tick: {s}{s}{s}", .{ signalWord(l.last_signal), if (l.last_note.len > 0) " - " else "", clip(l.last_note, 200) }) catch "") else "";
@@ -1048,7 +1117,7 @@ pub fn statusText(buf: []u8, l: Loop, now: i64) []const u8 {
     // a resume is one tick at a fixed time: there is nothing to retune, and once it is over "continue" picks the work up
     const help: []const u8 = if (l.drive > 0) switch (l.status) {
         .active => "/loop stop cancels it (so does any message you send), /loop now sends it at once.",
-        else => "This resume is over. Say continue, with auto-loop on, to pick the work up.",
+        else => "This resume is over. Say continue, with running on, to pick the work up.",
     } else switch (l.status) {
         .active => "/loop stop ends it, /loop now ticks at once, /loop every 10m (or every auto) retunes it.",
         .done => "This loop is over. A new /loop <prompt> starts another.",
@@ -1325,7 +1394,7 @@ test "loop: a resume tick posts the step with the goal and ends after one answer
     try tt.expect(!apply(&l, .{ .every = 600 }, 2100));
     var sb: [1024]u8 = undefined;
     const st = statusText(&sb, l, 2100);
-    try tt.expect(std.mem.indexOf(u8, st, "auto-loop resume") != null);
+    try tt.expect(std.mem.indexOf(u8, st, "one resume") != null);
     try tt.expect(std.mem.indexOf(u8, st, "/loop resume") == null);
 }
 
@@ -1336,7 +1405,7 @@ test "loop: the tick message carries the prompt behind a header, the previous ti
     try tt.expect(std.mem.startsWith(u8, first, "[loop tick 1 of 4] /goal is not parsed here")); // never a command at the head
     try tt.expect(std.mem.indexOf(u8, first, "every 5 min") != null);
     try tt.expect(std.mem.indexOf(u8, first, "first tick") != null);
-    try tt.expect(std.mem.indexOf(u8, first, "LOOP: CHANGED | QUIET | DONE") != null);
+    try tt.expect(std.mem.indexOf(u8, first, "LOOP: CHANGED | QUIET - <") != null);
     try tt.expect(std.mem.indexOf(u8, first, "STOP CONDITION") == null);
     const later = tickMessage(gpa, .{ .prompt = "run the tests", .until = "every test passes", .runs = 3, .last_signal = .quiet, .last_note = "12/14 pass" }).?;
     defer gpa.free(later);
@@ -1347,6 +1416,87 @@ test "loop: the tick message carries the prompt behind a header, the previous ti
     const sick = tickMessage(gpa, .{ .prompt = "p q r", .runs = 2, .fails = 2 }).?;
     defer gpa.free(sick);
     try tt.expect(std.mem.indexOf(u8, sick, "previous 2 tick(s) ended without an answer") != null);
+}
+
+test "loop: a tick is told to go on to the next piece of a work task, to leave a check alone, and what is already done" {
+    const gpa = tt.allocator;
+    const m = tickMessage(gpa, .{ .prompt = "keep going", .runs = 2, .quiet = 1, .last_signal = .quiet, .last_note = "list unchanged", .trail = "wrote page A\nwrote page B" }).?;
+    defer gpa.free(m);
+    try tt.expect(std.mem.indexOf(u8, m, "Previous tick: quiet - list unchanged\nThat tick found nothing to do. When the task is work, do not repeat its check: ") != null);
+    try tt.expect(std.mem.indexOf(u8, m, "\nEarlier ticks already found or did, newest last:\nwrote page A\nwrote page B\n") != null);
+    try tt.expect(std.mem.indexOf(u8, m, "Do one new piece of that work in this tick.") != null);
+    try tt.expect(std.mem.indexOf(u8, m, "when nothing is new say so in one line") != null); // a check stays a check
+    try tt.expect(std.mem.indexOf(u8, m, "what the user last asked for in this conversation") != null); // "keep going" names no task
+    try tt.expect(std.mem.indexOf(u8, m, "Stay inside that task") != null);
+    try tt.expect(std.mem.indexOf(u8, m, "DONE") == null and std.mem.indexOf(u8, m, "only the user does.") != null); // it ends when it is stopped
+    try tt.expect(std.mem.indexOf(u8, m, "1m when more of the work can be done now") != null);
+    try tt.expectEqualStrings("keep going", tickPrompt(m).?);
+    // a stop condition still ends it, and a trail that only repeats the previous tick is not said twice
+    const u = tickMessage(gpa, .{ .prompt = "fix the tests", .until = "all pass", .runs = 1, .last_signal = .changed, .last_note = "12/14 pass", .trail = "12/14 pass" }).?;
+    defer gpa.free(u);
+    try tt.expect(std.mem.indexOf(u8, u, "DONE = the stop condition is met.") != null);
+    try tt.expect(std.mem.indexOf(u8, u, "Earlier ticks already") == null);
+    try tt.expect(std.mem.indexOf(u8, u, "found nothing to do") == null); // the last tick did something
+}
+
+test "loop: only a loop that was given an end may end itself" {
+    for ([_][]const u8{ "keep going", "write the pages", "check the deploy every hour", "tell me what stopped", "read the end of the log", "stop the old workers" }) |p|
+        try tt.expect(!endsItself(.{ .prompt = p }));
+    for ([_][]const u8{ "check the build until it is green", "Until: the page is up, look", "watch the queue and stop when it is empty", "try again, end once it works" }) |p|
+        try tt.expect(endsItself(.{ .prompt = p }));
+    try tt.expect(endsItself(.{ .prompt = "keep going", .until = "all pass" }));
+    // "done" from a loop with no end is a quiet tick: it is asked again, later
+    var open: Loop = .{ .prompt = "keep going", .runs = 1, .awaiting = true, .last_fire = 1000, .expires = 900_000 };
+    try tt.expectEqual(@as(?Status, null), fold(&open, .{ .answered = true, .signal = .done, .note = "all six written" }, 1100));
+    try tt.expect(open.status == .active and open.last_signal == .quiet and open.quiet == 1 and open.next_due > 1100);
+    try tt.expectEqualStrings("all six written", open.last_note);
+    var own: Loop = .{ .prompt = "check the build until it is green", .runs = 1, .awaiting = true, .last_fire = 1000, .expires = 900_000 };
+    try tt.expectEqual(@as(?Status, .done), fold(&own, .{ .answered = true, .signal = .done }, 1100));
+}
+
+test "loop: the trail keeps what changed, one line a tick, and drops the oldest first" {
+    var arena_state = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var trail: []const u8 = "";
+    trail = trailAdd(a, trail, .{ .answered = true, .signal = .quiet, .note = "nothing" });
+    trail = trailAdd(a, trail, .{ .answered = false });
+    trail = trailAdd(a, trail, .{ .answered = true, .signal = .changed });
+    try tt.expectEqualStrings("", trail);
+    trail = trailAdd(a, trail, .{ .answered = true, .signal = .changed, .note = "one" });
+    trail = trailAdd(a, trail, .{ .answered = true, .signal = .changed, .note = "one" });
+    trail = trailAdd(a, trail, .{ .answered = true, .signal = .changed, .note = "two" });
+    try tt.expectEqualStrings("one\ntwo", trail);
+    for (0..40) |i| trail = trailAdd(a, trail, .{ .answered = true, .signal = .changed, .note = std.fmt.allocPrint(a, "page {d} about a part nobody had described", .{i}) catch unreachable });
+    try tt.expect(trail.len <= TRAIL_BYTES and trail.len > TRAIL_BYTES - 60);
+    try tt.expect(std.mem.startsWith(u8, trail, "page ") and std.mem.endsWith(u8, trail, "page 39 about a part nobody had described"));
+}
+
+test "loop: a tick is over when its answer carries the signal line" {
+    const gpa = tt.allocator;
+    const m = tickMessage(gpa, .{ .prompt = "keep going" }).?;
+    defer gpa.free(m);
+    try tt.expect(tickReported(m, "Written.\n\nLOOP: CHANGED - wrote the page | next: 60m"));
+    try tt.expect(tickReported(m, "LOOP: QUIET - nothing"));
+    try tt.expect(!tickReported(m, "I have the entries. Reading the style guide before drafting."));
+    try tt.expect(!tickReported(m, "LOOP: CHANGED | QUIET | DONE - <a few words>"));
+    try tt.expect(!tickReported(m, "LOOP: CHANGED | QUIET - <a few words>"));
+    try tt.expect(!tickReported("write the page", "LOOP: CHANGED - written")); // only a tick asks for the line
+    const r = tickMessage(gpa, .{ .prompt = "carry on", .drive = 1, .goal = "goal" }).?;
+    defer gpa.free(r);
+    try tt.expect(!tickReported(r, "LOOP: CHANGED - x")); // a resume works on until it is done
+}
+
+test "loop: Stop during the loop's own run stops the loop, and a resume runs it again at once" {
+    var l: Loop = .{ .prompt = "keep going", .runs = 3, .awaiting = true, .last_fire = 100, .next_due = 100, .expires = 9000 };
+    try tt.expect(stopRun(&l));
+    try tt.expectEqual(Status.stopped, l.status);
+    try tt.expect(!stopRun(&l)); // already stopped
+    try tt.expect(apply(&l, .go_on, 200));
+    try tt.expectEqual(Status.active, l.status);
+    try tt.expectEqual(@as(i64, 200), l.next_due);
+    try tt.expect(!stopRun(&l)); // Stop during another reply: no run of the loop is out
+    try tt.expectEqual(Status.active, l.status);
 }
 
 test "loop: the tick's answer is the newest assistant message since the fire, and an older one is no answer" {

@@ -30,6 +30,7 @@ const log = @import("log.zig");
 const assets = @import("assets.zig");
 const roles_mod = @import("roles.zig");
 const term = @import("term.zig"); // the micro-console's terminal model (parse, wrap, copy, prompt, colours)
+const commands = @import("chat_commands"); // the table behind the command list, shared with the engine's /help
 
 const Store = store_mod.Store;
 const Tab = store_mod.Tab;
@@ -398,6 +399,16 @@ const Ui = struct {
     sentinel: SentinelPanel = .{},
     dd_rect: t.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     dd_scroll: f32 = 0, // scroll offset (rows) for a long dropdown list
+    // THE COMMAND LIST over the message box (chat_commands): what is offered follows the text in the box, so only
+    // the choice and whether the list was closed are kept
+    cmd_sel: usize = 0,
+    cmd_moved: bool = false, // the person moved the choice, so Enter takes it
+    cmd_shut_at: usize = 0, // closed by Escape or by a choice, at this length of the text; 0 = not closed
+    cmd_len: usize = 0, // the text's length when the choice was last set back to the top
+    cmd_ate_enter: bool = false, // the list used this frame's Enter, so the message box must not send
+    cmd_box: t.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 }, // the message box, as last drawn
+    cmd_list: t.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 }, // the list, as last drawn
+    cmd_scroll: usize = 0,
     // window chrome
     win_buttons: WindowButtons = .{},
     dragging: bool = false,
@@ -815,7 +826,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         // With the narrator on, each focus move SPEAKS the control ("dyslexia mode: OFF. button") —
         // the app is operable and audible without sight or mouse.
         {
-            const tab_k = rl.isKeyPressed(.tab) and ui.focus != .con_input and ui.focus != .web_email and ui.focus != .web_password;
+            const tab_k = rl.isKeyPressed(.tab) and ui.focus != .con_input and ui.focus != .web_email and ui.focus != .web_password and !commandsOpen();
             const kshift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
             const no_field = ui.focus == .none;
             t.kbFrame(tab_k and !kshift, tab_k and kshift, no_field and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter) or rl.isKeyPressed(.space)));
@@ -927,6 +938,11 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
                                 ui.con_tab = 0;
                                 ui.focus = .con_input;
                                 setField(&ui.con_input, cmd[8..]);
+                            } else if (std.mem.startsWith(u8, cmd, "chattype ")) {
+                                // put text in the message box as if typed (the command list follows it)
+                                setTab(.chat);
+                                ui.focus = .c_input;
+                                setField(&ui.c_input, cmd[9..]);
                             } else if (std.mem.startsWith(u8, cmd, "settings page ")) {
                                 const page = std.fmt.parseInt(usize, cmd[14..], 10) catch 0;
                                 selectSettingsPage(@min(page, app_page));
@@ -1993,6 +2009,7 @@ fn handleKeys(store: *Store) void {
             }
         }
     }
+    const list_escape = commandKeys(store);
     if (focusedField()) |f| editField(store, f);
     if (inAppSettings()) {
         if (rl.isKeyPressed(.escape)) resetWebForm();
@@ -2020,10 +2037,133 @@ fn handleKeys(store: *Store) void {
         ui.con_input.clear();
         ui.con_sel_on = false;
         ui.con_comp.n = 0;
-    } else if (rl.isKeyPressed(.escape)) {
+    } else if (rl.isKeyPressed(.escape) and !list_escape) {
         ui.focus = .none;
         ui.file_menu = false;
         ui.c_renaming = false;
+    }
+}
+
+/// The commands to offer for what is in the message box, as indexes into chat_commands.all. Empty = no list.
+fn commandRows(buf: *[commands.all.len]u8) []const u8 {
+    if (ui.tab != .chat or ui.chat_inner != .chat or ui.focus != .c_input or ui.open_dd != .none or ui.cmd_shut_at > 0) return buf[0..0];
+    return commands.matches(ui.c_input.str(), buf);
+}
+
+fn commandsOpen() bool {
+    var b: [commands.all.len]u8 = undefined;
+    return commandRows(&b).len > 0;
+}
+
+/// Whether the pointer is on the command list, so what lies under it must not react.
+fn overCommands() bool {
+    return ui.cmd_list.width > 0 and t.hovering(ui.cmd_list);
+}
+
+/// Put a chosen command in the message box and close the list. True when the command is whole and can be sent.
+fn takeCommand(c: commands.Command) bool {
+    var b: [96]u8 = undefined;
+    setField(&ui.c_input, commands.insertion(c, &b));
+    ui.cmd_shut_at = ui.c_input.len;
+    ui.input_active = true;
+    return c.args.len == 0;
+}
+
+/// The command list's keys, read before the message box sees them: Up and Down move the choice, Tab puts it in the
+/// box, Enter does the same and also sends a command that needs nothing more, Escape closes the list. True when this
+/// frame's Escape was the list's, so the message box keeps the keyboard.
+fn commandKeys(store: *Store) bool {
+    ui.cmd_ate_enter = false;
+    const typed = ui.c_input.str();
+    // text that got shorter, or is no command any more, opens the list again
+    if (ui.cmd_shut_at > 0 and (typed.len < ui.cmd_shut_at or typed[0] != '/')) ui.cmd_shut_at = 0;
+    if (ui.cmd_len != typed.len) {
+        ui.cmd_len = typed.len;
+        ui.cmd_sel = 0;
+        ui.cmd_scroll = 0;
+        ui.cmd_moved = false;
+    }
+    var b: [commands.all.len]u8 = undefined;
+    const rows = commandRows(&b);
+    if (rows.len == 0) return false;
+    if (rl.isKeyPressed(.escape)) {
+        ui.cmd_shut_at = @max(1, typed.len);
+        return true;
+    }
+    const down = rl.isKeyPressed(.down) or rl.isKeyPressedRepeat(.down);
+    if (down or rl.isKeyPressed(.up) or rl.isKeyPressedRepeat(.up)) {
+        // the first Down on an untouched list stays on the top row: it is already the choice
+        ui.cmd_sel = wrap(ui.cmd_sel, if (down) 1 else -1, rows.len);
+        ui.cmd_moved = true;
+        ui.input_active = true;
+        var nb: [160]u8 = undefined;
+        const c = commands.all[rows[ui.cmd_sel]];
+        store.pushNarr(std.fmt.bufPrint(&nb, "{s} {s}. {s}", .{ c.text, c.args, c.about }) catch c.about);
+    }
+    const c = commands.all[rows[@min(ui.cmd_sel, rows.len - 1)]];
+    const shift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
+    if (rl.isKeyPressed(.tab)) {
+        _ = takeCommand(c);
+    } else if (!shift and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter))) {
+        // a whole command typed out is sent as it stands, unless another row was picked
+        if (ui.cmd_moved or !commands.complete(typed)) ui.cmd_ate_enter = !takeCommand(c);
+    }
+    return false;
+}
+
+/// The command list, over the message box and on top of the chat. Clicking a row puts the command in the box.
+fn drawCommandList() void {
+    var b: [commands.all.len]u8 = undefined;
+    const rows = commandRows(&b);
+    const box = ui.cmd_box;
+    const ih: f32 = t.textH(13) + 12;
+    const room = box.y - 4 - 8 - 48; // under the title bar and the tab row
+    ui.cmd_list = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    if (rows.len == 0 or box.width < 80 or room < ih) return;
+    const fit: usize = @intFromFloat(@divTrunc(room, ih));
+    const vis = @min(rows.len, @min(fit, 10));
+    const list = t.Rect{ .x = box.x, .y = box.y - 4 - (ih * @as(f32, @floatFromInt(vis)) + 8), .width = @min(box.width, 680), .height = ih * @as(f32, @floatFromInt(vis)) + 8 };
+    ui.cmd_list = list;
+    t.panelBordered(list, t.bg_dark, t.blue);
+    const sel = @min(ui.cmd_sel, rows.len - 1);
+    const wheel = rl.getMouseWheelMove();
+    if (wheel != 0 and t.hovering(list)) {
+        ui.cmd_scroll = if (wheel > 0) ui.cmd_scroll -| 1 else ui.cmd_scroll + 1;
+    } else if (rl.isKeyDown(.down) or rl.isKeyDown(.up)) { // the choice stays in sight
+        if (sel < ui.cmd_scroll) ui.cmd_scroll = sel;
+        if (sel >= ui.cmd_scroll + vis) ui.cmd_scroll = sel + 1 - vis;
+    }
+    ui.cmd_scroll = @min(ui.cmd_scroll, rows.len - vis);
+    // the descriptions line up behind the longest command, and are left out where there is no room to read them
+    var name_w: i32 = 0;
+    for (commands.all) |c| name_w = @max(name_w, t.measure(t.z("{s}", .{c.text}), 13) + 7 + t.measure(t.z("{s}", .{c.args}), 13));
+    const about_x: i32 = @as(i32, @intFromFloat(list.x)) + 16 + name_w + 20;
+    const about_w: i32 = @as(i32, @intFromFloat(list.x + list.width)) - 16 - about_x;
+    var y = list.y + 4;
+    for (rows[ui.cmd_scroll .. ui.cmd_scroll + vis], ui.cmd_scroll..) |ci, i| {
+        const c = commands.all[ci];
+        const row = t.Rect{ .x = list.x + 4, .y = y, .width = list.width - 8, .height = ih };
+        const hot = t.hovering(row);
+        if (i == sel) t.panel(row, t.bg_sel) else if (hot) t.panel(row, t.bg_hl);
+        if (hot) t.wantCursor(.pointing_hand);
+        const ty: i32 = @intFromFloat(y + (ih - t.textH(13)) / 2);
+        const tx: i32 = @intFromFloat(row.x + 12);
+        const name = t.z("{s}", .{c.text});
+        t.textClip(name, tx, ty, 13, t.fg, @intFromFloat(row.width - 24));
+        if (c.args.len > 0) {
+            const at = tx + t.measure(name, 13) + 7;
+            const left = @as(i32, @intFromFloat(row.x + row.width)) - 12 - at;
+            if (left > 0) t.textClip(c.args, at, ty, 13, t.blue, left);
+        }
+        if (about_w > 120) t.textClip(c.about, about_x, ty, 13, t.fg_dim, about_w);
+        if (hot and rl.isMouseButtonPressed(.left)) _ = takeCommand(c);
+        y += ih;
+    }
+    if (rows.len > vis) {
+        const track = list.height - 8;
+        const thumb = @max(12.0, track * @as(f32, @floatFromInt(vis)) / @as(f32, @floatFromInt(rows.len)));
+        const ty = list.y + 4 + (track - thumb) * @as(f32, @floatFromInt(ui.cmd_scroll)) / @as(f32, @floatFromInt(rows.len - vis));
+        t.fillRect(@intFromFloat(list.x + list.width - 5), @intFromFloat(ty), 3, @intFromFloat(thumb), t.withAlpha(t.comment, 140));
     }
 }
 
@@ -2871,7 +3011,7 @@ fn drawRoster(store: *Store, r: t.Rect) void {
         if (yy > r.y + r.height) break;
     }
     if (n == 0) {
-        const msg = if (scanned) t.z("no swarms yet - Deploy one", .{}) else t.z("scanning run directories...", .{});
+        const msg = if (scanned) t.z("no swarms yet - use New swarm", .{}) else t.z("scanning run directories...", .{});
         t.text(msg, @intFromFloat(r.x + t.PAD_IN + 2), @intFromFloat(r.y + t.PAD_IN + 2), 13, t.comment);
     }
 }
@@ -3163,7 +3303,8 @@ fn drawChat(store: *Store, body: t.Rect) void {
     // While the role-picker list is open, block clicks to everything under it (composer, panes) so a click on
     // an option can't leak through to the widget beneath — same overlay discipline as the Settings/deploy
     // dropdowns. flushChatRoleDropdown clears the block before drawing the list so its own rows stay clickable.
-    t.setBlockClicks(ui.open_dd == .chat_role or ui.open_dd == .chat_model); // .chat_model: the composer's model list
+    // The command list blocks them only while the pointer is on it: the rest of the chat stays usable beside it.
+    t.setBlockClicks(ui.open_dd == .chat_role or ui.open_dd == .chat_model or overCommands()); // .chat_model: the composer's model list
     defer t.setBlockClicks(false); // never let it leak into the next tab's frame
     if (left_open) drawChatLeft(store, left, if (dashboard_open) copies[0..copy_n] else convs[0..conv_n], if (dashboard_open) preview.idStr() else active[0..active_n], now_s, copy_n, dashboard_open);
     // A task starting is worth a look: the first one to appear surfaces the Tasks tab, unless a live cast is
@@ -3217,6 +3358,8 @@ fn drawChat(store: *Store, body: t.Rect) void {
         t.setBlockClicks(false); // its own rows must be clickable though the chat under it is blocked
         flushChatDropdown(store);
     }
+    t.setBlockClicks(false);
+    drawCommandList();
 }
 
 /// The role-picker's option list, drawn over the whole Chat tab. Mirrors flushChatDropdown: unblock so the
@@ -7412,7 +7555,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const wheel = rl.getMouseWheelMove();
     // Shift+wheel is reserved for panning a wide markdown table horizontally (renderTable) — so a plain wheel
     // scrolls the conversation, and Shift+wheel over a table pans it instead of also moving the chat.
-    if (wheel != 0 and t.hovering(view) and !(rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift))) {
+    if (wheel != 0 and t.hovering(view) and !overCommands() and !(rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift))) {
         ui.chat_scroll -= wheel * 3 * MSG_LINE_H;
         ui.chat_follow = false;
     }
@@ -7602,7 +7745,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         defer store.unlock();
         break :blk .{ store.chat_goal_live and store.chat_server_turn, store.chat_goal_iter, store.chat_goal_improved };
     };
-    const ltxt: [:0]const u8 = if (goal_row[0]) t.z("goal: {d} done, {d} better", .{ goal_row[1], goal_row[2] }) else if (afk_on) t.z("auto-loop: afk", .{}) else if (loop_on) t.z("auto-loop: on", .{}) else t.z("auto-loop: off", .{});
+    const ltxt: [:0]const u8 = if (goal_row[0]) t.z("goal: {d} done, {d} better", .{ goal_row[1], goal_row[2] }) else if (afk_on) t.z("running: afk", .{}) else if (loop_on) t.z("running: on", .{}) else t.z("running: off", .{});
     const ltw: f32 = @floatFromInt(t.measure(ltxt, 12));
     const gtw: f32 = 0; // the Agent Garrett on/off label used to sit here
     const status_clip_w: i32 = @intFromFloat(@max(1, r.width - ltw - gtw - 32));
@@ -7664,7 +7807,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     // DOUBLE-CLICK escalates to the THIRD TIER, auto-loop-afk (orange): the loop NEVER backs itself out —
     // no DONE, no failure, no cap, no cast pause ends it; it runs until the user clicks it off or hits Stop.
     const ltog = t.Rect{ .x = r.x + r.width - ltw - 8, .y = sy - 3, .width = ltw + 10, .height = t.textH(12) + 6 };
-    const lhot = t.hovering(ltog);
+    const lhot = t.hovering(ltog) and !overCommands();
     t.text(ltxt, @intFromFloat(ltog.x + 3), @intFromFloat(sy), 12, if (afk_on) t.orange else if (loop_on) t.green else if (lhot) t.fg_dim else t.comment);
     if (lhot) t.wantCursor(.pointing_hand);
     if (lhot and rl.isMouseButtonPressed(.left)) {
@@ -7708,18 +7851,18 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             if (server_driving) store.pushChatCmd(store_mod.mkChatCmd(.stop_turn, "", ""));
         }
         if (mode == 2) {
-            store.pushNotif("Auto-loop AFK", "runs forever - no DONE, failure, or cap stops it; click the toggle (or Stop) to end it", 1);
+            store.pushNotif("Running: afk", "runs forever - no DONE, failure, or cap stops it; click the toggle (or Stop) to end it", 1);
         } else if (mode == 1) {
-            store.pushNotif("Auto-loop on", "Agent Garrett will drive the conversation until it's done (double-click for afk: never stops)", 1);
+            store.pushNotif("Running: on", "Agent Garrett will drive the conversation until it's done (double-click for afk: never stops)", 1);
         } else {
-            store.pushNotif("Auto-loop off", "stopping after the current turn", 1);
+            store.pushNotif("Running: off", "stopping after the current turn", 1);
         }
     }
     sy += status_h;
 
     // One panel groups the prompt and its actions. The grip adds room for the draft.
     const grab = t.Rect{ .x = r.x, .y = sy - 5, .width = r.width, .height = 8 };
-    const grab_hot = t.hovering(grab) or ui.input_dragging;
+    const grab_hot = (t.hovering(grab) and !overCommands()) or ui.input_dragging;
     if (grab_hot) {
         t.fillRect(@intFromFloat(r.x + r.width / 2 - 24), @intFromFloat(sy - 3), 48, 3, t.withAlpha(t.blue, 170));
         t.wantCursor(.resize_ns);
@@ -7732,6 +7875,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         } else ui.input_dragging = false;
     }
     const composer = t.Rect{ .x = r.x, .y = sy, .width = r.width, .height = input_h };
+    ui.cmd_box = composer;
     const input_focused = ui.focus == .c_input;
     t.panelBordered(.{ .x = composer.x, .y = composer.y + 2, .width = composer.width, .height = composer.height }, t.withAlpha(t.fg, 12), t.withAlpha(t.border, 0));
     t.panelBordered(composer, t.bg, if (input_focused) t.blue else t.border);
@@ -7783,7 +7927,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const sendb = t.Rect{ .x = composer.x + composer.width - send_w - 7, .y = sy + input_h - button_h - 6, .width = send_w, .height = button_h };
     var meta_right = sendb.x - 10;
     const shift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
-    const enter = !staged_starter and !shift and ui.focus == .c_input and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter));
+    const enter = !staged_starter and !shift and !ui.cmd_ate_enter and ui.focus == .c_input and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter));
     if (running) {
         if (server_steerable) {
             var postb = sendb;

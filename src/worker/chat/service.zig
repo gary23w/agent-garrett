@@ -803,6 +803,27 @@ pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const op = std.mem.trim(u8, b.op, " \r\n\t");
     if (op.len == 0) return badReq(res, "op is required");
 
+    // A COMMAND IS NOT GUIDANCE: `/loop stop` posted into a running turn stops the loop instead of being read to the
+    // model. One that needs a turn of its own is answered `live:false`, so the client sends it when this one ends.
+    var loop_stopped = false;
+    var op_out = op;
+    var text_out = b.text;
+    var queued = false;
+    if (chat_engine.isTurnLiveFor(app.io, seg, u.id)) {
+        if (std.mem.eql(u8, op, "stop")) {
+            loop_stopped = chat_engine.stopLoopOfThisRun(app, u.id, seg);
+        } else if (std.mem.eql(u8, op, "steer") or std.mem.eql(u8, op, "say")) switch (chat_engine.midTurnCommand(app, u.id, seg, app.auth.isAdmin(u), b.text)) {
+            .guidance => {},
+            .answered => return res.json(.{ .ok = true, .live = true, .command = true }, .{}),
+            .later => return res.json(.{ .ok = true, .live = false }, .{}),
+            .stop_first => {
+                op_out = "stop";
+                text_out = "";
+                queued = true;
+            },
+        };
+    }
+
     const dir = try std.fmt.allocPrint(res.arena, "{s}/u{d}/_chat/convs/{s}", .{ app.data, u.id, seg });
     _ = std.Io.Dir.cwd().createDirPathStatus(app.io, dir, .default_dir) catch {};
     const path = try std.fmt.allocPrint(res.arena, "{s}/control.jsonl", .{dir});
@@ -810,10 +831,10 @@ pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var line: std.ArrayListUnmanaged(u8) = .empty;
     defer line.deinit(app.gpa);
     try line.appendSlice(app.gpa, "{\"op\":");
-    try http.jstr(app.gpa, &line, op);
-    if (b.text.len > 0) { // a steer/say op carries the user's guidance text — persist it so the turn can fold it in
+    try http.jstr(app.gpa, &line, op_out);
+    if (text_out.len > 0) { // a steer/say op carries the user's guidance text — persist it so the turn can fold it in
         try line.appendSlice(app.gpa, ",\"text\":");
-        try http.jstr(app.gpa, &line, b.text);
+        try http.jstr(app.gpa, &line, text_out);
     }
     try line.appendSlice(app.gpa, "}\n");
 
@@ -826,7 +847,7 @@ pub fn chatControl(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 
     // Asked AFTER the append, and about THIS op rather than about the server. The turn opens and closes its window
     // under the same stripe (openCtrl / closeCtrl), so the line is wholly inside or wholly outside it.
-    try res.json(.{ .ok = true, .live = chat_engine.turnWillConsume(app.io, seg, at) }, .{});
+    try res.json(.{ .ok = true, .live = !queued and chat_engine.turnWillConsume(app.io, seg, at), .loop_stopped = loop_stopped }, .{});
 }
 
 // ----- tiny JSON field readers (flat, escape-naive — enough for the list preview) ------------

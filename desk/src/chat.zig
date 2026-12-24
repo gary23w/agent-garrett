@@ -4691,10 +4691,12 @@ pub const Chat = struct {
         // control.jsonl and read by nobody, so drawing it in the transcript and saying "the veil will
         // fold it in" would be a lie AND would lose the words. Three outcomes, three honest answers.
         var delivered: ?bool = null;
+        var command = false; // a `/loop stop` or `/help`: the server answered it itself, the model never reads it
         if (self.runner().chatControl(self.io, self.gpa, conv, w.buffered())) |r| {
             defer if (r.body.len > 0) self.gpa.free(r.body);
             // No "live" field = a server older than that contract; it accepted the op, so assume it lands.
             delivered = if (r.status >= 200 and r.status < 300) (jBool(r.body, "live") orelse true) else false;
+            command = jBool(r.body, "command") orelse false;
         }
         const landed = delivered orelse {
             // The POST never completed. Never claim it was folded in — the text is still the user's.
@@ -4712,6 +4714,7 @@ pub const Chat = struct {
             return;
         }
         self.appendMsg(dd, .user, txt); // show the steer in the transcript
+        if (command) return;
         self.setStatus("Garrett received your guidance for this turn.");
         self.steerReachesDelegated(dd, conv, txt); // a waiting poll yields to it; "stop that" ends the task
     }
@@ -7174,7 +7177,7 @@ pub const Chat = struct {
                         self.store.chat_loop = false;
                         self.store.chat_loop_afk = false;
                     }
-                    self.appendMsg(dd, .cast_note, "(auto-loop: the desk cannot drive the loop by itself on the Cloudflare login — the server brain drives the loop while it serves a turn; send the next step as a message)");
+                    self.appendMsg(dd, .cast_note, "(running: the desk cannot drive the loop by itself on the Cloudflare login — the server brain drives the loop while it serves a turn; send the next step as a message)");
                     log.info("local engine: the base is the server's cloudflare sentinel — the local auto-loop stands down", .{});
                 },
                 .user, .tool_follow => {
@@ -8183,7 +8186,7 @@ pub const Chat = struct {
             break :blk [2]bool{ self.store.chat_loop or self.store.chat_loop_afk, self.store.msg_count > 0 };
         };
         if (!st[0] or !st[1]) return; // not armed, or an empty conv (no goal to drive toward yet)
-        self.cmdSend(dd, "Auto-loop armed: continue driving toward the goal — pick up the plan (or the last goal) where it left off.");
+        self.cmdSend(dd, "Running: continue driving toward the goal — pick up the plan (or the last goal) where it left off.");
     }
 
     fn maybeLoop(self: *Chat, dd: []const u8) void {
@@ -8236,18 +8239,18 @@ pub const Chat = struct {
         if (self.loop_iter >= LOOP_MAX_ITERS) {
             if (self.fireTerminalVerify(dd)) return;
             if (!afk) {
-                self.stopLoop(dd, "auto-loop stopped: reached the iteration limit. Toggle it on again to keep going.");
+                self.stopLoop(dd, "running stopped: reached the iteration limit. Toggle it on again to keep going.");
                 return;
             }
             self.loop_iter = 0; // afk: the runaway cap wraps instead of stopping
-            self.appendMsg(dd, .cast_note, "(auto-loop-afk: iteration cap reached — counter reset, still going)");
+            self.appendMsg(dd, .cast_note, "(running, afk: iteration cap reached — counter reset, still going)");
         }
         self.abort_turn.store(false, .monotonic); // reaching here means the loop is (re)starting deliberately
         var sb: [64]u8 = undefined;
         self.setStatus(if (afk)
-            std.fmt.bufPrint(&sb, "auto-loop-afk {d}: planning next step...", .{self.loop_iter + 1}) catch "auto-loop-afk: planning..."
+            std.fmt.bufPrint(&sb, "running, afk {d}: planning next step...", .{self.loop_iter + 1}) catch "running, afk: planning..."
         else
-            std.fmt.bufPrint(&sb, "auto-loop {d}/{d}: planning next step...", .{ self.loop_iter + 1, LOOP_MAX_ITERS }) catch "auto-loop: planning...");
+            std.fmt.bufPrint(&sb, "running {d}/{d}: planning next step...", .{ self.loop_iter + 1, LOOP_MAX_ITERS }) catch "running: planning...");
         self.startTurn(dd, .loop_infer);
     }
 
@@ -8344,7 +8347,7 @@ pub const Chat = struct {
                 (std.fmt.bufPrint(&reb, "Your last few turns described what you were about to do without doing it. Take ONE concrete action now toward the goal: {s}. Name the action in one short sentence, then perform it in the SAME reply.", .{self.arc_goal[0..self.arc_goal_len]}) catch AFK_DRIVE_MSG)
             else
                 "Your last few turns described what you were about to do without doing it. Take ONE concrete action now, and perform it in the SAME reply rather than announcing it.";
-            self.appendMsg(dd, .cast_note, "(auto-loop-afk: the driver stalled on empty steps — re-grounding to the goal)");
+            self.appendMsg(dd, .cast_note, "(running, afk: the driver stalled on empty steps — re-grounding to the goal)");
         }
         if (loopIsDone(text)) {
             // Don't take the model's word for "done" on a build it may have only ANNOUNCED — run the
@@ -8352,12 +8355,12 @@ pub const Chat = struct {
             // this wasn't a build) do we actually finish.
             if (self.fireTerminalVerify(dd)) return;
             if (!afk) {
-                self.stopLoop(dd, "auto-loop complete: the goal looks achieved.");
+                self.stopLoop(dd, "running finished: the goal looks achieved.");
                 return;
             }
             // AFK: "done" is not a stop — fold the finish into a fresh drive (re-verify, then extend).
             // The user double-clicked into the never-ending tier; only they can end it.
-            self.appendMsg(dd, .cast_note, "(auto-loop-afk: the goal looks achieved — continuing anyway)");
+            self.appendMsg(dd, .cast_note, "(running, afk: the goal looks achieved — continuing anyway)");
             text = AFK_DRIVE_MSG;
         }
         // REPEAT / STALL GUARD: a weak model in auto-loop can spin, re-emitting a near-identical next step
@@ -8369,13 +8372,13 @@ pub const Chat = struct {
         self.loop_repeat_streak = if (rep) self.loop_repeat_streak + 1 else 0;
         if (!afk and rep) {
             if (self.fireTerminalVerify(dd)) return; // a stalled build still gets its completeness check
-            self.stopLoop(dd, "auto-loop stopped: the next step just repeated the last one (no progress).");
+            self.stopLoop(dd, "running stopped: the next step just repeated the last one (no progress).");
             return;
         }
         var rgb: [1800]u8 = undefined;
         if (afk and self.loop_repeat_streak >= 3 and self.arc_goal_len > 0) {
             self.loop_repeat_streak = 0;
-            self.appendMsg(dd, .cast_note, "(auto-loop-afk: stuck repeating a step — re-grounding to the original goal)");
+            self.appendMsg(dd, .cast_note, "(running, afk: stuck repeating a step — re-grounding to the original goal)");
             // Also climb the escalation ladder: an afk spiral is a stall like any other, so a sustained one
             // should force research and eventually a cast, not just re-ground to the goal forever.
             self.escalateStuck(dd, "repeating the same step in the auto-loop without making progress");
@@ -8384,7 +8387,7 @@ pub const Chat = struct {
         if (self.loop_iter >= LOOP_MAX_ITERS) {
             if (!afk) {
                 if (self.fireTerminalVerify(dd)) return;
-                self.stopLoop(dd, "auto-loop stopped: reached the iteration limit. Toggle it on again to keep going.");
+                self.stopLoop(dd, "running stopped: reached the iteration limit. Toggle it on again to keep going.");
                 return;
             }
             self.loop_iter = 0; // afk: the runaway cap wraps instead of stopping
@@ -8453,8 +8456,10 @@ pub const Chat = struct {
             // between drive steps + before each inference and aborts). WITHOUT this, the detached background turn
             // keeps running + streaming forever. Then disarm the desk poller + drop any half-streamed preview.
             const conv = self.sc_conv[0..self.sc_conv_len];
+            var loop_stopped = false; // Stop during a loop's own run stops the loop with it
             if (conv.len > 0) {
                 if (self.runner().chatControl(self.io, self.gpa, conv, "{\"op\":\"stop\"}")) |r| {
+                    loop_stopped = jBool(r.body, "loop_stopped") orelse false;
                     if (r.body.len > 0) self.gpa.free(r.body);
                 }
             }
@@ -8465,7 +8470,7 @@ pub const Chat = struct {
             self.delegCancelFor(conv);
             self.scClearStream();
             self.setServerActive(false);
-            self.appendMsg(dd, .cast_note, "(stopped)");
+            self.appendMsg(dd, .cast_note, if (loop_stopped) "(stopped, and the loop with it: /loop resume starts it again)" else "(stopped)");
         }
         // Stop a SERVER-owned cast DISPLAY: the swarm is a SEPARATE detached worker — the {op:stop} above went to the
         // chat TURN's control channel, NOT the swarm. Write the STOP into the swarm's own run dir (mirror cmdStopCast)
@@ -8568,7 +8573,7 @@ pub const Chat = struct {
         self.loop_iter = 0;
         self.loop_casts = 0;
         self.loop_idle = 0;
-        self.setStatus("auto-loop-afk: still going...");
+        self.setStatus("running, afk: still going...");
         return true;
     }
 
@@ -8584,7 +8589,7 @@ pub const Chat = struct {
     fn stopLoop(self: *Chat, dd: []const u8, why: []const u8) void {
         if (self.afkAbsorbStop()) {
             var b: [300]u8 = undefined;
-            const note = std.fmt.bufPrint(&b, "(auto-loop-afk absorbed a stop [{s}] — still going)", .{why}) catch "(auto-loop-afk absorbed a stop — still going)";
+            const note = std.fmt.bufPrint(&b, "(running, afk: went past a stop [{s}] — still going)", .{why}) catch "(running, afk: went past a stop — still going)";
             self.appendMsg(dd, .cast_note, note);
             return;
         }

@@ -849,7 +849,7 @@ pub fn echoLine(out: []u8, shell: Shell, path: []const u8, cmd: []const u8) []co
 /// The dim line an empty You tab shows: which shell answers and the keys it takes, broken BETWEEN items so a
 /// narrow pane never splits "Ctrl+C" across two rows.
 pub fn hint(out: []u8, shell: Shell, cols: usize) []const u8 {
-    const items = [_][]const u8{ shell.label(), "Tab completes", "\xE2\x86\x91\xE2\x86\x93 history", "Ctrl+C stops", "Ctrl+L clears" };
+    const items = [_][]const u8{ shell.label(), "Tab completes", "Up/Down history", "Ctrl+C stops", "Ctrl+L clears" };
     const dot = " \xC2\xB7 ";
     var w: usize = 0;
     if (!putBytes(out, &w, "\x1b[90m")) return out[0..0];
