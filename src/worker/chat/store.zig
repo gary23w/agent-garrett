@@ -14,7 +14,7 @@
 //!     share a RARE word with it — the retrieval half.
 //!   * EVERY PROMPT IS UNFOLDED, not carried (the default; NL_CONTEXT=fold restores the fold). A request is the turn's
 //!     assembled prefix, then ONE system message holding the net unfolded from where the work stands over the whole
-//!     store under a budget, then the newest KEEP_ROUNDS rounds verbatim. The prompt stays the same size at turn 5
+//!     store under a budget, then the newest rounds verbatim (KEEP_ROUNDS at least). The prompt stays the same size at turn 5
 //!     and at turn 5,000; nothing older is summarized, it is either near enough to be shown or recallable by id.
 //!
 //! Positions in conv_buf are tracked by MESSAGE COUNT, never by byte offset: a reasoning-echo heal rewrites the
@@ -29,6 +29,12 @@ pub const FILE = "graph.jsonl";
 
 /// What introduces the net in a request. Third person and explicit about provenance, like every engine block.
 pub const NET_HEAD = "WORK SO FAR (Gary's 4tope: this conversation's earlier asks, answers and tool results, laid out from where the work stands; every line is verbatim from the conversation's store, and recall_node with an n<id> returns that node whole):\n";
+
+/// What a net says first when the results it carries were in the requests before it whole (`last_jump`). A model that
+/// had a list of files in front of it and finds their short lines instead starts the list again, and loses the first
+/// ones again before it has the last: work larger than the working span went round and round. Part of the net it opens,
+/// so it is held with it and read again at the provider's re-read price.
+pub const JUMP_NOTE = "(engine: tool results from earlier in this turn no longer fit and are now the short lines below. Do NOT start over from the first one, the same would happen again. If one of them matters, recall_node returns it whole. If the work needs many of them together, compute over the files with a tool that runs code, or go through them in parts and write down what you take from each part before you open the next.)\n";
 
 /// The newest rounds a request carries verbatim after the net (a round opens with an assistant message).
 pub const KEEP_ROUNDS: usize = 2;
@@ -176,6 +182,14 @@ pub const Store = struct {
     /// which is more than its line in the net carries. A family section is not held: it is rendered for every request,
     /// after the held net, as it always was.
     hold_bytes: usize = 0,
+    /// WHAT STAYS WORD FOR WORD WHEN THE NET JUMPS: beyond the newest KEEP_ROUNDS, as many more of the newest rounds as
+    /// fit this many bytes altogether (never more than the hold, or the jump would not move). 0 keeps those two alone.
+    /// A jump used to turn everything older than two rounds into the net's short lines at once, and a model in the
+    /// middle of a list of files went back to the first one.
+    keep_bytes: usize = 0,
+    /// whether the last assemble moved the live rounds on from a net it had held: results the request before carried
+    /// whole are lines of the net in this one
+    last_jump: bool = false,
     held: ?Held = null,
     /// whether the last assemble sent a held net, and how many requests did and did not since the store was opened
     last_held: bool = false,
@@ -245,6 +259,11 @@ pub const Store = struct {
     fn release(s: *Store) void {
         if (s.held) |h| s.gpa.free(h.net);
         s.held = null;
+    }
+
+    /// The bytes of the net the next request would send again, 0 with none held.
+    pub fn heldBytes(s: *const Store) usize {
+        return if (s.held) |h| h.net.len else 0;
     }
 
     /// Keep complete, already-escaped messages (including the leading comma).
@@ -320,6 +339,32 @@ pub const Store = struct {
                 break;
             };
         }
+    }
+
+    /// A NEW STRETCH THAT KEEPS ITS CONTEXT. The bytes of `items` the caller is to cut out: the rounds the last request
+    /// had already left to the net, from the end of the prefix to where its word-for-word rounds began. Every index held
+    /// is moved to where its message will be, so the net held stays held and the next request opens with the bytes of
+    /// the one before. Empty when nothing was left to the net yet. The caller captures first, and cuts.
+    pub const Range = struct { from: usize, to: usize };
+    pub fn trim(s: *Store, items: []const u8) Range {
+        const cut = s.cuts(items);
+        const none: Range = .{ .from = cut.prefix_end, .to = cut.prefix_end };
+        if (s.prefix_objs == NONE_OBJS) return none;
+        var to = cut.live_start;
+        var to_obj = cut.live_obj;
+        if (s.held) |h| if (h.live_obj < to_obj) if (startOf(items, h.live_obj)) |at| {
+            to = at;
+            to_obj = h.live_obj;
+        };
+        if (to_obj <= s.prefix_objs or to <= cut.prefix_end) return none;
+        const n = to_obj - s.prefix_objs;
+        for (s.cur_obj.items) |*ci| {
+            if (ci.* == PREFIX_OBJ or ci.* == DROPPED_OBJ) continue;
+            ci.* = if (ci.* < to_obj) DROPPED_OBJ else ci.* - n;
+        }
+        s.captured_objs = @max(s.captured_objs -| n, s.prefix_objs);
+        if (s.held) |*h| h.live_obj -|= n;
+        return .{ .from = cut.prefix_end, .to = to };
     }
 
     /// The user message that opens this turn: a new turn number, stored as the turn's ask.
@@ -470,7 +515,8 @@ pub const Store = struct {
     }
 
     /// THE REQUEST, UNFOLDED: conv_buf's assembled prefix, then one system message with the net unfolded over the
-    /// whole store from where the work stands (under `budget` bytes), then the newest KEEP_ROUNDS rounds verbatim.
+    /// whole store from where the work stands (under `budget` bytes), then the newest rounds verbatim: KEEP_ROUNDS of
+    /// them, and more while a net is held (`hold_bytes`) or a jump leaves room for more (`keep_bytes`).
     /// The caller captures first, so everything before the live rounds is in the store. gpa-owned.
     pub fn assemble(s: *Store, items: []const u8, budget: usize) ![]u8 {
         const gpa = s.gpa;
@@ -487,6 +533,8 @@ pub const Store = struct {
                 }
             };
         };
+        if (reuse == null) cut = s.widen(items, cut);
+        s.last_jump = if (s.held) |h| reuse == null and s.hold_bytes > 0 and cut.live_obj > h.live_obj else false;
         s.last_held = reuse != null;
         if (reuse != null) s.held_requests += 1 else s.unfolded_requests += 1;
         // Once a correction leaves the live rounds, the graph excludes it
@@ -521,6 +569,11 @@ pub const Store = struct {
             s.last_nodes = g.nodes.items.len;
             if (reuse == null) {
                 unfolded = try g.unfoldWith(gpa, budget -| corrections.items.len, "", .{ .tail_from = tail_from, .dialog = true, .no_next = true, .ids = true, .left_out = true, .dialog_before_turn = s.dialog_before_turn });
+                if (s.last_jump and unfolded.len > 0) {
+                    const noted = try std.mem.concat(gpa, u8, &.{ JUMP_NOTE, unfolded });
+                    gpa.free(unfolded);
+                    unfolded = noted;
+                }
                 net = unfolded;
             }
             // THE FAMILY: only with a hook, cued by where this conversation stands
@@ -593,6 +646,24 @@ pub const Store = struct {
         }
         if (na < KEEP_ROUNDS) return .{ .prefix_end = prefix_end, .live_start = prefix_end, .live_obj = pobjs };
         return .{ .prefix_end = prefix_end, .live_start = asst[0].at, .live_obj = asst[0].k };
+    }
+
+    /// `cut` with the live rounds begun earlier, at the oldest round from which everything to the end of the buffer
+    /// fits `keep_bytes`. The same cut when even the newest KEEP_ROUNDS do not leave room for another.
+    fn widen(s: *const Store, items: []const u8, cut: Cuts) Cuts {
+        const room = @min(s.keep_bytes, s.hold_bytes);
+        if (items.len - cut.live_start >= room) return cut;
+        const pobjs = if (s.prefix_objs == NONE_OBJS) countObjects(items) else s.prefix_objs;
+        var it = ObjIter{ .items = items };
+        var k: usize = 0;
+        while (it.next()) |o| : (k += 1) {
+            if (k >= cut.live_obj) break;
+            if (k < pobjs) continue;
+            const comma = if (o.start > 0) o.start - 1 else 0;
+            if (items.len - comma > room) continue;
+            if (std.mem.startsWith(u8, items[o.start..], "{\"role\":\"assistant\"")) return .{ .prefix_end = cut.prefix_end, .live_start = comma, .live_obj = k };
+        }
+        return cut;
     }
 
     fn keep(s: *Store, line: []const u8, conv_obj: usize) !void {
@@ -1284,11 +1355,15 @@ test "a held net is sent again byte for byte while the rounds since fit the hold
     for (HOLD_FACTS[0..4]) |fact| try tt.expect(std.mem.indexOf(u8, fourth, fact).? < live_at);
     for (HOLD_FACTS) |fact| try tt.expectEqual(@as(usize, 1), std.mem.count(u8, fourth, fact));
     try tt.expect(std.mem.endsWith(u8, fourth, "\"content\":\"zeta: tidewrack3 holds 12\"}"));
-    // and it equals what a store that never held anything builds for the same buffer
+    // and but for the sentence that says so, it equals what a store that never held anything builds for the same buffer
     s.hold_bytes = 0;
     const never = try s.assemble(b.items, 4000);
     defer gpa.free(never);
-    try tt.expectEqualStrings(never, fourth);
+    const said = JUMP_NOTE[0 .. JUMP_NOTE.len - 1] ++ "\\n";
+    try tt.expectEqual(@as(usize, 1), std.mem.count(u8, fourth, said));
+    const unsaid = try std.mem.replaceOwned(u8, gpa, fourth, said, "");
+    defer gpa.free(unsaid);
+    try tt.expectEqualStrings(never, unsaid);
     try tt.expectEqual(@as(usize, 3), s.held_requests);
     // every request is one well-formed message list
     for ([_][]const u8{ second, third, fourth }) |req| {
@@ -1297,6 +1372,140 @@ test "a held net is sent again byte for byte while the rounds since fit the hold
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, wrapped, .{});
         defer parsed.deinit();
     }
+}
+
+test "a jump keeps the newest rounds that fit the bytes it may keep, and says that it moved" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-store-jump-keep-tmp";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var s = try Store.init(gpa, io, dir, "chat:jumpkeep", testGate);
+    defer s.deinit();
+    var b: std.ArrayListUnmanaged(u8) = .empty;
+    defer b.deinit(gpa);
+    try testPrefix(&b, gpa);
+    s.captureAsk("Read the alpha ledger.");
+    s.setPrefix(b.items);
+    var at: [7]usize = undefined;
+    at[0] = b.items.len;
+    // room for three rounds behind the newest two: the sixth round is the one that does not fit
+    for (0..6) |i| {
+        try testRound(&b, gpa, HOLD_IDS[i], "read_file", HOLD_PATHS[i], HOLD_FACTS[i]);
+        at[i + 1] = b.items.len;
+        if (i == 0) s.hold_bytes = 3 * (at[1] - at[0]) + 40;
+        s.keep_bytes = at[1] - at[0] + 40; // one round: less than the newest two take, so it adds none
+        s.capture(b.items);
+        const req = try s.assemble(b.items, 4000);
+        defer gpa.free(req);
+        try tt.expectEqual(i == 5, s.last_jump);
+        // the net that takes results out of view says so, and no other does
+        try tt.expectEqual(@as(usize, @intFromBool(i == 5)), std.mem.count(u8, req, "no longer fit and are now the short lines below"));
+        if (i > 0 and i < 5) try tt.expect(s.last_held);
+        // before the jump nothing of the turn is anywhere but word for word behind the prefix
+        if (i < 5) try tt.expect(std.mem.endsWith(u8, req, b.items[at[0]..]));
+        if (i == 5) try tt.expect(std.mem.endsWith(u8, req, b.items[at[4]..]) and !std.mem.endsWith(u8, req, b.items[at[3]..]));
+    }
+    // the same jump with room for three rounds and a little: three stay, the three before them are the net's
+    s.keep_bytes = b.items.len - at[3] + 10;
+    s.release();
+    const kept = try s.assemble(b.items, 4000);
+    defer gpa.free(kept);
+    try tt.expect(!s.last_jump); // nothing was held, so nothing moved
+    try tt.expect(std.mem.endsWith(u8, kept, b.items[at[3]..]) and !std.mem.endsWith(u8, kept, b.items[at[2]..]));
+    for (HOLD_FACTS) |fact| try tt.expectEqual(@as(usize, 1), std.mem.count(u8, kept, fact));
+    // the next round rides behind the same net: what a jump keeps is held from there
+    try testRound(&b, gpa, "c7", "read_file", "ledger/eta.md", "eta: one");
+    s.capture(b.items);
+    const next = try s.assemble(b.items, 4000);
+    defer gpa.free(next);
+    try tt.expect(s.last_held and !s.last_jump and std.mem.startsWith(u8, next, kept));
+    // never more than the hold itself, and nothing with the hold off
+    s.keep_bytes = 1 << 20;
+    s.hold_bytes = 1;
+    const capped = try s.assemble(b.items, 4000);
+    defer gpa.free(capped);
+    s.hold_bytes = 0;
+    const off = try s.assemble(b.items, 4000);
+    defer gpa.free(off);
+    try tt.expect(!s.last_jump);
+    const unsaid = try std.mem.replaceOwned(u8, gpa, capped, JUMP_NOTE[0 .. JUMP_NOTE.len - 1] ++ "\\n", "");
+    defer gpa.free(unsaid);
+    try tt.expectEqualStrings(off, unsaid);
+    try tt.expect(std.mem.endsWith(u8, off, b.items[at[5]..]) and !std.mem.endsWith(u8, off, b.items[at[4]..]));
+}
+
+test "a stretch that keeps its context: the rounds left to the net leave the buffer, and the next request opens with the one before" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-store-trim-tmp";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var s = try Store.init(gpa, io, dir, "chat:trim", testGate);
+    defer s.deinit();
+    s.hold_bytes = 64 * 1024;
+    var b: std.ArrayListUnmanaged(u8) = .empty;
+    defer b.deinit(gpa);
+    try testPrefix(&b, gpa);
+    s.captureAsk("Read the alpha ledger.");
+    s.setPrefix(b.items);
+    const prefix_len = b.items.len;
+    // nothing captured, or nothing left to the net yet: nothing to cut
+    try tt.expectEqual(s.trim(b.items).from, s.trim(b.items).to);
+    var third_at: usize = 0;
+    for (0..4) |i| {
+        if (i == 2) third_at = b.items.len;
+        try testRound(&b, gpa, HOLD_IDS[i], "read_file", HOLD_PATHS[i], HOLD_FACTS[i]);
+    }
+    s.capture(b.items);
+    gpa.free(try s.assemble(b.items, 4000)); // the first request: rounds 1 and 2 are the net's, 3 and 4 ride whole
+    try testRound(&b, gpa, HOLD_IDS[4], "read_file", HOLD_PATHS[4], HOLD_FACTS[4]);
+    s.capture(b.items);
+    const before = try s.assemble(b.items, 4000);
+    defer gpa.free(before);
+    try tt.expect(s.last_held);
+
+    const old = s.trim(b.items);
+    try tt.expectEqual(prefix_len, old.from);
+    try tt.expectEqual(third_at, old.to);
+    b.replaceRangeAssumeCapacity(old.from, old.to - old.from, "");
+    // the same request again, to the byte, from a buffer without the old rounds
+    const same = try s.assemble(b.items, 4000);
+    defer gpa.free(same);
+    try tt.expect(s.last_held and !s.last_jump);
+    try tt.expectEqualStrings(before, same);
+    // and the work goes on: the next round is captured once, and only adds to it
+    const nodes = s.cur_obj.items.len;
+    try testRound(&b, gpa, HOLD_IDS[5], "read_file", HOLD_PATHS[5], HOLD_FACTS[5]);
+    s.capture(b.items);
+    try tt.expectEqual(nodes + 2, s.cur_obj.items.len);
+    const after = try s.assemble(b.items, 4000);
+    defer gpa.free(after);
+    try tt.expect(s.last_held and std.mem.startsWith(u8, after, before));
+    for (HOLD_FACTS) |fact| try tt.expectEqual(@as(usize, 1), std.mem.count(u8, after, fact));
+    // when the net does move, the rounds that left the buffer are still laid out in it, once
+    s.hold_bytes = 1;
+    const moved = try s.assemble(b.items, 4000);
+    defer gpa.free(moved);
+    try tt.expect(s.last_jump);
+    try tt.expect(std.mem.indexOf(u8, moved, "Do NOT start over from the first one") != null);
+    for (HOLD_FACTS) |fact| try tt.expectEqual(@as(usize, 1), std.mem.count(u8, moved, fact));
+    // a second stretch right after cuts to there, and a third with nothing new cuts nothing
+    const again = s.trim(b.items);
+    try tt.expect(again.to > again.from);
+    b.replaceRangeAssumeCapacity(again.from, again.to - again.from, "");
+    const last = try s.assemble(b.items, 4000);
+    defer gpa.free(last);
+    try tt.expectEqualStrings(moved, last);
+    try tt.expectEqual(s.trim(b.items).from, s.trim(b.items).to);
 }
 
 test "a held net is let go when the buffer is rewritten under it: a roll, a declined round, a new turn" {

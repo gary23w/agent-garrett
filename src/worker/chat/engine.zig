@@ -3592,7 +3592,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
             familyMapKeep(gpa, &map_core, &map_walk, def);
         };
     }
-    if (net_on) emitKV(app, conv_dir, "trace", "text", "context: every request is unfolded from the conversation's store (Gary's 4tope); at the spend ceiling the turn folds its span with the same net and rolls on (NL_CONTEXT=fold restores the fold-and-carry path)");
+    if (net_on) emitKV(app, conv_dir, "trace", "text", "context: every request is unfolded from the conversation's store (Gary's 4tope); at the spend ceiling the turn rolls on, keeping its context on the metered service and folding it with the same net elsewhere (NL_CONTEXT=fold restores the fold-and-carry path)");
     conv_buf.appendSlice(gpa, "{\"role\":\"system\",\"content\":") catch return;
     // Tier-paired with the belt: the compact belt gets the compact prompt. One decides WHAT is advertised, the
     // other WHAT is taught — a small model must never be taught a verb its belt doesn't advertise (the
@@ -4300,6 +4300,10 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     var echo_guard: [24]EchoRec = @splat(.{});
     var call_ledger: std.ArrayListUnmanaged(u64) = .empty;
     defer call_ledger.deinit(gpa);
+    // What the stretch before carried, when it went on with its context kept: no request shows it, and the carry the
+    // turn ends with still takes its lines (net.zig earlierLines) from here, as it would from the re-seed.
+    var kept_carry: std.ArrayListUnmanaged(u8) = .empty;
+    defer kept_carry.deinit(gpa);
     // FOREIGN-KNOWLEDGE LEDGER (turn-scoped): every cross-task hive note injected this turn, kept verbatim
     // for the conflict check — a read_file NOT FOUND on a path this text mentions means the model is chasing
     // ANOTHER task's files, and it gets told so (once per turn).
@@ -4665,7 +4669,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                             // selects as a node — so without this a third pass knew nothing of what the first had
                             // established or ruled out, and the next turn, replaying only the newest engine row,
                             // knew only the last pass. The tots carry a fold's lines the same way.
-                            const earlier: []u8 = dag.earlierLines(gpa, span, hcap / 3) catch &[_]u8{};
+                            const with_kept: ?[]u8 = if (kept_carry.items.len > 0) std.mem.concat(gpa, u8, &.{ kept_carry.items, span }) catch null else null;
+                            defer if (with_kept) |w| gpa.free(w);
+                            const earlier: []u8 = dag.earlierLines(gpa, with_kept orelse span, hcap / 3) catch &[_]u8{};
                             defer if (earlier.len > 0) gpa.free(earlier);
                             if (g) |*gg| {
                                 if (gg.unfoldWith(gpa, hcap - @min(hcap / 4, 400), paths.items, .{ .earlier = earlier })) |rendered| {
@@ -4719,12 +4725,20 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                     const will_roll = ceiling_cut and (handoff.len > 0 or net_on) and
                         mayRoll(continues, productive, metered, max_continues, continue_hard_max) and
                         !stopRequestedSince(app, conv_dir, steer_cursor);
+                    // ON THE METERED SERVICE A NEW STRETCH KEEPS ITS CONTEXT. The reset below exists to shed a context that
+                    // grew, and a request unfolded from the store does not grow: it is the working span at most, whatever
+                    // the turn's length. What the reset did there was take every result out of view in the middle of the
+                    // work, and the model read the same files again. The service reads a repeated opening again for a
+                    // small part of the price, so carrying on costs less than laying the work out anew. On the owner's
+                    // own key that price is not known, and the reset still bounds what each stretch sends.
+                    const keeps = will_roll and net_on and metered;
                     const row_note: []const u8 = if (net_on and ceiling_cut and !will_roll) NET_CEILING_NOTE else inner.engine_note;
                     const row = handoffRow(gpa, row_note, if (fl > 0) hf.items else handoff, hcap, &hrow);
                     // Best-effort, like every summary in this file: a Stop, an empty span, a refused, degenerate
                     // or markup completion, or any OOM leaves `row` bound to the note and these two lines commit
                     // just the note. A net roll with nothing carried commits nothing: there is no fold to show.
-                    if (!(net_on and will_roll and handoff.len == 0)) {
+                    // Nor does one that keeps its context: nothing was folded away.
+                    if (!keeps and !(net_on and will_roll and handoff.len == 0)) {
                         appendMsg(app, conv_dir, "system", row, "engine", nowSecs(app.io));
                         emitEngineNote(app, conv_dir, row);
                     }
@@ -4752,7 +4766,16 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                         // THE 4TOPE FOLD, when there is a carry: built COMPLETE in scratch first, and only then
                         // spliced. Every failure here breaks :roll and falls into the settle-and-return below, so
                         // a half-written re-seed can never be dispatched, and `inner` is freed on one path only.
-                        if (handoff.len > 0) {
+                        if (keeps) {
+                            // out of the buffer goes only what the last request had left to the net already
+                            if (store) |*s| {
+                                s.capture(conv_buf.items);
+                                const old = s.trim(conv_buf.items);
+                                conv_buf.replaceRangeAssumeCapacity(old.from, old.to - old.from, "");
+                            }
+                            kept_carry.clearRetainingCapacity();
+                            if (handoff.len > 0) appendMsgObj(gpa, &kept_carry, "system", row, row.len);
+                        } else if (handoff.len > 0) {
                             var seed: std.ArrayListUnmanaged(u8) = .empty;
                             defer seed.deinit(gpa);
                             // The state as a SYSTEM turn (an engine record, never the model's own voice — the
@@ -4780,7 +4803,7 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                         max_steps = @max(max_steps, drive + 1 + LOOP_MAX_STEPS);
                         continues += 1;
                         var sb2: [200]u8 = undefined;
-                        const how: []const u8 = if (handoff.len > 0) "context folded with Gary's 4tope — carrying the net forward and continuing" else "spend ceiling reached — continuing from the store";
+                        const how: []const u8 = if (keeps) "spend ceiling reached — continuing with the same context" else if (handoff.len > 0) "context folded with Gary's 4tope — carrying the net forward and continuing" else "spend ceiling reached — continuing from the store";
                         emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb2, "{s} (pass {d}, {d} productive)", .{ how, continues, productive }) catch how);
                         gpa.free(inner.content);
                         gpa.free(inner.engine_note);
@@ -6177,18 +6200,61 @@ fn storeCaptureOn(env_value: ?[]const u8) bool {
 }
 
 /// HOW FAR A HELD NET MAY TRAIL THE WORK (store.zig, "THE NET MOVES IN JUMPS"): the bytes of rounds, beyond the newest
-/// two, that ride word for word behind the net before it is unfolded again. By default the net's own budget, so a
-/// request is never more than one net's room larger than it was. NL_NET_HOLD=0 or off unfolds the net for every
-/// request, as it was before the hold; NL_NET_HOLD=<n> holds n KB.
-fn netHoldBytes(env_value: ?[]const u8, net_budget: usize) usize {
-    const v = std.mem.trim(u8, env_value orelse return net_budget, " \r\n\t");
-    if (v.len == 0) return net_budget;
+/// two, that ride word for word behind the net before it is unfolded again. `room` by default (netHoldRoom).
+/// NL_NET_HOLD=0 or off unfolds the net for every request, as it was before the hold; NL_NET_HOLD=<n> holds n KB.
+fn netHoldBytes(env_value: ?[]const u8, room: usize) usize {
+    const v = std.mem.trim(u8, env_value orelse return room, " \r\n\t");
+    if (v.len == 0) return room;
     if (std.ascii.eqlIgnoreCase(v, "off")) return 0;
-    const kb = std.fmt.parseInt(usize, v, 10) catch return net_budget;
+    const kb = std.fmt.parseInt(usize, v, 10) catch return room;
     return kb *| 1024;
 }
 
-test "the net is held by default for as many bytes as its own budget; NL_NET_HOLD turns it off or sizes it" {
+/// The room a held net leaves for the rounds behind it: ALL of the working span the net and the newest two rounds do
+/// not use. It was the net's own budget, a third of the span, whatever the net really took. A turn reading a list of
+/// files then lost the first nineteen at once, turned into short lines, in a request of 64 KB whose span allowed 96,
+/// and read them all again. Never less than that third, so rounds larger than the span do not unfold the net each time.
+fn netHoldRoom(span_budget: usize, net_budget: usize, held_net: usize, newest: usize) usize {
+    return @max(net_budget, span_budget -| held_net -| newest);
+}
+
+/// What a jump keeps word for word, as a part of the working span: the newest eighth (store.zig, `keep_bytes`). More
+/// is bought again at the full price on every jump, and brings the next jump sooner.
+const JUMP_KEEP_PART: usize = 8;
+
+/// The echo guard refuses a file read whose identical result the model has been shown before, on the ground that the
+/// result is still in front of it. Once a request leaves results to the net's short lines that no longer holds, so
+/// each refused read may run once more. A read that stays in view is refused again on its next repeat.
+fn reopenReads(guard: *[24]EchoRec, limit: u8) void {
+    for (guard) |*g| {
+        if (g.probe and g.count >= limit) g.count = limit - 1;
+    }
+}
+
+test "a held net has the whole working span, less the net and the newest rounds, and never less than a net's budget" {
+    const kb = 1024;
+    // the span is 96 KB, the net took 8 of its 32: the rounds behind it have 80, not 32
+    try std.testing.expectEqual(@as(usize, 80 * kb), netHoldRoom(96 * kb, 32 * kb, 8 * kb, 8 * kb));
+    // a full net still leaves more than its own size
+    try std.testing.expectEqual(@as(usize, 56 * kb), netHoldRoom(96 * kb, 32 * kb, 32 * kb, 8 * kb));
+    // two huge newest rounds, or a span smaller than what is in it: the net's budget, as it was
+    try std.testing.expectEqual(@as(usize, 32 * kb), netHoldRoom(96 * kb, 32 * kb, 32 * kb, 90 * kb));
+    try std.testing.expectEqual(@as(usize, 4 * kb), netHoldRoom(4 * kb, 4 * kb, 4 * kb, 20 * kb));
+}
+
+test "a read refused as a repeat may run once more when its result has left the request; no other call may" {
+    for ([_]u8{ ECHO_LIMIT, ECHO_LIMIT_LOCAL }) |limit| {
+        var guard: [24]EchoRec = @splat(.{});
+        guard[0] = .{ .sig = 1, .res = 1, .count = limit + 4, .probe = true };
+        guard[1] = .{ .sig = 2, .res = 2, .count = limit, .probe = false };
+        reopenReads(&guard, limit);
+        try std.testing.expectEqual(limit - 1, guard[0].count);
+        try std.testing.expectEqual(limit, guard[1].count);
+        try std.testing.expectEqual(@as(u8, 0), guard[2].count);
+    }
+}
+
+test "the net is held for the room it is given; NL_NET_HOLD turns it off or sizes it" {
     try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes(null, 32 * 1024));
     try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes("", 32 * 1024));
     try std.testing.expectEqual(@as(usize, 32 * 1024), netHoldBytes("yes", 32 * 1024));
@@ -15221,9 +15287,12 @@ fn runInnerAgentic(
             const net_budget = @max(NET_MIN_BUDGET_BYTES, span_budget / 3);
             // the net is unfolded in jumps: between them the request keeps the net it has and only adds rounds, so
             // the provider reads all but the newest round at its re-read price (store.zig)
-            s.hold_bytes = netHoldBytes(ctx.environ.get("NL_NET_HOLD"), net_budget);
+            s.hold_bytes = netHoldBytes(ctx.environ.get("NL_NET_HOLD"), netHoldRoom(span_budget, net_budget, s.heldBytes(), live));
+            s.keep_bytes = span_budget / JUMP_KEEP_PART;
             const r = s.assemble(conv_buf.items, net_budget) catch break :blk conv_buf.items;
             req_owned = r;
+            // results the request before carried whole are short lines in this one: a file read again now is not a loop
+            if (s.last_jump) reopenReads(echo_guard, if (isLocalBase(trio.coding.base_url)) ECHO_LIMIT_LOCAL else ECHO_LIMIT);
             var tb: [260]u8 = undefined;
             emitKV(app, conv_dir, "trace", "text", std.fmt.bufPrint(&tb, "context: request unfolded from the store — {d} nodes, net {d} KB of {d} KB{s}, newest rounds {d} KB, request {d} KB", .{ s.last_nodes, s.last_net_bytes / 1024, net_budget / 1024, if (s.last_held) " (held)" else "", live / 1024, r.len / 1024 }) catch "context: request unfolded from the store");
             // NL_FAMILY_NET: what the family section carried in this request, against its cap
