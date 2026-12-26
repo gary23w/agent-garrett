@@ -1,18 +1,18 @@
 {
-    "version": "1.1.69",
+    "version": "1.1.70",
     "description": "Desktop AI assistant with local tools, chat and scheduled tasks. Hosted AI requires an active plan.",
     "homepage": "https://agent.garrettstimpson.ca/",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/gary23w/agent-garrett/releases/download/v1.1.69/agent-garrett-v1.1.69-windows-x86_64.zip",
-            "hash": "d3b9bdded71ba976d52d130087d7aaf46433a7ed2c4582df4229c0adcd4d3a1b",
-            "extract_dir": "agent-garrett-v1.1.69-windows-x86_64"
+            "url": "https://github.com/gary23w/agent-garrett/releases/download/v1.1.70/agent-garrett-v1.1.70-windows-x86_64.zip",
+            "hash": "1aca3d4f2f512f26f3658089053832517f1cdf7f45791f7a730bda53a816ec9c",
+            "extract_dir": "agent-garrett-v1.1.70-windows-x86_64"
         },
         "arm64": {
-            "url": "https://github.com/gary23w/agent-garrett/releases/download/v1.1.69/agent-garrett-v1.1.69-windows-arm64.zip",
-            "hash": "88f55121acada5cd99dfe75ddf37e8925fff9c38b2bdcdfdf926afff01623e2d",
-            "extract_dir": "agent-garrett-v1.1.69-windows-arm64"
+            "url": "https://github.com/gary23w/agent-garrett/releases/download/v1.1.70/agent-garrett-v1.1.70-windows-arm64.zip",
+            "hash": "db67c530fbf181cb08b3f2ab03de0cda0d683173ca65b8498505d98cf5447d36",
+            "extract_dir": "agent-garrett-v1.1.70-windows-arm64"
         }
     },
     "pre_install": "if (Test-Path -LiteralPath \"$dir\\veil-install.txt\") { Remove-Item -LiteralPath \"$dir\\veil-install.txt\" -Force }",
