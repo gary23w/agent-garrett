@@ -758,9 +758,10 @@ fn reasonOffIndex(knob: ReasonOff) u8 {
 }
 
 /// The calls that keep their reasoning: the answer itself, the plan and the survey before it, and the verdict
-/// that judges the answer (with reasoning off it echoed the answer instead of DONE - ledger run H, turn 12).
+/// that judges the answer (with reasoning off it echoed the answer instead of DONE - ledger run H, turn 12). And the
+/// notes, which repeat the answer's last request: asked another way, the provider reads all of it as new.
 fn keepsReasoning(tag: []const u8) bool {
-    return std.mem.eql(u8, tag, "chat") or std.mem.eql(u8, tag, "plan") or std.mem.eql(u8, tag, "recon") or std.mem.eql(u8, tag, "loop");
+    return std.mem.eql(u8, tag, "chat") or std.mem.eql(u8, tag, "notes") or std.mem.eql(u8, tag, "plan") or std.mem.eql(u8, tag, "recon") or std.mem.eql(u8, tag, "loop");
 }
 
 /// The engine sets this for ONE next call on this thread: the continuation after a reply was cut at the
@@ -1087,7 +1088,7 @@ test "the reducing knob: learned from a silencing trial's shortened reply, sent 
     try std.testing.expect(p4.reduce and !p4.trial and p4.knob == .effort);
     try std.testing.expectEqualStrings(reasonOffFrag(.effort), p4.frag);
     try std.testing.expectEqualStrings(",\"reasoning_effort\":\"low\"", p4.frag);
-    for ([_][]const u8{ "chat", "plan", "recon", "loop" }) |tag| try std.testing.expectEqualStrings("", reasonOffFor(io, tag, m).frag); // the answer keeps its reasoning
+    for ([_][]const u8{ "chat", "notes", "plan", "recon", "loop" }) |tag| try std.testing.expectEqualStrings("", reasonOffFor(io, tag, m).frag); // the answer keeps its reasoning
     think_off_once = true;
     try std.testing.expect(reasonOffFor(io, "chat", m).reduce); // the one-shot override applies it, as it would a silencer
     try std.testing.expect(!think_off_once);
@@ -1883,8 +1884,13 @@ pub const Step = struct {
     // same verdict (conv c6b018d92, 2026-11-24: every refused stream was re-sent whole as a blocking call and refused
     // again, then re-asked twice more by the empty-reply routes). The caller changes what it sends instead.
     refused: bool = false,
+    // THE REPLY ENDED INSIDE A TOOL CALL: the hosted service finished the stream, and the only call in it has arguments
+    // that are not whole, which is what the output limit leaves. The call's name, gpa-owned ("" for every other reply).
+    // `calls` is empty and nothing ran. The caller asks again; the same request would be cut again.
+    cut_call: []u8 = &.{},
 
     pub fn deinit(self: *Step, gpa: std.mem.Allocator) void {
+        if (self.cut_call.len > 0) gpa.free(self.cut_call);
         gpa.free(self.content);
         gpa.free(self.reasoning);
         for (self.calls) |c| {
@@ -5384,6 +5390,25 @@ fn reconstructSseToolCalls(gpa: std.mem.Allocator, st: *const StreamState) []Too
     return calls.toOwnedSlice(gpa) catch &.{};
 }
 
+/// The Step for a finished stream none of whose calls can be used (Step.cut_call). Null when no call has a name.
+fn cutCallStep(gpa: std.mem.Allocator, st: *const StreamState) ?Step {
+    for (st.tool_accum.items) |a| {
+        if (a.name.items.len == 0) continue;
+        const name = gpa.dupe(u8, a.name.items) catch return null;
+        const content = gpa.dupe(u8, st.content.items) catch {
+            gpa.free(name);
+            return null;
+        };
+        const reasoning = gpa.dupe(u8, st.reasoning.items) catch {
+            gpa.free(name);
+            gpa.free(content);
+            return null;
+        };
+        return .{ .content = content, .reasoning = reasoning, .calls = &.{}, .ok = true, .truncated = true, .cut_call = name };
+    }
+    return null;
+}
+
 /// Close out a streamed call's attribution: stamp `now` and turn the caller's start anchor into a latency.
 fn streamAttrib(io: std.Io, tag: []const u8, model: []const u8, base_url: []const u8, t0_ns: i128) Attrib {
     const t1 = std.Io.Timestamp.now(io, .real);
@@ -5919,7 +5944,8 @@ fn streamAttempt(
             return step;
         }
         freeCalls(gpa, calls);
-        if (st.admitted) return stepErr(gpa, "The model returned an incomplete tool call. Please try again.");
+        // A stream that broke off is a fault to report. One that ended says the model stopped in the middle of its call.
+        if (st.admitted) return (if (incomplete) null else cutCallStep(gpa, &st)) orelse stepErr(gpa, "The model returned an incomplete tool call. Please try again.");
         return null;
     }
 
@@ -6987,6 +7013,28 @@ test "a declined call comes back refused and is sent ONCE: no blocking re-send, 
         try std.testing.expectEqualStrings(cs.content, s.content);
         try std.testing.expectEqual(@as(usize, 1), srv.countCalls("POST", "/chat/completions"));
     }
+}
+
+test "a call the output limit cut comes back as a cut call with what was reasoned, never as a call to run" {
+    const gpa = std.testing.allocator;
+    var cap: StreamCapture = .{};
+    defer cap.deinit(gpa);
+    var st = StreamState{ .native = false, .garrett_relay = true, .ctx = &cap, .on_delta = StreamCapture.onDelta };
+    defer st.deinit(gpa);
+    feedStream(&st, gpa, "data: {\"garrett_stage\":\"admitted\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n");
+    feedStream(&st, gpa, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"the total is 1180\"}}]}\n\n");
+    try std.testing.expect(cutCallStep(gpa, &st) == null); // no call at all
+    feedStream(&st, gpa, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.md\\\",\\\"content\\\":\\\"line one\"}}]}}]}\n\n");
+    feedStream(&st, gpa, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+    try std.testing.expect(st.finish_seen and st.saw_tool_calls and st.relayFailure() == null);
+    const calls = reconstructSseToolCalls(gpa, &st);
+    defer freeCalls(gpa, calls);
+    try std.testing.expectEqual(@as(usize, 0), calls.len);
+    var step = cutCallStep(gpa, &st).?;
+    defer step.deinit(gpa);
+    try std.testing.expect(step.ok and step.truncated and step.calls.len == 0);
+    try std.testing.expectEqualStrings("write_file", step.cut_call);
+    try std.testing.expectEqualStrings("the total is 1180", step.reasoning);
 }
 
 test "completeStream native parser: streams thinking + content, reconstructs a tool call, meters on done" {

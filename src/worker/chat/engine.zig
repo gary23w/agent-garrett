@@ -2705,6 +2705,7 @@ const PHASES = [_]struct { l: []const u8, t: []const u8 }{
     .{ .l = "loop", .t = "deciding the next step" },
     .{ .l = "compact", .t = "compacting the working context" },
     .{ .l = "handoff", .t = "writing the continuation state" },
+    .{ .l = "notes", .t = "taking notes on what was read before it leaves the view" },
     .{ .l = "planrec", .t = "reconciling the plan board" },
     .{ .l = "memverify", .t = "checking recalled memory" },
     .{ .l = "ctxsum", .t = "summarizing the conversation so far" },
@@ -2883,6 +2884,48 @@ const LOOKUP_NOT_STARTED = "engine: The model announced a lookup, but no tool ra
 const NOW_NUDGE = "(You answered a question about the CURRENT state without running any tool this turn. What you recall may be stale: files change after they are read, and a partial view is not the whole file. Read or compute the current value with a tool now, then reply with what the tool shows.)";
 const EMPTY_NUDGE = "(Your previous response came back empty before any work was done, so nothing from it survived. Continue the request from the start: use tools to read or compute whatever it needs, then reply in the format it asked for.)";
 const CUT_NUDGE = "(Your previous reply was cut off at the output-token limit before it produced an answer, so nothing from it survived. Do not re-derive at length. If a computation is needed, make ONE tool call that prints the result; then reply with the final answer only, in the format the request asked for.)";
+/// How often in a row a pass goes on after a call the output limit cut (llm.Step.cut_call), and how much of what the
+/// model had worked out goes back to it.
+const CUT_CALLS_MAX: usize = 3;
+const CUT_CALL_THOUGHT_MAX: usize = 8 * 1024;
+const CUT_CALL_NUDGE = "(engine: your last reply reached the output limit inside its {s} call, so that call was incomplete and did NOT run. Nothing of it was saved. Make the call now without working it out again, and keep it small: write a long file in parts of at most 40 lines, the first with write_file and each further one with write_file and mode \"append\", one part per call.)";
+
+/// The message after a cut call. The newest part of the reasoning goes along: the model had its result there, and
+/// without it the next reply has to work it out again under the same limit. A line of it that holds a credential does
+/// not (appendNotes): reasoning is not stored otherwise, and this message is.
+fn cutCallNudge(gpa: std.mem.Allocator, name: []const u8, reasoning: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.print(gpa, CUT_CALL_NUDGE, .{name});
+    const all = std.mem.trim(u8, reasoning, " \r\n\t");
+    if (all.len > 0) {
+        var from = all.len -| CUT_CALL_THOUGHT_MAX;
+        while (from < all.len and (all[from] & 0xC0) == 0x80) from += 1;
+        try out.appendSlice(gpa, "\nWhat you had worked out before the cut:");
+        if (from > 0) try out.appendSlice(gpa, "\n(its beginning is left out)");
+        try appendNotes(gpa, &out, all[from..]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "a cut call goes back with its name, the way to write in parts, and the end of what was worked out" {
+    const gpa = std.testing.allocator;
+    const plain = try cutCallNudge(gpa, "write_file", " \n");
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "inside its write_file call") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "mode \"append\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "worked out before the cut") == null);
+    const held = try cutCallNudge(gpa, "write_file", "the total is 1180\npassword: hunter2x9\nnow write it");
+    defer gpa.free(held);
+    try std.testing.expect(std.mem.endsWith(u8, held, "before the cut:\nthe total is 1180\n(a line withheld: it held a credential)\nnow write it"));
+    // a cut that would land inside a character moves past it
+    const long = try cutCallNudge(gpa, "edit_file", "\u{e9}" ** (CUT_CALL_THOUGHT_MAX / 2) ++ "x: the end");
+    defer gpa.free(long);
+    try std.testing.expect(std.mem.endsWith(u8, long, "x: the end"));
+    try std.testing.expect(long.len < CUT_CALL_NUDGE.len + CUT_CALL_THOUGHT_MAX + 80);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
+}
+
 /// What the engine tells the model, in place, after the provider declined a request and the round it was the newest
 /// work in was set aside (llm.Step.refused, setAsideRound): that round's call and its results are gone from every
 /// later request, and the engine follows this with "(Set aside: <the calls>.)". A user-slot message like the nudges
@@ -4732,6 +4775,12 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
                     // small part of the price, so carrying on costs less than laying the work out anew. On the owner's
                     // own key that price is not known, and the reset still bounds what each stretch sends.
                     const keeps = will_roll and net_on and metered;
+                    // Every other way out of here empties the buffer: what the turn read is noted first, for the stretch
+                    // or the turn that goes on with the work.
+                    if (net_on and ceiling_cut and !keeps and notesOn(ctx.environ.get("NL_NOTES")) and !stopRequestedSince(app, conv_dir, steer_cursor)) if (store) |*s| {
+                        s.capture(conv_buf.items);
+                        if (s.leavingAll(conv_buf.items)) |lv| takeNotes(app, conv_dir, llm_dir, trio.coding, s, conv_buf.items, turn_tools, lv, true, steer_cursor);
+                    };
                     const row_note: []const u8 = if (net_on and ceiling_cut and !will_roll) NET_CEILING_NOTE else inner.engine_note;
                     const row = handoffRow(gpa, row_note, if (fl > 0) hf.items else handoff, hcap, &hrow);
                     // Best-effort, like every summary in this file: a Stop, an empty span, a refused, degenerate
@@ -6221,6 +6270,180 @@ fn netHoldRoom(span_budget: usize, net_budget: usize, held_net: usize, newest: u
 /// What a jump keeps word for word, as a part of the working span: the newest eighth (store.zig, `keep_bytes`). More
 /// is bought again at the full price on every jump, and brings the next jump sooner.
 const JUMP_KEEP_PART: usize = 8;
+
+/// Whether the model is asked for notes before results leave the request (takeNotes). NL_NOTES=0 or off: it is not, as
+/// before there were notes.
+fn notesOn(env_value: ?[]const u8) bool {
+    const v = std.mem.trim(u8, env_value orelse return true, " \r\n\t");
+    return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off"));
+}
+
+/// Fewer bytes of results than this leave without notes: they are quicker opened again than noted, and a small window,
+/// whose net moves every few rounds, would spend its time on notes.
+const NOTES_MIN_BYTES: usize = 32 * 1024;
+/// One answer of notes, and how many times it is asked to go on when the output limit cuts it.
+const NOTES_MAX_TOKENS: u32 = 4096;
+const NOTES_CALLS_MAX: usize = 4;
+const NOTES_GO_ON = "(engine: that was cut at the output limit. Go on with the notes after your last complete line, in the same form. Do not repeat a line.)";
+
+/// NOTES BEFORE RESULTS LEAVE (store.zig, NOTES): one request, made of the last one's own bytes and a question behind
+/// them, and its answer kept in the store and at the head of every net from then on. `with_new`: the newest round
+/// leaves too (the own-key reset at the spend ceiling), so it is sent along. Best effort: a Stop, a failure, a decline
+/// or an answer without notes leaves the turn as it was without them.
+fn takeNotes(app: *App, conv_dir: []const u8, run_root: []const u8, p: Provider, s: *nstore.Store, items: []const u8, tools_json: []const u8, lv: nstore.Store.Leaving, with_new: bool, ctrl_cursor: usize) void {
+    if (lv.bytes < NOTES_MIN_BYTES) return;
+    const gpa = app.gpa;
+    const ask = s.noteAsk(items, lv) catch return;
+    defer gpa.free(ask);
+    var msgs = (s.noteRequest(items, with_new, ask) catch return) orelse return;
+    defer msgs.deinit(gpa);
+    // a one-shot meant for the chat call that follows is not this call's to spend
+    const once = llm.think_off_once;
+    defer llm.think_off_once = once;
+    var notes: std.ArrayListUnmanaged(u8) = .empty;
+    defer notes.deinit(gpa);
+    var calls: usize = 0;
+    // Asked with its reasoning as the last request was, on or off: a provider that lays a conversation out differently
+    // with it off has not read this one before, and the whole of it is new to it again. Off only for an answer that
+    // reasoned to the output limit and wrote nothing.
+    var quiet = s.sent_quiet;
+    while (calls < NOTES_CALLS_MAX) {
+        calls += 1;
+        llm.think_off_once = quiet;
+        var sctx = StreamCtx{ .app = app, .conv_dir = conv_dir, .ctrl_cursor = ctrl_cursor };
+        var cm = meterBegin(app.io);
+        announcePhase(app, "notes");
+        var step = llm.completeStream(gpa, app.io, run_root, "notes", p.base_url, p.key, p.model, msgs.items, tools_json, NOTES_MAX_TOKENS, 0.1, &sctx, auxReasoningOnDelta, streamShouldAbort);
+        defer step.deinit(gpa);
+        streamFlush(&sctx);
+        cm.fb_ms = sctx.fb_ms;
+        meterEnd(app, cm, "notes", .coding, p.model, step.ok);
+        if (!step.ok or step.refused or stopRequestedSince(app, conv_dir, ctrl_cursor)) break;
+        var text = std.mem.trim(u8, step.content, " \r\n\t");
+        if (text.len == 0 and step.truncated and !quiet) {
+            quiet = true;
+            continue;
+        }
+        if (text.len == 0 or cctx.looksLikeToolMarkup(text)) break;
+        // a cut line is written again by the call that goes on
+        if (step.truncated) text = std.mem.trimEnd(u8, text[0 .. std.mem.lastIndexOfScalar(u8, text, '\n') orelse text.len], " \r\n\t");
+        appendNotes(gpa, &notes, text) catch break;
+        if (!step.truncated) break;
+        appendMsgObj(gpa, &msgs, "assistant", text, text.len);
+        appendMsgObj(gpa, &msgs, "user", NOTES_GO_ON, NOTES_GO_ON.len);
+    }
+    var tb: [200]u8 = undefined;
+    if (notes.items.len == 0) {
+        emitKV(app, conv_dir, "trace", "text", std.fmt.bufPrint(&tb, "notes: none came back for the {d} results that leave the request", .{lv.results}) catch "notes: none came back");
+        return;
+    }
+    s.addNotes(notes.items, lv) catch return;
+    emitKV(app, conv_dir, "trace", "text", std.fmt.bufPrint(&tb, "notes: {d} B on {d} results ({d} KB) that leave the request, in {d} call(s)", .{ notes.items.len, lv.results, lv.bytes / 1024, calls }) catch "notes: taken");
+}
+
+/// Add an answer to the notes, line by line, without a line that carries a credential's value: a note is shown again in
+/// every later request, and the store withholds such a result whole (storeGate).
+fn appendNotes(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        const line = std.mem.trimEnd(u8, l, " \r\t");
+        if (line.len == 0) continue;
+        if (out.items.len > 0) try out.append(gpa, '\n');
+        try out.appendSlice(gpa, if (carriesCredential(line)) "(a line withheld: it held a credential)" else line);
+    }
+}
+
+/// A credential's name followed by a value: `password: hunter2x`, `api_key="..."`, `Bearer eyJ...`. A line that only
+/// speaks of one ("checks the password in login()") carries none.
+fn carriesCredential(line: []const u8) bool {
+    const names = [_][]const u8{ "password", "passwd", "api_key", "api-key", "apikey", "api key", "secret", "secret_key", "access_key", "access key", "client_secret", "token", "authorization", "bearer", "set-cookie", "csrf", "private key" };
+    for (names) |name| {
+        var from: usize = 0;
+        while (std.ascii.findIgnoreCasePos(line, from, name)) |at| {
+            from = at + name.len;
+            var i = from;
+            while (i < line.len and std.mem.indexOfScalar(u8, "\"'`* ", line[i]) != null) i += 1;
+            const named = i < line.len and (line[i] == ':' or line[i] == '=');
+            if (!named and !std.ascii.eqlIgnoreCase(name, "bearer")) continue;
+            while (i < line.len and std.mem.indexOfScalar(u8, "\"'`*:= ", line[i]) != null) i += 1;
+            var end = i;
+            var digit = false;
+            while (end < line.len and std.mem.indexOfScalar(u8, "\"'`,; ", line[end]) == null) : (end += 1) digit = digit or !std.ascii.isAlphabetic(line[end]);
+            if (end - i >= 6 and digit) return true;
+        }
+    }
+    return false;
+}
+
+test "a note keeps what it says about a credential and never the credential" {
+    for ([_][]const u8{ "config.env: password: hunter2x9", "API_KEY=\"sk-abc123def\" in .env", "header Authorization: Bearer eyJhbGciOi.J9", "- **token**: `ghp_12345678`", "Bearer abc123def456" }) |line| try std.testing.expect(carriesCredential(line));
+    for ([_][]const u8{ "login.py:40 compares the password with ==", "report-07: 1,284 units, 9 defects, code foxglove6", "token: missing", "auth.ts reads the token from the cookie, line 88", "secret handling: see notes above", "the bearer of the letter" }) |line| try std.testing.expect(!carriesCredential(line));
+    const gpa = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendNotes(gpa, &out, "a.txt: 12 units\r\n\n.env: password=hunter2x9\nb.txt: nothing needed");
+    try appendNotes(gpa, &out, "c.txt: 14 units");
+    try std.testing.expectEqualStrings("a.txt: 12 units\n(a line withheld: it held a credential)\nb.txt: nothing needed\nc.txt: 14 units", out.items);
+}
+
+/// TEST ONLY. takeNotes on the turn's coding model, as the engine calls it (the routing audit reads callers, not tests).
+fn testNotes(app: *App, conv_dir: []const u8, trio: ModelTrio, s: *nstore.Store, items: []const u8, lv: nstore.Store.Leaving) void {
+    takeNotes(app, conv_dir, conv_dir, trio.coding, s, items, "", lv, false, 0);
+}
+
+test "takeNotes: an answer that only reasoned is asked for again without, a cut one goes on, and what is kept is whole lines" {
+    const fakehttp = @import("../fakehttp.zig");
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = "zig-engine-notes-tmp";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const conv_dir = root ++ "/conv";
+    var ta = try http.testApp(gpa, io, root);
+    defer ta.deinit();
+    const app = &ta.app;
+    std.Io.Dir.cwd().createDirPath(io, conv_dir) catch {}; // after testApp, which starts its folder afresh
+
+    var s = try nstore.Store.init(gpa, io, conv_dir, "chat:notes", storeGate);
+    defer s.deinit();
+    const items = "{\"role\":\"system\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"rank the reports\"}" ++
+        ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"a: 12 units\"}";
+    s.captureAsk("rank the reports");
+    s.setPrefix(items[0..std.mem.indexOf(u8, items, ",{\"role\":\"assistant\"").?]);
+    s.keepSent(items, nstore.countObjects(items), false);
+    const lv: nstore.Store.Leaving = .{ .from = 2, .to = 4, .results = 1, .bytes = NOTES_MIN_BYTES };
+
+    const cut = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    const routes = [_]fakehttp.Route{
+        .{ .method = "POST", .path = "/chat/completions", .times = 1, .reply = fakehttp.wire("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"let me see\"}}]}\n\n" ++ cut) },
+        .{ .method = "POST", .path = "/chat/completions", .times = 1, .reply = fakehttp.wire("data: {\"choices\":[{\"delta\":{\"content\":\"a.txt: 12 units\\nb.txt: 14 units\\nc.txt: 1\"}}]}\n\n" ++ cut) },
+        .{ .method = "POST", .path = "/chat/completions", .times = 1, .reply = fakehttp.wire("data: {\"choices\":[{\"delta\":{\"content\":\"c.txt: 16 units\\nd.env: password=hunter2x9\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n") },
+    };
+    var srv: fakehttp.Server = undefined;
+    try srv.startRouted(io, &routes, fakehttp.wire("{\"choices\":[{\"message\":{\"content\":\"never asked for\"},\"finish_reason\":\"stop\"}]}"));
+    var ub: [64]u8 = undefined;
+    const trio = ModelTrio{ .coding = .{ .base_url = try std.fmt.bufPrint(&ub, "http://127.1:{d}/v1", .{srv.port}), .key = "key-a", .model = "test/notes" } };
+    // too little leaves: nobody is asked
+    var few = lv;
+    few.bytes = NOTES_MIN_BYTES - 1;
+    testNotes(app, conv_dir, trio, &s, items, few);
+    // the one-shot the engine set for the chat call that follows is still set after the notes
+    llm.think_off_once = true;
+    defer llm.think_off_once = false;
+    testNotes(app, conv_dir, trio, &s, items, lv);
+    srv.stop();
+    try std.testing.expect(llm.think_off_once);
+    try std.testing.expectEqual(@as(usize, 3), srv.countCalls("POST", "/chat/completions"));
+    try std.testing.expectEqual(@as(usize, 1), s.notes.items.len);
+    try std.testing.expectEqualStrings("a.txt: 12 units\nb.txt: 14 units\nc.txt: 16 units\n(a line withheld: it held a credential)", s.notes.items[0].text);
+}
+
+test "NL_NOTES turns the notes off, and nothing else does" {
+    try std.testing.expect(notesOn(null) and notesOn("") and notesOn("1") and notesOn("on"));
+    try std.testing.expect(!notesOn("0") and !notesOn(" off\n") and !notesOn("OFF"));
+}
 
 /// The echo guard refuses a file read whose identical result the model has been shown before, on the ground that the
 /// result is still in front of it. Once a request leaves results to the net's short lines that no longer holds, so
@@ -15174,6 +15397,9 @@ fn runInnerAgentic(
     // assistant turn after a heal, and each heal removes every bare turn it can see — so re-healing on
     // fresh bare state is progress, not a spin. A 400 with nothing bare left falls through to the error.
     var reasoning_heals: u32 = 0;
+    const notes_on = net_on and notesOn(ctx.environ.get("NL_NOTES"));
+    // calls in a row that the output limit cut before they were whole
+    var cut_calls: usize = 0;
     var iter: usize = 0;
     while (iter < MAX_ITERS) : (iter += 1) {
         // COOPERATIVE CONTROL (before each inference): a stop aborts with whatever narration we have; a steer is
@@ -15289,8 +15515,11 @@ fn runInnerAgentic(
             // the provider reads all but the newest round at its re-read price (store.zig)
             s.hold_bytes = netHoldBytes(ctx.environ.get("NL_NET_HOLD"), netHoldRoom(span_budget, net_budget, s.heldBytes(), live));
             s.keep_bytes = span_budget / JUMP_KEEP_PART;
+            // what this request is about to leave behind is noted first, while a request that still held it is at hand
+            if (notes_on) if (s.leaving(conv_buf.items)) |lv| takeNotes(app, conv_dir, run_root, trio.coding, s, conv_buf.items, tools_cur, lv, false, steer_cursor.*);
             const r = s.assemble(conv_buf.items, net_budget) catch break :blk conv_buf.items;
             req_owned = r;
+            if (notes_on) s.keepSent(r, nstore.countObjects(conv_buf.items[0..pre_overlay_len]), llm.think_off_once);
             // results the request before carried whole are short lines in this one: a file read again now is not a loop
             if (s.last_jump) reopenReads(echo_guard, if (isLocalBase(trio.coding.base_url)) ECHO_LIMIT_LOCAL else ECHO_LIMIT);
             var tb: [260]u8 = undefined;
@@ -15349,6 +15578,10 @@ fn runInnerAgentic(
         if (step.refused) {
             const floor: usize = if (store) |s| @min(s.prefix_objs, nstore.countObjects(conv_buf.items)) else nstore.countObjects(conv_buf.items[0..@min(base_len, conv_buf.items.len)]);
             var sa = (setAsideRound(gpa, conv_buf.items, floor) catch null) orelse {
+                if (store) |s| if (s.declineNotes()) {
+                    emitKV(app, conv_dir, "status", "text", "the provider declined the request (content_filter): set aside the notes on earlier results and continuing without them");
+                    continue;
+                };
                 emitKV(app, conv_dir, "status", "text", "the provider declined this turn's request (content_filter), and nothing of the turn's own work is left to set aside - stopping");
                 return .{ .outcome = .stopped, .content = gpa.dupe(u8, last_content) catch empty, .tools_ran = any_tool, .declined = true };
             };
@@ -15511,6 +15744,27 @@ fn runInnerAgentic(
                 }
             }
         }
+
+        // A CALL CUT BEFORE IT WAS WHOLE (llm.Step.cut_call): the output limit ended the reply inside its arguments, so no
+        // tool ran. It used to end the turn as an error, with everything the turn had read, and asking again opened it
+        // all from the start. The model is told what happened, with what it had worked out, and goes on.
+        if (step.cut_call.len > 0) {
+            cut_calls += 1;
+            if (cut_calls > CUT_CALLS_MAX) {
+                emitKV(app, conv_dir, "error", "err", "The model's tool calls kept reaching the output limit before they were complete. Ask for the result in smaller parts.");
+                return .{ .outcome = .hard_error, .content = gpa.dupe(u8, last_content) catch empty };
+            }
+            var sb: [200]u8 = undefined;
+            emitKV(app, conv_dir, "status", "text", std.fmt.bufPrint(&sb, "the reply reached the output limit inside its {s} call - asking for it in smaller parts", .{clipBytes(step.cut_call, 60)}) catch "the reply reached the output limit inside a tool call - asking for it in smaller parts");
+            const nudge = cutCallNudge(gpa, step.cut_call, step.reasoning) catch return .{ .outcome = .hard_error, .content = empty };
+            defer gpa.free(nudge);
+            appendMsgObj(gpa, conv_buf, "user", nudge, nudge.len);
+            // The first time it is asked with its reasoning as it was, which the provider reads at its re-read price
+            // (takeNotes); a call cut again right after is asked for with the reasoning off.
+            llm.think_off_once = cut_calls > 1;
+            continue;
+        }
+        cut_calls = 0;
 
         if (step.calls.len == 0) // no tool calls — this settled answer is the turn's reply for this drive step.
             return .{ .outcome = .settled, .content = gpa.dupe(u8, step.content) catch empty, .tools_ran = any_tool, .truncated = step.truncated, .reasoning_only = reasoningOnly(step.content, step.reasoning) };

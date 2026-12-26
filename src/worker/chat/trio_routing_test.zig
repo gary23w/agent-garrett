@@ -60,6 +60,9 @@ const EXPECTED = [_]struct { label: []const u8, role: Role, review_gated: bool =
     // The empty-answer rescue: one tool-free re-ask for plain text. CODING because it finishes the answer
     // stream's own job — same conversation, same voice — not a cheap rewrite or a fresh judgement.
     .{ .label = "rescue", .role = .coding },
+    // The notes on results that are about to leave the request. CODING, and it has to be: it is the answer stream's own
+    // last request with one question behind it, which only the model that just read it reads at its re-read price.
+    .{ .label = "notes", .role = .coding },
     .{ .label = "loop", .role = .prompting }, // the auto-loop self-prompt-back drive
     .{ .label = "plan", .role = .thinking },
     .{ .label = "reflect", .role = .thinking },
