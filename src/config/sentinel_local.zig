@@ -90,6 +90,7 @@ const Live = struct {
 var live: Live = .{};
 var mu: std.Io.Mutex = .init;
 var files_mu: std.Io.Mutex = .init; // settings.json and verdicts.jsonl: read, change, write as one step
+var child_mu: std.Io.Mutex = .init; // starting or stopping the child, from the first check to the last: taken before the others
 var exited = std.atomic.Value(bool).init(true);
 var quit = std.atomic.Value(bool).init(false);
 var environ_ptr: ?*const std.process.Environ.Map = null;
@@ -271,13 +272,13 @@ fn waiter(io: std.Io) void {
         _ = c.wait(io) catch {};
     }
     mu.lockUncancelable(io);
+    exited.store(true, .monotonic); // before anyone can see it is not running and start the next one
     live.running = false;
     if (!live.stopping) put(&live.err, &live.err_len, "The sentinel stopped by itself.");
     mu.unlock(io);
-    exited.store(true, .monotonic);
 }
 
-/// Start the child. Null on success, else why not.
+/// Start the child. Null on success, else why not. The caller holds child_mu.
 fn start(app: *App, a: std.mem.Allocator, s: Settings) ?[]const u8 {
     const io = app.io;
     const env = environ_ptr orelse return "This server was not given an environment to start the sentinel in.";
@@ -327,6 +328,10 @@ fn waitExit(tenths: usize) bool {
 /// then ended; the waiter thread seeing the exit is the proof it is gone.
 fn stop(app: *App) void {
     const io = app.io;
+    // Without this the loop saw the old child gone and started the next one while this was still waiting: that
+    // one was then forgotten, ran on beside its successor, and could no longer be turned off.
+    child_mu.lockUncancelable(io);
+    defer child_mu.unlock(io);
     var bb: [520]u8 = undefined;
     var bin: []const u8 = "";
     var had = false;
@@ -415,6 +420,41 @@ pub fn isPaused(c: Case) bool {
         if (std.mem.indexOf(u8, act, "paused") != null) paused = true;
     }
     return paused;
+}
+
+/// Whether the agent itself ended the case's program when it caught it.
+pub fn isEnded(c: Case) bool {
+    for (c.actions) |act| if (std.mem.indexOf(u8, act, "stopped") != null) return true;
+    return false;
+}
+
+/// The case ids in the agent's own record of what it holds frozen now. A line in cases.jsonl only says that a
+/// program was paused at the time: it is let continue when the sentinel is switched off or the app closes.
+pub fn parseFrozen(a: std.mem.Allocator, text: []const u8) []const []const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return &.{};
+    if (v != .object) return &.{};
+    var found: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (v.object.keys()) |key| if (keyOk(key)) found.append(a, key) catch break;
+    return found.items;
+}
+
+fn readFrozen(app: *App, a: std.mem.Allocator) []const []const u8 {
+    var pb: [700]u8 = undefined;
+    const path = inDir(app, &pb, "state/sentinel-paused.json") orelse return &.{};
+    const text = std.Io.Dir.cwd().readFileAlloc(app.io, path, a, .limited(1 << 20)) catch return &.{};
+    return parseFrozen(a, text);
+}
+
+fn isFrozen(c: Case, frozen: []const []const u8) bool {
+    if (!isPaused(c)) return false;
+    for (frozen) |key| if (std.mem.eql(u8, key, c.key)) return true;
+    return false;
+}
+
+/// Whether the case's program is frozen now and waits for the owner: nobody has decided it, or the judge left it.
+pub fn isWaiting(c: Case, v: Verdict, frozen: []const []const u8) bool {
+    if (!isFrozen(c, frozen)) return false;
+    return v.action.len == 0 or std.mem.eql(u8, v.action, "hold") or std.mem.eql(u8, v.action, "confirm");
 }
 
 /// What was decided about a case here, by the judge or by the owner.
@@ -550,10 +590,12 @@ fn judge(app: *App, a: std.mem.Allocator, s: Settings) void {
         break :blk bb[0..live.bin_len];
     };
     if (bin.len == 0) return;
+    const frozen = readFrozen(app, a);
+    if (frozen.len == 0) return;
     const verdicts = readVerdicts(app, a);
-    for (readCases(app, a, CASES_SHOWN)) |c| {
+    for (readCases(app, a, std.math.maxInt(usize))) |c| {
         if (quit.load(.monotonic)) return;
-        if (!isPaused(c) or verdictOn(verdicts, c.key, c.at) != null) continue;
+        if (!isFrozen(c, frozen) or verdictOn(verdicts, c.key, c.at) != null) continue;
         const model = garrett_model.resolve(app, s.uid, a) orelse return setJudgeErr(io, "No model is available to judge paused programs.", now + JUDGE_RETRY_S);
         var db: [700]u8 = undefined;
         const dir = inDir(app, &db, "") orelse return;
@@ -576,21 +618,30 @@ fn tick(app: *App) void {
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const s = readSettings(app, a);
-    if (!s.want_on) return;
     const io = app.io;
-    mu.lockUncancelable(io);
-    const running = live.running;
-    const ran = nowS(io) - live.started_at;
-    const again = restartOk(live.restarts, ran);
-    if (!running and again) live.restarts = if (ran >= HEALTHY_S) 1 else live.restarts + 1;
-    mu.unlock(io);
-    if (running) {
-        if (s.judge) judge(app, a, s);
+    if (isRunning(io)) {
+        const s = readSettings(app, a);
+        if (s.want_on and s.judge) judge(app, a, s);
         return;
     }
+    child_mu.lockUncancelable(io);
+    defer child_mu.unlock(io);
+    // Read again under the lock: a stop, a new mode or the end of the app may have come first.
+    const s = readSettings(app, a);
+    if (!s.want_on or quit.load(.monotonic) or isRunning(io)) return;
+    mu.lockUncancelable(io);
+    const ran = nowS(io) - live.started_at;
+    const again = restartOk(live.restarts, ran);
+    if (again) live.restarts = if (ran >= HEALTHY_S) 1 else live.restarts + 1;
+    mu.unlock(io);
     if (!again) return;
     if (start(app, a, s)) |why| setErr(io, why);
+}
+
+fn isRunning(io: std.Io) bool {
+    mu.lockUncancelable(io);
+    defer mu.unlock(io);
+    return live.running;
 }
 
 fn loop(app: *App) void {
@@ -655,21 +706,29 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try http.jstr(a, &out, live.judge_err[0..live.judge_err_len]);
     }
     try out.appendSlice(a, ",\"cases\":[");
-    const cases = readCases(app, a, CASES_SHOWN);
-    const verdicts = readVerdicts(app, a);
-    var i = cases.len;
-    while (i > 0) {
-        i -= 1;
-        if (i + 1 < cases.len) try out.append(a, ',');
-        try putCase(a, &out, cases[i], verdictOn(verdicts, cases[i].key, cases[i].at) orelse .{});
-    }
+    try putCases(a, &out, readCases(app, a, std.math.maxInt(usize)), readVerdicts(app, a), readFrozen(app, a), CASES_SHOWN);
     try out.appendSlice(a, "]}");
     res.body = try res.arena.dupe(u8, out.items);
 }
 
-/// One case as a JSON object, with what was decided about it.
-fn putCase(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), c: Case, v: Verdict) !void {
-    try out.print(a, "{{\"at\":{d},\"paused\":{},\"key\":\"{s}\",\"level\":", .{ c.at, isPaused(c), c.key });
+/// The newest `max` cases, newest first, and after them every older one that still waits for the owner.
+fn putCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cases: []const Case, verdicts: []const Verdict, frozen: []const []const u8, max: usize) !void {
+    var i = cases.len;
+    var n: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        const v = verdictOn(verdicts, cases[i].key, cases[i].at) orelse Verdict{};
+        if (cases.len - i > max and !isWaiting(cases[i], v, frozen)) continue;
+        if (n > 0) try out.append(a, ',');
+        try putCase(a, out, cases[i], v, frozen);
+        n += 1;
+    }
+}
+
+/// One case as a JSON object, with what was decided about it. `paused` is what was done when it was caught;
+/// `waiting` is whether its program is frozen now with the owner to decide.
+fn putCase(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), c: Case, v: Verdict, frozen: []const []const u8) !void {
+    try out.print(a, "{{\"at\":{d},\"paused\":{},\"ended\":{},\"waiting\":{},\"key\":\"{s}\",\"level\":", .{ c.at, isPaused(c), isEnded(c), isWaiting(c, v, frozen), c.key });
     try http.jstr(a, out, c.level);
     try out.appendSlice(a, ",\"name\":");
     try http.jstr(a, out, c.name);
@@ -715,10 +774,10 @@ pub fn asksStatus(gpa: std.mem.Allocator, name: []const u8, args_json: []const u
 }
 
 /// What a chat turn is told about the sentinel run here. `cases` are oldest first, as parseCases gives them.
-pub fn localText(a: std.mem.Allocator, running: bool, mode: []const u8, version: []const u8, err: []const u8, cases: []const Case, verdicts: []const Verdict) ![]const u8 {
+pub fn localText(a: std.mem.Allocator, running: bool, mode: []const u8, version: []const u8, err: []const u8, cases: []const Case, verdicts: []const Verdict, frozen: []const []const u8) ![]const u8 {
     var waiting: usize = 0;
     for (cases) |c| {
-        if (isPaused(c) and verdictOn(verdicts, c.key, c.at) == null) waiting += 1;
+        if (isWaiting(c, verdictOn(verdicts, c.key, c.at) orelse .{}, frozen)) waiting += 1;
     }
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try out.appendSlice(a, "SENTINEL ON THIS COMPUTER. This app runs the sentinel agent on this computer itself. It is not enrolled " ++
@@ -734,13 +793,7 @@ pub fn localText(a: std.mem.Allocator, running: bool, mode: []const u8, version:
     try out.appendSlice(a, ",\"error\":");
     try http.jstr(a, &out, err);
     try out.print(a, ",\"cases_on_record\":{d},\"paused_waiting_for_the_owner\":{d},\"latest_cases\":[", .{ cases.len, waiting });
-    var i = cases.len;
-    var told: usize = 0;
-    while (i > 0 and told < TOLD) : (told += 1) {
-        i -= 1;
-        if (told > 0) try out.append(a, ',');
-        try putCase(a, &out, cases[i], verdictOn(verdicts, cases[i].key, cases[i].at) orelse .{});
-    }
+    try putCases(a, &out, cases, verdicts, frozen, TOLD);
     try out.appendSlice(a, "]}");
     return out.items;
 }
@@ -770,7 +823,7 @@ pub fn withLocal(app: *App, owner: bool, name: []const u8, args_json: []const u8
         app.gpa.free(res);
         return summary;
     }
-    const text = localText(a, running, s.mode, version[0..vn], err[0..en], readCases(app, a, CASES_SHOWN), readVerdicts(app, a)) catch return res;
+    const text = localText(a, running, s.mode, version[0..vn], err[0..en], readCases(app, a, std.math.maxInt(usize)), readVerdicts(app, a), readFrozen(app, a)) catch return res;
     const both = std.mem.concat(app.gpa, u8, &.{ res, "\n\n", text }) catch return res;
     app.gpa.free(res);
     return both;
@@ -966,6 +1019,35 @@ test "the cases are one for each id, its latest line, and a damaged line is pass
     try tt.expect(!isPaused(.{}));
 }
 
+test "a case waits only while the agent holds its program frozen, and an old one that waits is still listed" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const K3 = "00000000000000000000000000000003";
+    const cases = parseCases(a, "{\"at\":100,\"key\":\"" ++ K1 ++ "\",\"name\":\"held\",\"actions\":[\"paused\"]}\n" ++
+        "{\"at\":110,\"key\":\"" ++ K2 ++ "\",\"name\":\"let go\",\"actions\":[\"paused\"]}\n" ++
+        "{\"at\":120,\"key\":\"" ++ K3 ++ "\",\"name\":\"ended\",\"actions\":[\"stopped\"]}\n", 30);
+    const frozen = parseFrozen(a, "{\"" ++ K1 ++ "\":{\"members\":[[7,1]]},\"" ++ K3 ++ "\":{},\"odd\":{}}");
+    try tt.expectEqual(@as(usize, 2), frozen.len);
+    try tt.expect(isWaiting(cases[0], .{}, frozen) and isWaiting(cases[0], .{ .action = "hold" }, frozen));
+    for ([_][]const u8{ "stop", "release", "trust" }) |done| try tt.expect(!isWaiting(cases[0], .{ .action = done }, frozen));
+    try tt.expect(!isWaiting(cases[1], .{}, frozen) and !isWaiting(cases[2], .{}, frozen) and !isWaiting(cases[0], .{}, &.{}));
+    try tt.expect(isEnded(cases[2]) and !isEnded(cases[0]));
+    for ([_][]const u8{ "", "[]", "{", "7" }) |bad| try tt.expectEqual(@as(usize, 0), parseFrozen(a, bad).len);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.append(a, '[');
+    try putCases(a, &out, cases, &.{}, frozen, 1);
+    try out.append(a, ']');
+    const Shown = struct { name: []const u8, paused: bool, ended: bool, waiting: bool };
+    const shown = try std.json.parseFromSliceLeaky([]const Shown, a, out.items, .{ .ignore_unknown_fields = true });
+    try tt.expectEqual(@as(usize, 2), shown.len);
+    try tt.expectEqualStrings("ended", shown[0].name);
+    try tt.expect(shown[0].ended and !shown[0].waiting);
+    try tt.expectEqualStrings("held", shown[1].name);
+    try tt.expect(shown[1].paused and shown[1].waiting);
+}
+
 test "a verdict settles the catch it followed, not a later catch of the same program" {
     var arena = std.heap.ArenaAllocator.init(tt.allocator);
     defer arena.deinit();
@@ -998,18 +1080,21 @@ test "a chat turn is told the sentinel here runs, its newest cases first, and ho
     const cases = parseCases(a, "{\"at\":100,\"key\":\"" ++ K1 ++ "\",\"level\":\"high\",\"name\":\"old\\\"one\",\"actions\":[\"paused\"]}\n" ++
         "{\"at\":200,\"key\":\"" ++ K2 ++ "\",\"level\":\"high\",\"name\":\"newer\",\"actions\":[\"paused\"]}\n", 30);
     const verdicts = parseVerdicts(a, "{\"key\":\"" ++ K1 ++ "\",\"at\":110,\"action\":\"hold\",\"by\":\"judge\"}\n");
-    const text = try localText(a, true, "pause", "1.8.1", "", cases, verdicts);
+    const frozen = parseFrozen(a, "{\"" ++ K1 ++ "\":{\"members\":[[7,1]],\"at\":100.5},\"" ++ K2 ++ "\":{\"members\":[[8,1]]}}");
+    const text = try localText(a, true, "pause", "1.8.1", "", cases, verdicts, frozen);
     const json = text[std.mem.indexOfScalar(u8, text, '\n').? + 1 ..];
     const Told = struct { running: bool, mode: []const u8, agent_version: []const u8, cases_on_record: usize, paused_waiting_for_the_owner: usize, latest_cases: []const struct { name: []const u8, paused: bool, verdict: []const u8 } };
     const told = try std.json.parseFromSliceLeaky(Told, a, json, .{ .ignore_unknown_fields = true });
     try tt.expect(told.running);
     try tt.expectEqualStrings("1.8.1", told.agent_version);
     try tt.expectEqual(@as(usize, 2), told.cases_on_record);
-    try tt.expectEqual(@as(usize, 1), told.paused_waiting_for_the_owner); // the older one has the judge's hold
+    try tt.expectEqual(@as(usize, 2), told.paused_waiting_for_the_owner); // the judge's hold leaves it to the owner
+    const after = try localText(a, true, "pause", "1.8.1", "", cases, verdicts, &.{}); // the app was closed in between
+    try tt.expect(std.mem.indexOf(u8, after, "\"paused_waiting_for_the_owner\":0") != null);
     try tt.expectEqualStrings("newer", told.latest_cases[0].name);
     try tt.expectEqualStrings("old\"one", told.latest_cases[1].name);
     try tt.expectEqualStrings("hold", told.latest_cases[1].verdict);
-    const none = try localText(a, false, "report", "", "the agent exited", &.{}, &.{});
+    const none = try localText(a, false, "report", "", "the agent exited", &.{}, &.{}, &.{});
     try tt.expect(std.mem.indexOf(u8, none, "\"running\":false") != null and std.mem.indexOf(u8, none, "\"latest_cases\":[]") != null);
 }
 
@@ -1049,6 +1134,32 @@ test "the judge ends a program only on a highly confident stop, and never lets o
         try tt.expectEqual(Action.hold, verdictAction(.{ .rec = .hold, .conf = c }));
     }
     try tt.expectEqual(Action.hold, verdictAction(.{}));
+}
+
+test "nothing is started while a stop is under way, nor after the switch went off in the meantime" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-sentinel-local-turn-tmp");
+    defer ta.deinit();
+    const was = live;
+    defer live = was;
+    live = .{};
+    // No program there: a start that is tried leaves its reason in live.err.
+    writeSettings(&ta.app, .{ .want_on = true, .bin = "/no-such-folder/garrett" });
+    child_mu.lockUncancelable(io);
+    const th = try std.Thread.spawn(.{}, tick, .{&ta.app});
+    bu.sleepMs(200);
+    const early = live.err_len;
+    writeSettings(&ta.app, .{ .want_on = false, .bin = "/no-such-folder/garrett" });
+    child_mu.unlock(io);
+    th.join();
+    try tt.expectEqual(@as(usize, 0), early);
+    try tt.expectEqual(@as(usize, 0), live.err_len);
+    writeSettings(&ta.app, .{ .want_on = true, .bin = "/no-such-folder/garrett" });
+    tick(&ta.app);
+    try tt.expect(live.err_len > 0);
 }
 
 test "a child that keeps exiting is started three times in a row, then again five minutes after its last start" {

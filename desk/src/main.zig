@@ -1902,9 +1902,9 @@ fn pumpTray(store: *Store, tray: *tray_mod.Tray, gpa: std.mem.Allocator) void {
         }
     }
 
-    if (!notify_on) return;
-    var k: usize = 0;
-    while (k < send_n) : (k += 1) tray.notify(gpa, garrett_setup.product, "Open the app to review an update.", to_send[k].accent);
+    for (to_send[0..send_n]) |*n| {
+        if (n.asks) tray.notify(gpa, garrett_setup.product, "The sentinel paused a program. It waits for your answer in the app.", n.accent) else if (notify_on) tray.notify(gpa, garrett_setup.product, "Open the app to review an update.", n.accent);
+    }
 }
 
 // -------------------------------------------------------------------------------- input
@@ -2295,6 +2295,18 @@ fn wordJumpRight(f: *const Ui.Field) usize {
 
 // -------------------------------------------------------------------------------- tab bar
 
+/// How many programs are held frozen until the owner answers, here and on the account's other computers.
+fn sentinelWaiting(store: *Store) usize {
+    store.lock();
+    defer store.unlock();
+    return store.local_sentinel.waiting + store.sentinel_cases.waiting;
+}
+
+/// The label of the way to those programs, with their number while there are any.
+fn waitingLabel(label: [:0]const u8, waiting: usize) [:0]const u8 {
+    return if (waiting == 0) label else t.z("{s} ({d})", .{ label, waiting });
+}
+
 /// The web chat: Agent Garrett's own, on the account the desk signs in to.
 pub const web_chat_url = "https://agent.garrettstimpson.ca/chat";
 
@@ -2302,7 +2314,7 @@ fn drawTabbar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, TITLE_H, @intFromFloat(sw), TAB_H, t.bg_dark);
     t.hline(0, TITLE_H + TAB_H - 1, @intFromFloat(sw), t.border);
-    const labels = [_][:0]const u8{ "Dashboard", "Chat", "Tasks", "Swarm", "Settings" };
+    const labels = [_][:0]const u8{ "Dashboard", "Chat", "Tasks", "Swarm", waitingLabel("Settings", sentinelWaiting(store)) };
     const tabs = [_]Tab{ .dashboard, .chat, .scheduled, .swarm, .settings };
     var widths: [labels.len]f32 = undefined;
     for (labels, 0..) |label, i| widths[i] = t.tabW(label);
@@ -4322,7 +4334,14 @@ fn drawSignIn(store: *Store) void {
     }
     y = helpPara("Sign in to open your workspace.", x, y, colw) + t.GAP;
     y = drawBrowserSignIn(store, x, y, colw);
-    if (g.err_len > 0) _ = helpPara(g.errStr(), x, y, colw);
+    if (g.err_len > 0) y = helpPara(g.errStr(), x, y, colw);
+    // Signed out, Settings is not reachable, and a program the sentinel froze still waits for its owner.
+    store.lock();
+    const local = store.local_sentinel;
+    store.unlock();
+    if (local.waiting == 0) return;
+    y = helpPara("The sentinel paused a program on this computer. It stays paused until you answer.", x, y + t.GAP, colw) + t.GAP;
+    _ = drawSentinelCases(store, &local, x, y, colw, .waiting, .here);
 }
 
 /// The browser sign-in: one button, and what it is waiting for. Returns the y below.
@@ -4955,6 +4974,7 @@ test "Sentinel consent belongs to the selected mode and current service access" 
 const SentinelSnap = struct {
     service: garrett_setup.Sentinel,
     local: garrett_setup.LocalSentinel,
+    cases: garrett_setup.LocalSentinel, // of the account's computers
     state: garrett_setup.SentinelRun.State,
     gen: u32,
     left_s: i64,
@@ -4971,6 +4991,7 @@ fn sentinelSnap(store: *Store) SentinelSnap {
     return .{
         .service = store.garrett_sentinel,
         .local = store.local_sentinel,
+        .cases = store.sentinel_cases,
         .state = r.state,
         .gen = r.gen,
         .left_s = r.left_s,
@@ -5015,6 +5036,13 @@ fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     if (t.buttonEx(modes.next(t.btnW(paid, t.BTN_MD)), paid, t.blue, available, if (active == .service) .solid else .tonal))
         panel.select(.service);
     var y = modes.y + t.BTN_MD + t.GAP;
+    const more = for (snap.cases.rows[0..snap.cases.n]) |*r| {
+        if (!r.waiting) break true;
+    } else false;
+    if (more) {
+        y = helpPara("Caught on the computers where Sentinel is installed for your account:", x, y, colw) + 4;
+        y = drawSentinelCases(store, &snap.cases, x, y, colw, .rest, .account);
+    }
     if (panel.mode == .service) {
         if (snap.local.running) y = helpPara("Manual protection is running on this computer. Open Manual to review cases or turn it off.", x, y, colw) + t.GAP;
         return drawSentinelService(store, &snap, x, y, colw);
@@ -5139,14 +5167,15 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
     const next = drawSentinelResponse(x, &y, colw, &garrett_setup.local_modes, mode);
     if (next != mode) store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "mode", garrett_setup.local_modes[next].id));
 
+    // Chat can read shared cases whatever the sentinel does with a program, so the switch is here for every choice.
+    if (sentinelOption(x, &y, colw, garrett_setup.local_judge, "Share cases with hosted AI", s.judge))
+        store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "judge", if (s.judge) "false" else "true"));
+    y = helpPara(if (mode == 0) garrett_setup.local_judge_about else garrett_setup.local_share_about, x, y, colw);
     if (mode == 0) {
-        if (sentinelOption(x, &y, colw, garrett_setup.local_judge, "Share cases with hosted AI", s.judge))
-            store.pushCmd(store_mod.mkCmd(.sentinel_local_set, "judge", if (s.judge) "false" else "true"));
-        y = helpPara(garrett_setup.local_judge_about, x, y, colw);
         if (s.judge and !s.model_ready) y = helpPara(if (privateMode(store)) "The hosted AI reviews cases again after you switch back to Agent Garrett." else "No model is available to judge paused programs.", x, y, colw);
         if (s.judge and s.judge_err.len > 0) y = helpPara(s.judge_err.str(), x, y, colw);
-        y += t.GAP;
     }
+    y += t.GAP;
 
     if (s.want_on) {
         const off = "Turn off manual protection";
@@ -5164,19 +5193,26 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
     flabel(x, y, "CASES");
     y += 20;
     if (s.n == 0) return helpPara("No cases yet.", x, y, colw) + t.GAP * 2;
+    return drawSentinelCases(store, s, x, y, colw, .rest, .here);
+}
+
+/// One sentinel's cases: the ones that wait for the owner with their buttons, or the rest. `here` is the sentinel this
+/// app runs, `account` the computers where Sentinel is installed for the account.
+fn drawSentinelCases(store: *Store, s: *const garrett_setup.LocalSentinel, x: f32, y0: f32, colw: f32, which: enum { waiting, rest }, whose: enum { here, account }) f32 {
+    var y = y0;
     var pressed: ?usize = null;
     var answer: []const u8 = "";
     for (s.rows[0..s.n], 0..) |*r, i| {
-        const waiting = r.waiting();
-        const v = r.verdict.str();
-        const state: []const u8 = if (waiting) "paused, waiting for you" else if (std.mem.eql(u8, v, "stop")) (if (std.mem.eql(u8, r.by.str(), "judge")) "ended by the model" else "ended by you") else if (std.mem.eql(u8, v, "release")) "let continue by you" else if (std.mem.eql(u8, v, "trust")) "yours: left alone" else if (r.paused) "paused" else "reported";
+        const waiting = r.waiting;
+        if (waiting != (which == .waiting)) continue;
+        const state = r.state();
         const has_summary = r.summary.len > 0;
         const h: f32 = 50 + @as(f32, if (has_summary) 18 else 0) + @as(f32, if (waiting) 32 else 0);
         const card: t.Rect = .{ .x = x, .y = y, .width = colw, .height = h };
         t.panelBordered(card, t.bg_dark, if (waiting) t.orange else t.border);
         const tx: i32 = @intFromFloat(x + 10);
         const tw: i32 = @intFromFloat(colw - 20);
-        t.textClip(t.z("{s}  ({s})  {s}", .{ r.name.str(), r.level.str(), state }), tx, @intFromFloat(y + 8), 13, if (waiting) t.fg else t.fg_dim, tw);
+        t.textClip(t.z("{s}{s}{s}  ({s})  {s}", .{ r.name.str(), if (r.computer.len > 0) " on " else "", r.computer.str(), r.level.str(), state }), tx, @intFromFloat(y + 8), 13, if (waiting) t.fg else t.fg_dim, tw);
         t.textClip(r.signals.str(), tx, @intFromFloat(y + 28), 11, t.comment, tw);
         var ky = y + 46;
         if (has_summary) {
@@ -5205,7 +5241,7 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
         }
         y += h + 8;
     }
-    if (pressed) |i| store.pushCmd(store_mod.mkCmd(.sentinel_local_decide, s.rows[i].key.str(), answer));
+    if (pressed) |i| store.pushCmd(store_mod.mkCmd(if (whose == .account) .sentinel_cases_decide else .sentinel_local_decide, s.rows[i].key.str(), answer));
     return y + t.GAP;
 }
 
@@ -5230,9 +5266,20 @@ fn drawGarrettSignedIn(store: *Store, g: *const GarrettSnap, x: f32, y0: f32, co
     return y;
 }
 
+/// What a frozen program needs from the owner, before anything else on the page.
+fn drawSentinelWaiting(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    const snap = sentinelSnap(store);
+    if (snap.local.waiting + snap.cases.waiting == 0) return y0;
+    flabel(x, y0, "WAITING FOR YOU");
+    var y = helpPara("The sentinel paused these programs. They stay paused until you answer.", x, y0 + 22, colw) + 4;
+    if (snap.local.waiting > 0) y = drawSentinelCases(store, &snap.local, x, y, colw, .waiting, .here);
+    if (snap.cases.waiting > 0) y = drawSentinelCases(store, &snap.cases, x, y, colw, .waiting, .account);
+    return y;
+}
+
 fn drawGarrettRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     const g = GarrettSnap.read(store);
-    var y = y0 + 14;
+    var y = drawSentinelWaiting(store, x, y0 + 14, colw);
     flabel(x, y, "AGENT GARRETT ACCOUNT");
     y += 22;
     t.text(t.z("{s}", .{if (g.busy) "Checking connection..." else if (g.deployed and g.managed) "Signed in to your Agent Garrett account" else if (g.deployed) "Existing connection retained" else "Sign in to your Agent Garrett account"}), @intFromFloat(x), @intFromFloat(y), 14, if (g.deployed) t.green else t.fg);
@@ -11284,7 +11331,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     ui.settings_colw = colw;
     t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.heading());
     t.textClip("Make Agent Garrett feel like yours.", @intFromFloat(x), @intFromFloat(frame.y + t.PAD + t.textH(24) + t.GAP), 13, t.fg_dim, @intFromFloat(colw));
-    const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", "Agent", "App" };
+    const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", waitingLabel("Agent", sentinelWaiting(store)), "App" };
     t.setBlockClicks(ui.open_dd != .none);
     var nx = x;
     var ny = frame.y + t.PAD + t.textH(24) + t.GAP + t.textH(13) + t.GAP;

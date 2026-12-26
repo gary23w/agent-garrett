@@ -122,7 +122,10 @@ pub const Poller = struct {
     billing_wallet: i64 = -1, // the purchased credits then, lowered as they are spent: a purchase is a rise
     last_ds_s: i64 = 0, // training-set capture poll throttle (fast while recording so counts climb live)
     last_fam_s: i64 = 0, // family view poll throttle (only while a chat is on screen and NL_FAMILY_VIEW is on)
-    last_sl_s: i64 = 0, // the sentinel on this computer: polled only while Settings draws it (store.sentinel_watch)
+    last_sl_s: i64 = 0, // the sentinel on this computer: poll throttle (localSentinelTick)
+    sl_seen: SentinelSeen = .{}, // the cases the owner was already told about (poller-local)
+    last_sc_s: i64 = 0, // the cases of the account's computers: poll throttle (sentinelCasesTick)
+    sc_seen: SentinelSeen = .{},
     fam_seen: FamSeen = .{}, // the family finish notices' one seen map (poller-local)
     fam_scratch: [store_mod.FAMILY_MAX]store_mod.FamMember = undefined,
     fam_log_scratch: [store_mod.FAMILY_LOG_MAX]store_mod.FamLog = undefined,
@@ -242,6 +245,7 @@ pub const Poller = struct {
                 .sentinel_local => self.refreshLocalSentinel(),
                 .sentinel_local_set => self.doLocalSentinelSet(c.idStr(), c.textStr()),
                 .sentinel_local_decide => self.doLocalSentinelDecide(c.idStr(), c.textStr()),
+                .sentinel_cases_decide => self.doSentinelCasesDecide(c.idStr(), c.textStr()),
                 .garrett_remove => self.doGarrett(null),
                 // a "live ↗" on a Cloudflare deploy chip: the URL rides Command.text, the browser opens it
                 .open_url => if (std.mem.startsWith(u8, c.textStr(), "https://") or std.mem.eql(u8, c.textStr(), updater.STORE_UPDATES)) self.openUrl(c.textStr()),
@@ -872,7 +876,8 @@ pub const Poller = struct {
         // 1c'') THE FAMILY VIEW (NL_FAMILY_VIEW): the ON-SCREEN family only (the chat view raises family_watch each frame
         // it draws), every FAMILY_EVERY_S. Nothing here polls any other family, so their sub-chats still finish silently.
         self.familyTick(online, now_s);
-        self.localSentinelTick(online, now_s);
+        const watched = self.localSentinelTick(online, now_s);
+        self.sentinelCasesTick(online, watched, now_s);
 
         // 1e) training-set capture — 3s while a set is open so the captured counts visibly climb,
         // 15s otherwise (it is a static "no set recording" the rest of the time).
@@ -2007,20 +2012,67 @@ pub const Poller = struct {
         self.store.pushNotif(if (deploy) "Agent Garrett connected" else "Garrett disconnected", if (warning.len > 0) warning else if (deploy) "Tools discovered. Agent Garrett is on for chat; enable it on each swarm." else "The cloud agent, billing, memory, and API keys are retained in Garrett.", if (warning.len > 0) 2 else 1);
     }
 
-    /// The sentinel on this computer is read only while Settings draws it (sentinel_watch, lowered here every
-    /// tick), every SENTINEL_EVERY_S: its cases and its child's state change without this desk doing anything.
-    fn localSentinelTick(self: *Poller, online: bool, now_s: i64) void {
-        const watched = blk: {
+    /// The sentinel on this computer is read all the time, since a program it froze stays frozen until the owner
+    /// answers: every SENTINEL_EVERY_S while Settings draws it (sentinel_watch, lowered here every tick), every
+    /// SENTINEL_ON_S while it is on, and every SENTINEL_OFF_S otherwise, to see it switched on.
+    /// Returns whether Settings drew it.
+    fn localSentinelTick(self: *Poller, online: bool, now_s: i64) bool {
+        var watched = false;
+        const every = blk: {
             self.store.lock();
             defer self.store.unlock();
-            const w = self.store.sentinel_watch;
+            watched = self.store.sentinel_watch;
             self.store.sentinel_watch = false;
-            break :blk w;
+            const s = &self.store.local_sentinel;
+            break :blk if (watched) SENTINEL_EVERY_S else if (s.want_on or s.running) SENTINEL_ON_S else SENTINEL_OFF_S;
         };
-        if (online and watched and now_s - self.last_sl_s >= SENTINEL_EVERY_S) {
+        if (online and (self.last_sl_s == 0 or now_s - self.last_sl_s >= every)) {
             self.last_sl_s = now_s;
             self.refreshLocalSentinel();
         }
+        return watched;
+    }
+
+    /// The cases of the account's computers, where Sentinel is installed for the account: a program frozen on one of
+    /// them waits for the owner too. The service is asked rarely while the account has no such computer.
+    fn sentinelCasesTick(self: *Poller, online: bool, watched: bool, now_s: i64) void {
+        const every: ?i64 = blk: {
+            self.store.lock();
+            defer self.store.unlock();
+            const s = &self.store.sentinel_cases;
+            if (!self.store.garrett_deployed or !self.store.garrett_managed) {
+                s.* = .{};
+                break :blk null;
+            }
+            break :blk casesEvery(watched, s.found, s.waiting > 0);
+        };
+        if (every == null) {
+            self.last_sc_s = 0;
+            self.sc_seen = .{};
+            return;
+        }
+        if (online and (self.last_sc_s == 0 or now_s - self.last_sc_s >= every.?)) {
+            self.last_sc_s = now_s;
+            self.refreshSentinelCases();
+        }
+    }
+
+    fn refreshSentinelCases(self: *Poller) void {
+        var tbuf: [128]u8 = undefined;
+        const tok = self.tokenSnap(&tbuf);
+        const resp = netcli.sentinelCases(self.io, self.gpa, self.port(), tok, null) orelse return;
+        defer if (resp.body.len > 0) self.gpa.free(resp.body);
+        if (resp.status != 200) return;
+        const got = garrett_account.LocalSentinel.parse(self.gpa, resp.body);
+        if (!got.read) return; // refused or unreachable: the last good reading stays
+        {
+            self.store.lock();
+            defer self.store.unlock();
+            if (!self.store.garrett_deployed or !self.store.garrett_managed) return; // signed out meanwhile
+            self.store.sentinel_cases = got;
+        }
+        self.sc_seen.dropGone(&got);
+        self.tellSentinel(&self.sc_seen, &got);
     }
 
     fn refreshLocalSentinel(self: *Poller) void {
@@ -2031,20 +2083,36 @@ pub const Poller = struct {
         if (resp.status != 200) return;
         const got = garrett_account.LocalSentinel.parse(self.gpa, resp.body);
         if (!got.read) return;
-        self.store.lock();
-        defer self.store.unlock();
-        self.store.local_sentinel = got;
+        {
+            self.store.lock();
+            defer self.store.unlock();
+            self.store.local_sentinel = got;
+        }
+        self.tellSentinel(&self.sl_seen, &got);
+    }
+
+    fn tellSentinel(self: *Poller, seen: *SentinelSeen, got: *const garrett_account.LocalSentinel) void {
+        var body: [180]u8 = undefined;
+        const news = seen.update(got);
+        inline for (comptime std.enums.values(SentinelSeen.Stage)) |stage| {
+            const of = news.get(stage);
+            if (of.n > 0) self.store.pushNotice("Sentinel", SentinelSeen.text(&body, stage, of.n, of.name.str()), 2, stage == .waiting);
+        }
     }
 
     /// What a refused sentinel request says, shown as a notice; then the state is read again either way.
     fn localSentinelDone(self: *Poller, resp: ?netcli.Resp) void {
+        self.sentinelSaid(resp);
+        self.refreshLocalSentinel();
+    }
+
+    fn sentinelSaid(self: *Poller, resp: ?netcli.Resp) void {
         if (resp) |r| {
             defer if (r.body.len > 0) self.gpa.free(r.body);
             var eb: [240]u8 = undefined;
             const why = valueForKey(r.body, "err", &eb);
             if (r.status != 200 or why.len > 0) self.store.pushNotif("Sentinel", if (why.len > 0) why else "The sentinel request was refused.", 2);
         } else self.store.pushNotif("Sentinel", "The local server is not answering yet. Try again in a moment.", 2);
-        self.refreshLocalSentinel();
     }
 
     /// One choice made in Settings: `name` is on | mode | judge. Turning it on carries the owner's consent,
@@ -2069,16 +2137,21 @@ pub const Poller = struct {
 
     /// The owner's word on a case: `key` is its id, `action` stop | release | trust.
     fn doLocalSentinelDecide(self: *Poller, key: []const u8, action: []const u8) void {
-        if (key.len != 32) return;
-        for (key) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return;
-        const act: []const u8 = for ([_][]const u8{ "stop", "release", "trust" }) |a| {
-            if (std.mem.eql(u8, a, action)) break a;
-        } else return;
         var bb: [96]u8 = undefined;
-        const body = std.fmt.bufPrint(&bb, "{{\"key\":\"{s}\",\"action\":\"{s}\"}}", .{ key, act }) catch return;
+        const body = sentinelWord(&bb, key, action) orelse return;
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
         self.localSentinelDone(netcli.sentinelLocalDecide(self.io, self.gpa, self.port(), tok, body));
+    }
+
+    /// The same word on a case of one of the account's computers. That computer carries it out with its next report.
+    fn doSentinelCasesDecide(self: *Poller, key: []const u8, action: []const u8) void {
+        var bb: [96]u8 = undefined;
+        const body = sentinelWord(&bb, key, action) orelse return;
+        var tbuf: [128]u8 = undefined;
+        const tok = self.tokenSnap(&tbuf);
+        self.sentinelSaid(netcli.sentinelCases(self.io, self.gpa, self.port(), tok, body));
+        self.refreshSentinelCases();
     }
 
     /// One tick of the family view: poll when NL_FAMILY_VIEW is on, a chat drew this frame (family_watch, lowered here
@@ -2231,8 +2304,178 @@ pub const Poller = struct {
 
 /// How often the on-screen family is polled. A starting value, not a measurement.
 const FAMILY_EVERY_S: i64 = 3;
-/// How often the sentinel on this computer is read while Settings shows it.
+/// How often the sentinel on this computer is read: while Settings shows it, while it is on, and while it is off.
 const SENTINEL_EVERY_S: i64 = 5;
+const SENTINEL_ON_S: i64 = 10;
+const SENTINEL_OFF_S: i64 = 60;
+
+/// How often the service is asked for the cases of the account's computers.
+fn casesEvery(watched: bool, has_computers: bool, waiting: bool) i64 {
+    if (!has_computers) return if (watched) 300 else 1800;
+    return if (watched) 15 else if (waiting) 60 else 120;
+}
+
+/// The owner's word on a case as the server reads it, or null for a key or an answer that is neither.
+fn sentinelWord(buf: []u8, key: []const u8, action: []const u8) ?[]const u8 {
+    if (key.len != 32) return null;
+    for (key) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
+    const act: []const u8 = for ([_][]const u8{ "stop", "release", "trust" }) |a| {
+        if (std.mem.eql(u8, a, action)) break a;
+    } else return null;
+    return std.fmt.bufPrint(buf, "{{\"key\":\"{s}\",\"action\":\"{s}\"}}", .{ key, act }) catch null;
+}
+
+/// Which of the sentinel's cases the owner was told about. Three things are worth a notice: a program was frozen
+/// and waits for an answer, one was ended by the sentinel or the model, and one was caught at the highest level but
+/// only reported. A case below that level that was only reported is listed in Settings and says nothing.
+const SentinelSeen = struct {
+    const Stage = enum { waiting, ended, hostile };
+    const Mark = struct { key: [32]u8, at: i64, stage: ?Stage };
+    const News = struct { n: usize = 0, name: garrett_account.Text(48) = .{} };
+    const KEEP = 64;
+    /// A program that is started and ended again and again is one notice an hour, not one each time.
+    const AGAIN_S: i64 = 3600;
+
+    marks: [KEEP]Mark = undefined,
+    n: usize = 0,
+    next: usize = 0,
+    ready: bool = false,
+
+    fn stageOf(r: *const garrett_account.LocalSentinel.Row) ?Stage {
+        const v = r.verdict.str();
+        if (r.waiting) return .waiting;
+        if (std.mem.eql(u8, v, "stop")) return if (std.mem.eql(u8, r.by.str(), "judge")) .ended else null; // the owner's own answer
+        if (v.len > 0 or r.paused) return null;
+        if (r.ended) return .ended;
+        return if (std.ascii.eqlIgnoreCase(r.level.str(), "hostile")) .hostile else null;
+    }
+
+    /// Fold a reading in and return what is new, counted for each stage, with the name of one program. The first
+    /// reading tells only what waits now: the rest happened before this window was open.
+    fn update(s: *SentinelSeen, got: *const garrett_account.LocalSentinel) std.EnumArray(Stage, News) {
+        var news: std.EnumArray(Stage, News) = .initFill(.{});
+        for (got.rows[0..got.n]) |*r| {
+            const stage = stageOf(r);
+            const known = for (s.marks[0..s.n]) |*m| {
+                if (m.at == r.at and std.mem.eql(u8, &m.key, r.key.str())) break m;
+            } else null;
+            if (known) |m| {
+                if (m.stage == stage) continue;
+                m.stage = stage;
+            }
+            const st = stage orelse {
+                if (known == null) s.keep(r, null);
+                continue;
+            };
+            const lately = known == null and st != .waiting and for (s.marks[0..s.n]) |*m| {
+                if (m.stage == st and r.at - m.at < AGAIN_S and std.mem.eql(u8, &m.key, r.key.str())) break true;
+            } else false;
+            if (lately) continue; // the mark stays at the time it was told
+            if (known == null) s.keep(r, st);
+            if (!s.ready and st != .waiting) continue;
+            const one = news.getPtr(st);
+            one.n += 1;
+            one.name = r.name;
+        }
+        s.ready = true;
+        return news;
+    }
+
+    /// A case the service no longer lists as waiting was answered or carried out. The service keeps a case's first
+    /// time when the same program is frozen again, so without this the second time would say nothing.
+    fn dropGone(s: *SentinelSeen, got: *const garrett_account.LocalSentinel) void {
+        for (s.marks[0..s.n]) |*m| {
+            if (m.stage != .waiting) continue;
+            for (got.rows[0..got.n]) |*r| {
+                if (r.waiting and std.mem.eql(u8, &m.key, r.key.str())) break;
+            } else m.stage = null;
+        }
+    }
+
+    fn keep(s: *SentinelSeen, r: *const garrett_account.LocalSentinel.Row, stage: ?Stage) void {
+        s.marks[s.next] = .{ .key = r.key.buf, .at = r.at, .stage = stage };
+        s.next = (s.next + 1) % KEEP;
+        s.n = @min(s.n + 1, KEEP);
+    }
+
+    fn text(buf: []u8, stage: Stage, n: usize, name: []const u8) []const u8 {
+        const where = "See Settings > Agent.";
+        return (if (n == 1) switch (stage) {
+            .waiting => std.fmt.bufPrint(buf, "{s} is paused and waits for you. {s}", .{ name, where }),
+            .ended => std.fmt.bufPrint(buf, "{s} was ended. {s}", .{ name, where }),
+            .hostile => std.fmt.bufPrint(buf, "{s} was reported as hostile. {s}", .{ name, where }),
+        } else switch (stage) {
+            .waiting => std.fmt.bufPrint(buf, "{d} programs are paused and wait for you. {s}", .{ n, where }),
+            .ended => std.fmt.bufPrint(buf, "{d} programs were ended. {s}", .{ n, where }),
+            .hostile => std.fmt.bufPrint(buf, "{d} programs were reported as hostile. {s}", .{ n, where }),
+        }) catch where;
+    }
+};
+
+test "the owner is told once about a frozen, an ended and a hostile program, and never about older or smaller ones" {
+    const L = garrett_account.LocalSentinel;
+    const k1 = "1" ** 32;
+    const k2 = "2" ** 32;
+    const row = struct {
+        fn row(key: []const u8, at: i64, level: []const u8, verdict: []const u8, by: []const u8) L.Row {
+            var r: L.Row = .{ .at = at };
+            r.key.set(key);
+            r.name.set("tool.exe");
+            r.level.set(level);
+            r.verdict.set(verdict);
+            r.by.set(by);
+            return r;
+        }
+    }.row;
+    var seen: SentinelSeen = .{};
+    var got: L = .{ .read = true, .n = 3 };
+    got.rows[0] = row(k1, 100, "HOSTILE", "", "");
+    got.rows[0].waiting = true;
+    got.rows[0].paused = true;
+    got.rows[1] = row(k2, 90, "HOSTILE", "", "");
+    got.rows[2] = row(k2, 80, "HOSTILE", "", "");
+    got.rows[2].ended = true;
+    var news = seen.update(&got);
+    try std.testing.expectEqual(@as(usize, 1), news.get(.waiting).n); // frozen now, so said on the first reading too
+    try std.testing.expectEqual(@as(usize, 0), news.get(.ended).n + news.get(.hostile).n);
+    news = seen.update(&got);
+    try std.testing.expectEqual(@as(usize, 0), news.get(.waiting).n);
+
+    got.rows[0].waiting = false; // the model ended it
+    got.rows[0].verdict.set("stop");
+    got.rows[0].by.set("judge");
+    try std.testing.expectEqual(@as(usize, 1), seen.update(&got).get(.ended).n);
+    try std.testing.expectEqual(@as(usize, 0), seen.update(&got).get(.ended).n);
+
+    got.n = 1; // caught again and frozen again, then ended by the owner
+    got.rows[0] = row(k1, 200, "HOSTILE", "", "");
+    got.rows[0].waiting = true;
+    got.rows[0].paused = true;
+    try std.testing.expectEqual(@as(usize, 1), seen.update(&got).get(.waiting).n);
+    got.rows[0].waiting = false;
+    got.rows[0].verdict.set("stop");
+    got.rows[0].by.set("owner");
+    news = seen.update(&got);
+    try std.testing.expectEqual(@as(usize, 0), news.get(.waiting).n + news.get(.ended).n + news.get(.hostile).n);
+
+    var kill: SentinelSeen = .{ .ready = true }; // ended at once, again and again: once an hour
+    var told: usize = 0;
+    for ([_]i64{ 1000, 1010, 1020, 4599, 4600, 4610 }) |at| {
+        got.rows[0] = row(k1, at, "HOSTILE", "", "");
+        got.rows[0].ended = true;
+        told += kill.update(&got).get(.ended).n;
+    }
+    try std.testing.expectEqual(@as(usize, 2), told);
+
+    got.rows[0] = row(k2, 5000, "SUSPECT", "", "");
+    try std.testing.expectEqual(@as(usize, 0), kill.update(&got).get(.hostile).n);
+    got.rows[0] = row(k2, 5001, "HOSTILE", "", "");
+    try std.testing.expectEqual(@as(usize, 1), kill.update(&got).get(.hostile).n);
+
+    var b: [180]u8 = undefined;
+    try std.testing.expectEqualStrings("tool.exe is paused and waits for you. See Settings > Agent.", SentinelSeen.text(&b, .waiting, 1, "tool.exe"));
+    try std.testing.expectEqualStrings("3 programs were ended. See Settings > Agent.", SentinelSeen.text(&b, .ended, 3, "tool.exe"));
+}
 
 const FamilyReading = struct {
     n: usize,
@@ -3292,6 +3535,43 @@ test "the family seen map: one notice per finish, running then interrupted then 
 
 fn famReply(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+}
+
+test "the cases of the account's computers: asked for rarely, told once, and told again when the program is frozen again" {
+    try std.testing.expectEqual(@as(i64, 1800), casesEvery(false, false, false));
+    try std.testing.expectEqual(@as(i64, 120), casesEvery(false, true, false));
+    try std.testing.expectEqual(@as(i64, 60), casesEvery(false, true, true));
+    try std.testing.expectEqual(@as(i64, 15), casesEvery(true, true, true));
+
+    const a = std.testing.allocator;
+    const k = "0123456789abcdef0123456789abcdef";
+    const waits = "{\"ok\":true,\"found\":true,\"waiting\":11,\"cases\":[{\"at\":7,\"paused\":true,\"waiting\":true,\"key\":\"" ++ k ++ "\",\"name\":\"sh\",\"computer\":\"web-01\",\"level\":\"HOSTILE\"}]}";
+    const answered = "{\"ok\":true,\"found\":true,\"waiting\":0,\"cases\":[{\"at\":7,\"paused\":true,\"answered\":true,\"key\":\"" ++ k ++ "\",\"name\":\"sh\",\"computer\":\"web-01\"}]}";
+    const L = garrett_account.LocalSentinel;
+    var got = L.parse(a, waits);
+    try std.testing.expectEqual(@as(usize, 11), got.waiting); // every one that waits, not only the ones listed
+    try std.testing.expectEqualStrings("web-01", got.rows[0].computer.str());
+    try std.testing.expectEqualStrings("paused, waiting for you", got.rows[0].state());
+    var seen: SentinelSeen = .{};
+    const told = struct {
+        fn n(s: *SentinelSeen, g: *const L) usize {
+            s.dropGone(g);
+            return s.update(g).get(.waiting).n;
+        }
+    }.n;
+    try std.testing.expectEqual(@as(usize, 1), told(&seen, &got));
+    try std.testing.expectEqual(@as(usize, 0), told(&seen, &got));
+    got = L.parse(a, answered);
+    try std.testing.expectEqualStrings("answered, not carried out yet", got.rows[0].state());
+    try std.testing.expectEqual(@as(usize, 0), told(&seen, &got));
+    got = L.parse(a, "{\"ok\":true,\"found\":true,\"cases\":[]}"); // carried out: the service lists it no more
+    try std.testing.expectEqual(@as(usize, 0), told(&seen, &got));
+    got = L.parse(a, waits);
+    try std.testing.expectEqual(@as(usize, 1), told(&seen, &got));
+
+    var b: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"key\":\"" ++ k ++ "\",\"action\":\"trust\"}", sentinelWord(&b, k, "trust").?);
+    try std.testing.expect(sentinelWord(&b, k, "resolve") == null and sentinelWord(&b, "short", "stop") == null);
 }
 
 test "the family poll: one GET of the on-screen family, published, one notice per finish that speaks no user text, a 404 clears it" {

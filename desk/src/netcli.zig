@@ -393,6 +393,12 @@ pub fn sentinelLocalDecide(io: Io, gpa: std.mem.Allocator, port: u16, token: []c
     return httpReq(io, gpa, "POST", port, "/api/v1/garrett/sentinel/local/decide", token, body, 40);
 }
 
+/// GET /api/v1/garrett/sentinel/cases (body null): what the account's computers caught. POST it with the owner's word on one.
+pub fn sentinelCases(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, word: ?[]const u8) ?Resp {
+    log.trace("netcli.sentinelCases port={d} word={}", .{ port, word != null });
+    return httpReq(io, gpa, if (word != null) "POST" else "GET", port, "/api/v1/garrett/sentinel/cases", token, word, 70);
+}
+
 /// POST /api/v1/garrett/sentinel/install: a one-hour install command, with the owner's consent.
 pub fn garrettSentinelInstall(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, body: []const u8) ?Resp {
     log.trace("netcli.garrettSentinelInstall port={d}", .{port});

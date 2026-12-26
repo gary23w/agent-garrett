@@ -7,6 +7,8 @@
 //!   GET  /api/v1/garrett/sentinel            what the account has (the service's `garrett_sentinel` tool)
 //!   POST /api/v1/garrett/sentinel/install    {"mode":"report|pause|decide|kill","consent":true}
 //!                                            (the service's `garrett_sentinel_install` tool)
+//!   GET  /api/v1/garrett/sentinel/cases      what the account's computers caught, as the local route lists its own
+//!   POST /api/v1/garrett/sentinel/cases      {"key":"<32 hex>","action":"stop|release|trust"}: the owner's word
 //!
 //! The install answer is checked before anything is built from it: the key and both installer hashes are 64
 //! lowercase hex, the mode is the one that was asked for, and the origin is this app's own service origin
@@ -297,9 +299,156 @@ pub fn install(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.body = try res.arena.dupe(u8, out.items);
 }
 
+// ------------------------------------------------------------------------------ the cases of the account's computers
+
+/// Marks a call as the window's own. It goes beside the arguments, where a tool call a model writes cannot put it
+/// (garrett.zig `call` builds the name and the arguments, nothing else), and the service refuses a call without it.
+const WINDOW = ",\"_meta\":{\"agentgarrett/window\":true}}";
+const LIST = "{\"name\":\"garrett_sentinel_cases\",\"arguments\":{}" ++ WINDOW;
+pub const ANSWERS = [_][]const u8{ "stop", "release", "trust" };
+
+/// A case id as the desk's 32-character key: the same hex without its dashes.
+fn keyOf(id: []const u8) ?[32]u8 {
+    if (id.len != 36) return null;
+    var key: [32]u8 = undefined;
+    var n: usize = 0;
+    for (id, 0..) |c, i| {
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (c != '-') return null;
+            continue;
+        }
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
+        key[n] = c;
+        n += 1;
+    }
+    return key;
+}
+
+/// The call that carries the owner's word, or null for a key or an answer that is neither.
+fn answerCall(a: std.mem.Allocator, key: []const u8, action: []const u8) !?[]const u8 {
+    if (key.len != 32) return null;
+    for (key) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
+    const act = for (ANSWERS) |x| {
+        if (std.mem.eql(u8, x, action)) break x;
+    } else return null;
+    return try std.fmt.allocPrint(a, "{{\"name\":\"garrett_sentinel_answer\",\"arguments\":{{\"case\":\"{s}-{s}-{s}-{s}-{s}\",\"action\":\"{s}\"}}" ++ "{s}", .{ key[0..8], key[8..12], key[12..16], key[16..20], key[20..], act, WINDOW });
+}
+
+/// The service's cases in the shape the local route answers (sentinel_local.zig), so the desk reads both the same way.
+fn renderCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: std.json.Value) !void {
+    try out.print(a, "{{\"ok\":true,\"found\":{},\"waiting\":{d},\"cases\":[", .{ int(v, "computers", 0) > 0, int(v, "waiting", 0) });
+    const list = obj(v, "cases");
+    var first = true;
+    if (list == .array) for (list.array.items) |c| {
+        const key = keyOf(str(c, "id")) orelse continue;
+        if (!first) try out.append(a, ',');
+        first = false;
+        const pending = str(c, "pending");
+        try out.print(a, "{{\"at\":{d},\"paused\":{},\"waiting\":{},\"answered\":{},\"key\":\"{s}\"", .{ int(c, "since", 0), flag(c, "paused"), flag(c, "waiting"), pending.len > 0, &key });
+        inline for (.{ "name", "level", "summary", "computer" }) |k| {
+            try out.appendSlice(a, ",\"" ++ k ++ "\":");
+            try http.jstr(a, out, str(c, k));
+        }
+        try out.appendSlice(a, ",\"signals\":[");
+        const signals = obj(c, "signals");
+        var n: usize = 0;
+        if (signals == .array) for (signals.array.items) |x| {
+            if (x != .string) continue;
+            if (n > 0) try out.append(a, ',');
+            n += 1;
+            try http.jstr(a, out, x.string);
+        };
+        try out.appendSlice(a, "]}");
+    };
+    try out.appendSlice(a, "]}");
+}
+
+/// One window call to the service: its structured answer, or why there is none.
+fn ask(app: *App, a: std.mem.Allocator, creds: anytype, params: []const u8, why: *[]const u8) ?std.json.Value {
+    const c: garrett.Ctx = .{ .gpa = app.gpa, .io = app.io, .scratch = app.data, .url = creds.mcp_url, .token = creds.token };
+    why.* = "Agent Garrett could not be reached.";
+    const raw = garrett.rpc(c, "tools/call", params) orelse return null;
+    defer app.gpa.free(raw);
+    why.* = "Agent Garrett sent an answer this app could not read.";
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .allocate = .alloc_always }) catch return null;
+    if (toolError(root)) |said| {
+        why.* = said;
+        return null;
+    }
+    const v = obj(obj(root, "result"), "structuredContent");
+    return if (v == .object) v else null;
+}
+
+/// GET /api/v1/garrett/sentinel/cases
+pub fn cases(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = http.requireUser(app, req, res) orelse return;
+    res.content_type = .JSON;
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const creds = garrett_oauth.credsFor(app, u.id, a) orelse return refuse(res, "Sign in to Agent Garrett first.");
+    var why: []const u8 = "";
+    const v = ask(app, a, creds, LIST, &why) orelse return refuse(res, try res.arena.dupe(u8, why));
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try renderCases(a, &out, v);
+    res.body = try res.arena.dupe(u8, out.items);
+}
+
+/// POST /api/v1/garrett/sentinel/cases {"key":"...","action":"..."}
+pub fn answer(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = http.requireUser(app, req, res) orelse return;
+    res.content_type = .JSON;
+    const Body = struct { key: []const u8 = "", action: []const u8 = "" };
+    const b = (req.json(Body) catch return http.badReq(res, "malformed JSON body")) orelse return http.badReq(res, "bad body");
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = try answerCall(a, b.key, b.action) orelse return http.badReq(res, "key is a case's id; action is stop, release or trust");
+    const creds = garrett_oauth.credsFor(app, u.id, a) orelse return refuse(res, "Sign in to Agent Garrett first.");
+    var why: []const u8 = "";
+    _ = ask(app, a, creds, params, &why) orelse return refuse(res, try res.arena.dupe(u8, why));
+    return res.json(.{ .ok = true }, .{});
+}
+
 // ------------------------------------------------------------------------------ tests
 
 const tt = std.testing;
+
+test "the cases of the account's computers read as the local ones do, and a word on one carries the window's mark" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"computers\":2,\"waiting\":1,\"cases\":[" ++
+        "{\"id\":\"" ++ id ++ "\",\"computer\":\"web \\\"1\\\"\",\"name\":\"sh\",\"level\":\"HOSTILE\",\"since\":7,\"paused\":true,\"waiting\":true,\"pending\":null,\"signals\":[\"a_b\",3,\"c\"],\"summary\":\"Two\\nlines\"}," ++
+        "{\"id\":\"not-an-id\",\"name\":\"x\"}," ++
+        "{\"id\":\"" ++ id ++ "\",\"name\":\"y\",\"paused\":true,\"waiting\":false,\"pending\":\"stop\"}]}", .{});
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try renderCases(a, &out, v);
+    const got = try std.json.parseFromSliceLeaky(std.json.Value, a, out.items, .{});
+    try tt.expect(flag(got, "ok") and flag(got, "found"));
+    const list = obj(got, "cases").array.items;
+    try tt.expectEqual(@as(usize, 2), list.len);
+    try tt.expectEqualStrings("0123456789abcdef0123456789abcdef", str(list[0], "key"));
+    try tt.expectEqualStrings("web \"1\"", str(list[0], "computer"));
+    try tt.expect(flag(list[0], "waiting") and !flag(list[0], "answered"));
+    try tt.expectEqual(@as(usize, 2), obj(list[0], "signals").array.items.len);
+    try tt.expect(!flag(list[1], "waiting") and flag(list[1], "answered"));
+
+    const said = (try answerCall(a, str(list[0], "key"), "release")).?;
+    const call = try std.json.parseFromSliceLeaky(std.json.Value, a, said, .{});
+    try tt.expectEqualStrings(id, str(obj(call, "arguments"), "case"));
+    try tt.expectEqualStrings("release", str(obj(call, "arguments"), "action"));
+    try tt.expect(flag(obj(call, "_meta"), "agentgarrett/window"));
+    try tt.expect(flag(obj(try std.json.parseFromSliceLeaky(std.json.Value, a, LIST, .{}), "_meta"), "agentgarrett/window"));
+    try tt.expect(try answerCall(a, str(list[0], "key"), "resolve") == null);
+    try tt.expect(try answerCall(a, "0123456789ABCDEF0123456789abcdef", "stop") == null);
+    try tt.expect(try answerCall(a, "\",\"_meta", "stop") == null);
+    // An account with no computer, and an answer that is not one.
+    out.clearRetainingCapacity();
+    try renderCases(a, &out, .null);
+    try tt.expectEqualStrings("{\"ok\":true,\"found\":false,\"waiting\":0,\"cases\":[]}", out.items);
+}
 
 const ORIGIN = "https://agent.example.test";
 const KEY = "ab" ** 32;

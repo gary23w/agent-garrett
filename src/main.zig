@@ -939,6 +939,8 @@ pub fn main(init: std.process.Init) !void {
     router.delete("/api/v1/garrett/connection", garrett_connection.disconnect, .{});
     router.get("/api/v1/garrett/sentinel", garrett_sentinel.status, .{});
     router.post("/api/v1/garrett/sentinel/install", garrett_sentinel.install, .{});
+    router.get("/api/v1/garrett/sentinel/cases", garrett_sentinel.cases, .{});
+    router.post("/api/v1/garrett/sentinel/cases", garrett_sentinel.answer, .{});
     router.get("/api/v1/garrett/sentinel/local", sentinel_local.status, .{});
     router.post("/api/v1/garrett/sentinel/local", sentinel_local.set, .{});
     router.post("/api/v1/garrett/sentinel/local/decide", sentinel_local.decide, .{});

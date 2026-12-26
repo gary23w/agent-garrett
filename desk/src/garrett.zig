@@ -729,13 +729,19 @@ pub const local_consent = "I own or manage this computer, and I authorize the se
 pub const local_judge = "Share local cases with the hosted model";
 pub const local_judge_about = "The hosted model can read case details in chat and judge paused programs. It can end a program when highly confident. Otherwise the program stays paused for you to review.";
 
+pub const local_share_about = "The hosted model can read case details in chat.";
+
 /// The sentinel on this computer, as the local server reports it (GET /api/v1/garrett/sentinel/local).
 pub const LocalSentinel = struct {
     pub const ROWS = 8;
     pub const Row = struct {
         at: i64 = 0,
         paused: bool = false,
+        ended: bool = false, // the sentinel ended it when it caught it
+        waiting: bool = false, // frozen now, and nobody has ended it or let it continue: the owner's to decide
+        answered: bool = false, // the owner answered, and the program's own computer has not carried it out yet
         key: Text(32) = .{},
+        computer: Text(48) = .{}, // which of the account's computers; empty for this one
         name: Text(48) = .{},
         level: Text(12) = .{},
         verdict: Text(8) = .{},
@@ -743,10 +749,16 @@ pub const LocalSentinel = struct {
         signals: Text(120) = .{},
         summary: Text(200) = .{},
 
-        /// Whether the program is frozen and nobody has ended it or let it continue: the owner's to decide.
-        pub fn waiting(r: *const Row) bool {
+        /// What became of the program, for the case's own line.
+        pub fn state(r: *const Row) []const u8 {
             const v = r.verdict.str();
-            return r.paused and !std.mem.eql(u8, v, "stop") and !std.mem.eql(u8, v, "release") and !std.mem.eql(u8, v, "trust");
+            if (r.waiting) return "paused, waiting for you";
+            if (r.answered) return "answered, not carried out yet";
+            if (std.mem.eql(u8, v, "stop")) return if (std.mem.eql(u8, r.by.str(), "judge")) "ended by the model" else "ended by you";
+            if (std.mem.eql(u8, v, "release")) return "let continue by you";
+            if (std.mem.eql(u8, v, "trust")) return "yours: left alone";
+            if (r.ended) return "ended by the sentinel";
+            return if (r.paused) "paused, then let continue" else "reported";
         }
     };
     read: bool = false,
@@ -761,11 +773,13 @@ pub const LocalSentinel = struct {
     judge_err: Text(200) = .{},
     rows: [ROWS]Row = [_]Row{.{}} ** ROWS,
     n: usize = 0,
+    waiting: usize = 0, // every case that waits for the owner, the ones past ROWS too
 
-    const WireCase = struct { at: i64 = 0, paused: bool = false, key: []const u8 = "", name: []const u8 = "", level: []const u8 = "", verdict: []const u8 = "", by: []const u8 = "", summary: []const u8 = "", signals: []const []const u8 = &.{} };
-    const Wire = struct { ok: bool = false, found: bool = false, running: bool = false, want_on: bool = false, judge: bool = false, model_ready: bool = false, mode: []const u8 = "", version: []const u8 = "", err: []const u8 = "", judge_err: []const u8 = "", cases: []const WireCase = &.{} };
+    const WireCase = struct { at: i64 = 0, paused: bool = false, ended: bool = false, waiting: bool = false, answered: bool = false, computer: []const u8 = "", key: []const u8 = "", name: []const u8 = "", level: []const u8 = "", verdict: []const u8 = "", by: []const u8 = "", summary: []const u8 = "", signals: []const []const u8 = &.{} };
+    const Wire = struct { ok: bool = false, found: bool = false, waiting: usize = 0, running: bool = false, want_on: bool = false, judge: bool = false, model_ready: bool = false, mode: []const u8 = "", version: []const u8 = "", err: []const u8 = "", judge_err: []const u8 = "", cases: []const WireCase = &.{} };
 
-    /// The newest ROWS cases are kept, as the server lists them (newest first).
+    /// ROWS cases are kept: the ones that wait for the owner first, then the newest, each as the server lists them
+    /// (newest first).
     pub fn parse(gpa: std.mem.Allocator, body: []const u8) LocalSentinel {
         const p = std.json.parseFromSlice(Wire, gpa, body, .{ .ignore_unknown_fields = true }) catch return .{};
         defer p.deinit();
@@ -777,11 +791,17 @@ pub const LocalSentinel = struct {
         s.err.set(w.err);
         s.judge_err.set(w.judge_err);
         for (w.cases) |c| {
+            if (c.key.len == 32 and c.waiting) s.waiting += 1;
+        }
+        s.waiting = @max(s.waiting, w.waiting); // the service lists its newest cases and counts every one that waits
+        for (0..w.cases.len * 2) |i| {
             if (s.n == ROWS) break;
-            if (c.key.len != 32) continue;
+            const c = w.cases[i % w.cases.len];
+            if (c.key.len != 32 or c.waiting != (i < w.cases.len)) continue;
             const r = &s.rows[s.n];
-            r.* = .{ .at = c.at, .paused = c.paused };
+            r.* = .{ .at = c.at, .paused = c.paused, .ended = c.ended, .waiting = c.waiting, .answered = c.answered };
             r.key.set(c.key);
+            r.computer.set(c.computer);
             r.name.set(c.name);
             r.level.set(c.level);
             r.verdict.set(c.verdict);
@@ -807,20 +827,43 @@ test "the sentinel on this computer parses, with its newest cases and who is wai
     const a = std.testing.allocator;
     const k = "0123456789abcdef0123456789abcdef";
     const s = LocalSentinel.parse(a, "{\"ok\":true,\"found\":true,\"running\":true,\"want_on\":true,\"judge\":true,\"model_ready\":true,\"mode\":\"pause\",\"bin\":\"/usr/lib/garrett/garrett-agent\",\"version\":\"1.9.3\",\"err\":\"\",\"judge_err\":\"\",\"cases\":[" ++
-        "{\"at\":120,\"paused\":true,\"key\":\"" ++ k ++ "\",\"level\":\"hostile\",\"name\":\"sh\",\"path\":\"/bin/sh\",\"parent\":\"nginx\",\"signals\":[\"web_shell\",\"download_and_run\"],\"verdict\":\"hold\",\"by\":\"judge\",\"confidence\":\"low\",\"summary\":\"Unclear.\"}," ++
+        "{\"at\":130,\"ended\":true,\"key\":\"" ++ k ++ "\",\"level\":\"hostile\",\"name\":\"z\"}," ++
+        "{\"at\":120,\"paused\":true,\"waiting\":true,\"key\":\"" ++ k ++ "\",\"level\":\"hostile\",\"name\":\"sh\",\"path\":\"/bin/sh\",\"parent\":\"nginx\",\"signals\":[\"web_shell\",\"download_and_run\"],\"verdict\":\"hold\",\"by\":\"judge\",\"confidence\":\"low\",\"summary\":\"Unclear.\"}," ++
         "{\"at\":110,\"paused\":true,\"key\":\"" ++ k ++ "\",\"name\":\"x\",\"signals\":[],\"verdict\":\"release\",\"by\":\"owner\"}," ++
         "{\"at\":100,\"paused\":false,\"key\":\"short\",\"name\":\"y\"}]}");
     try std.testing.expect(s.read and s.found and s.running and s.want_on and s.judge and s.model_ready);
     try std.testing.expectEqualStrings("pause", s.mode.str());
     try std.testing.expectEqualStrings("1.9.3", s.version.str());
-    try std.testing.expectEqual(@as(usize, 2), s.n);
+    try std.testing.expectEqual(@as(usize, 3), s.n);
+    try std.testing.expectEqual(@as(usize, 1), s.waiting);
     try std.testing.expectEqualStrings("web_shell, download_and_run", s.rows[0].signals.str());
     try std.testing.expectEqualStrings("Unclear.", s.rows[0].summary.str());
-    try std.testing.expect(s.rows[0].waiting());
-    try std.testing.expect(!s.rows[1].waiting());
+    try std.testing.expect(s.rows[0].waiting and !s.rows[1].waiting and !s.rows[2].waiting); // the one to decide comes first
+    try std.testing.expectEqualStrings("paused, waiting for you", s.rows[0].state());
+    try std.testing.expectEqualStrings("ended by the sentinel", s.rows[1].state());
+    try std.testing.expectEqualStrings("let continue by you", s.rows[2].state());
+    var gone: LocalSentinel.Row = .{ .paused = true };
+    try std.testing.expectEqualStrings("paused, then let continue", gone.state()); // the sentinel was turned off
     try std.testing.expect(!LocalSentinel.parse(a, "not json").read);
     try std.testing.expect(!LocalSentinel.parse(a, "{\"ok\":false,\"err\":\"unauthorized\"}").read);
     try std.testing.expectEqualStrings("pause", local_modes[0].id);
+}
+
+test "a program that waits for the owner stays on the list however many cases came after it" {
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    try body.appendSlice(std.testing.allocator, "{\"ok\":true,\"cases\":[");
+    for (0..12) |i| {
+        var b: [160]u8 = undefined;
+        try body.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&b, "{s}{{\"at\":{d},\"key\":\"{x:0>32}\",\"waiting\":{}}}", .{ if (i > 0) "," else "", 200 - i, i, i >= 10 }));
+    }
+    try body.appendSlice(std.testing.allocator, "]}");
+    const s = LocalSentinel.parse(std.testing.allocator, body.items);
+    try std.testing.expectEqual(@as(usize, 2), s.waiting);
+    try std.testing.expectEqual(@as(usize, LocalSentinel.ROWS), s.n);
+    try std.testing.expectEqual(@as(i64, 190), s.rows[0].at);
+    try std.testing.expectEqual(@as(i64, 189), s.rows[1].at);
+    try std.testing.expectEqual(@as(i64, 200), s.rows[2].at);
 }
 
 /// The local server's answer to an install request (POST /api/v1/garrett/sentinel/install).

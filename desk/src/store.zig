@@ -26,7 +26,7 @@ const SpinLock = struct {
 const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -281,6 +281,7 @@ pub const Notif = struct {
     accent: u8 = 0, // 0 info / 1 good / 2 warn — maps to a palette color in the UI
     born_s: f64 = 0, // getTime() when raised, for the auto-dismiss fade
     fresh: bool = false, // not yet delivered to the OS tray
+    asks: bool = false, // a program is frozen until the owner answers: the OS is told whatever Settings says
 
     pub fn titleStr(n: *const Notif) []const u8 {
         return n.title[0..n.title_len];
@@ -1368,6 +1369,7 @@ pub const Store = struct {
     garrett_sentinel: garrett_account.Sentinel = .{}, // Sentinel for that account, as last read (poller.refreshSentinel)
     sentinel_run: garrett_account.SentinelRun = .{}, // the last "Protect this computer" press and its outcome
     local_sentinel: garrett_account.LocalSentinel = .{}, // the sentinel this app runs here, as last read (poller.refreshLocalSentinel)
+    sentinel_cases: garrett_account.LocalSentinel = .{}, // what the account's computers caught, as last read (poller.refreshSentinelCases)
     sentinel_watch: bool = false, // Settings raises it every frame it draws that sentinel; the poller reads and lowers it each tick
     mode: inference.Mode = .{}, // hosted or private, as last read (poller.refreshMode)
     routing: inference.Routing = .{}, // the hosted models by role, as last read (poller.refreshRouting)
@@ -1722,10 +1724,15 @@ pub const Store = struct {
 
     /// Poller thread: raise a notification. Overwrites the oldest when full.
     pub fn pushNotif(s: *Store, title: []const u8, body: []const u8, accent: u8) void {
+        s.pushNotice(title, body, accent, false);
+    }
+
+    /// `asks`: something waits for the owner's answer (Notif.asks).
+    pub fn pushNotice(s: *Store, title: []const u8, body: []const u8, accent: u8, asks: bool) void {
         log.trace("store.pushNotif title={s} accent={d}", .{ title, accent });
         s.lock();
         defer s.unlock();
-        var n: Notif = .{ .accent = accent, .fresh = true };
+        var n: Notif = .{ .accent = accent, .fresh = true, .asks = asks };
         const tl = @min(title.len, n.title.len);
         @memcpy(n.title[0..tl], title[0..tl]);
         n.title_len = @intCast(tl);
