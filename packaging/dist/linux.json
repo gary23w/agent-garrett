@@ -1,26 +1,26 @@
 {
-  "version": "1.1.70",
+  "version": "1.1.71",
   "run": null,
-  "commit": "9c7f8540",
+  "commit": "f4ed7050",
   "runtime": "fedfad51acc2860b2916a1eef32ba4a500ff31ef",
   "x86_64": {
-    "app": "50cd2078d3d34b9520836946b3ef7d2f22267dc3600bd838d32b726ba02d3f31",
+    "app": "a9cc0694915b2352ff37bddbb3ffe3a912d39fd34bcfd1c6aa554200fdeb2288",
     "runtime": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46",
     "deb": "amd64",
     "machine": 62,
     "payload": {
-      "garrett": "995850708609b410681a3fa503cb9619248a47c95093f4030bec12fca1559ccd",
+      "garrett": "d44e0aad2ea44e1f183379a36a67e55267610e144c34f86e328291096c14ef69",
       "bin/neuron": "9c44b859bcba7cb9ac4bb14847b6a82a0bbba0a0c25fd5d33e666d795787d231",
       "LICENSE": "1084fa2256f3eafa7a17fc0c5cbe39d65f18df514e17f730d90fbcc7622c23f7"
     }
   },
   "arm64": {
-    "app": "5d51bddf08a7f6fa7f538affc7a17d59be6d701c787af2a5976f0b67bcb22fe0",
+    "app": "83a9f78fe20255afd9125783665114ced2006bec4f681e8b2c26cf66b1df817e",
     "runtime": "9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900",
     "deb": "arm64",
     "machine": 183,
     "payload": {
-      "garrett": "454c7dbca1954034af270cc5ae6c666c3fd94751a638be3c11911cdedaa10f1c",
+      "garrett": "2db924e365e2e0415c125356285467d8f7ade2cd2fccb09eabafedf9cfafd4b8",
       "bin/neuron": "5e7052dd60eb062c7b503173c3c1ae9a2d8fa1c0a93a7ca52b39c957501d7294",
       "LICENSE": "1084fa2256f3eafa7a17fc0c5cbe39d65f18df514e17f730d90fbcc7622c23f7"
     }

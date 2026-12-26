@@ -15,7 +15,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "linux.json").read_text())
 VERSION = CONFIG["version"]
-STAMP = 1798252870
+STAMP = 1798300097
 RPM_RELEASE = 1
 NAME = "agent-garrett"
 DESC = "AI desktop assistant with local tools, scheduled tasks and chat"
