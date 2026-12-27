@@ -41,6 +41,9 @@ const httpc = @import("worker/httpc.zig");
 const bu = @import("worker/browser/util.zig");
 const exec_tool = @import("cli/exec_tool.zig");
 const account = @import("cli/account.zig");
+const sentinel = @import("cli/sentinel.zig");
+const splash = @import("cli/splash.zig");
+const ui = @import("cli/ui.zig");
 const cync = @import("worker/chat/sync.zig");
 const toolperf = @import("worker/chat/toolperf.zig");
 
@@ -68,6 +71,10 @@ const win = if (builtin.os.tag == .windows) struct {
 /// `$(veil …)`, or a CI step waits on EOF forever AFTER the CLI exits (observed live: the pipeline
 /// unblocked the instant the daemon was killed). Flags are restored to their observed state so a later
 /// spawn that wants inherited stdio still works.
+///
+/// On macOS and Linux the child leads a process group of its own. In the caller's group it is ended by
+/// what the terminal sends that group: Ctrl-C in `garrett chat` took the server it had started with it, and
+/// so did closing the terminal an installer ran in, along with the sentinel that server runs.
 fn spawnDetached(io: Io, argv: []const []const u8, cwd_path: []const u8) bool {
     var saved: [3]u32 = .{ 0, 0, 0 };
     var hs: [3]?*anyopaque = .{ null, null, null };
@@ -92,6 +99,7 @@ fn spawnDetached(io: Io, argv: []const []const u8, cwd_path: []const u8) bool {
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
         .create_no_window = true,
     }) catch return false;
     return true;
@@ -168,7 +176,7 @@ pub const Ctx = struct {
 
     /// Load the admin key the server dropped at {data}/.desktop_key. Empty when absent (server never ran on
     /// this data dir yet) — callers that need auth surface a clear message rather than a bare 401.
-    fn loadToken(self: *Ctx) void {
+    pub fn loadToken(self: *Ctx) void {
         var pb: [600]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}/.desktop_key", .{self.data}) catch return;
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(256)) catch return;
@@ -321,7 +329,7 @@ fn cmdConfigure(ctx: *Ctx, args: []const []const u8) u8 {
 }
 
 /// One line from stdin for a prompt (null on EOF).
-fn readPrompt(ctx: *Ctx, buf: []u8) ?[]const u8 {
+pub fn readPrompt(ctx: *Ctx, buf: []u8) ?[]const u8 {
     const stdin = std.Io.File.stdin();
     var n: usize = 0;
     while (n < buf.len) {
@@ -362,7 +370,8 @@ pub fn isCommand(sub: []const u8) bool {
         "sync-read",   "sync-manifest", "rag",       "themes",  "plugins",   "plug",
         "dataset",     "set",           "lineage",   "swarm",   "--swarm",   "configure",
         "--configure", "goal",          "temporary", "usage",   "billing",   "route",
-        "mode",
+        "mode",        "sentinel",      "splash",    "login",   "logout",    "home",
+        "loop",        "loops",
     };
     for (verbs) |v| if (std.mem.eql(u8, sub, v)) return true;
     return false;
@@ -383,6 +392,7 @@ pub fn dispatch(ctx: *Ctx, sub: []const u8, args: []const []const u8) u8 {
     }
     ctx.loadToken();
     ctx.bindDesk(); // the desk's host/port/token/model are the CLI's, unless NL_PORT or a flag says otherwise
+    if (stdoutWriter(ctx.io)) |w| splash.firstRun(ctx.gpa, ctx.io, ctx.environ, ctx.data, sub, w); // once for a data folder
     if (std.mem.eql(u8, sub, "help") or std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h"))
         return cmdHelp();
     if (std.mem.eql(u8, sub, "configure") or std.mem.eql(u8, sub, "--configure")) return cmdConfigure(ctx, args);
@@ -393,6 +403,13 @@ pub fn dispatch(ctx: *Ctx, sub: []const u8, args: []const []const u8) u8 {
     if (std.mem.eql(u8, sub, "billing")) return account.billing(ctx, args);
     if (std.mem.eql(u8, sub, "route")) return account.route(ctx, args);
     if (std.mem.eql(u8, sub, "mode")) return account.mode(ctx, args);
+    if (std.mem.eql(u8, sub, "login")) return account.login(ctx, args);
+    if (std.mem.eql(u8, sub, "logout")) return account.logout(ctx, args);
+    if (std.mem.eql(u8, sub, "sentinel")) return sentinel.cmd(ctx, args);
+    if (std.mem.eql(u8, sub, "splash")) return cmdSplash(ctx);
+    if (std.mem.eql(u8, sub, "home")) return @import("cli/home.zig").cmd(ctx, args);
+    if (std.mem.eql(u8, sub, "loop")) return @import("cli/loops.zig").cmdLoop(ctx, args);
+    if (std.mem.eql(u8, sub, "loops")) return @import("cli/loops.zig").cmdLoops(ctx, args);
     if (std.mem.eql(u8, sub, "cast")) return cmdCast(ctx, args);
     if (std.mem.eql(u8, sub, "deploy")) return cmdCast(ctx, args); // one-liner ≈ a continuous cast (see cmdCast)
     if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "ps"))
@@ -454,7 +471,7 @@ pub fn call(ctx: *Ctx, method: []const u8, path: []const u8, body: ?[]const u8, 
 }
 
 /// GET /api/v1/health with a short ceiling — the liveness probe both `doctor` and autostart use.
-fn serverUp(ctx: *Ctx) bool {
+pub fn serverUp(ctx: *Ctx) bool {
     switch (httpc.request(ctx.io, ctx.gpa, .{ .method = "GET", .port = ctx.port, .path = "/api/v1/health", .timeout_s = 3 })) {
         .ok => |resp| {
             if (resp.body.len > 0) ctx.gpa.free(resp.body);
@@ -479,16 +496,8 @@ pub fn openInBrowser(ctx: *Ctx, url: []const u8) void {
 /// or a display-less box just fails the wait, and the caller reports "server unreachable".
 fn ensureServer(ctx: *Ctx) bool {
     if (serverUp(ctx)) return true;
-    var eb: [700]u8 = undefined;
-    const exe = std.fmt.bufPrint(&eb, "{s}/zig-out/bin/{s}", .{ ctx.home, VEIL_EXE }) catch return false;
-    const bundle = std.fmt.bufPrint(eb[350..], "{s}/{s}", .{ ctx.home, VEIL_EXE }) catch return false;
-    var bb: [350]u8 = undefined;
-    const before = std.fmt.bufPrint(&bb, "{s}/{s}", .{ ctx.home, VEIL_EXE_BEFORE }) catch return false;
-    const bin = if (std.Io.Dir.cwd().access(ctx.io, exe, .{})) |_| exe else |_| if (std.Io.Dir.cwd().access(ctx.io, bundle, .{})) |_| bundle else |_| if (std.Io.Dir.cwd().access(ctx.io, before, .{})) |_| before else |_| bundle;
     out("starting the garrett server on :{d}...\n", .{ctx.port});
-    // --server-only: a bare `veil` now also opens the desk (the one-click default), which a CLI verb must never
-    // do — `veil chat` auto-starting the server should not pop a GUI window.
-    if (!spawnDetached(ctx.io, &.{ bin, "--server-only" }, ctx.home)) return false;
+    if (!spawnServer(ctx)) return false;
     var tries: u32 = 0;
     while (tries < 30) : (tries += 1) {
         bu.sleepMs(500);
@@ -501,8 +510,26 @@ fn ensureServer(ctx: *Ctx) bool {
     return false;
 }
 
+/// Start the server detached, without waiting for it and without a word printed (ensureServer waits and says so; a
+/// live screen draws its own line while it comes up).
+pub fn spawnServer(ctx: *Ctx) bool {
+    var eb: [700]u8 = undefined;
+    const exe = std.fmt.bufPrint(&eb, "{s}/zig-out/bin/{s}", .{ ctx.home, VEIL_EXE }) catch return false;
+    const bundle = std.fmt.bufPrint(eb[350..], "{s}/{s}", .{ ctx.home, VEIL_EXE }) catch return false;
+    var bb: [350]u8 = undefined;
+    const before = std.fmt.bufPrint(&bb, "{s}/{s}", .{ ctx.home, VEIL_EXE_BEFORE }) catch return false;
+    // None of those names is there: the program was started under another one (a release's server file is named for
+    // its version and platform). The program that is running is then the one to start.
+    var sb: [4096]u8 = undefined;
+    const own = if (std.process.executablePath(ctx.io, &sb)) |n| sb[0..n] else |_| bundle;
+    const bin = if (std.Io.Dir.cwd().access(ctx.io, exe, .{})) |_| exe else |_| if (std.Io.Dir.cwd().access(ctx.io, bundle, .{})) |_| bundle else |_| if (std.Io.Dir.cwd().access(ctx.io, before, .{})) |_| before else |_| own;
+    // --server-only: a bare `veil` now also opens the desk (the one-click default), which a CLI verb must never
+    // do — `veil chat` auto-starting the server should not pop a GUI window.
+    return spawnDetached(ctx.io, &.{ bin, "--server-only" }, ctx.home);
+}
+
 pub fn unreachable_msg(ctx: *Ctx) u8 {
-    std.debug.print("no garrett server on :{d} and it could not be started. Run `garrett` (no arguments) in the repo to boot it.\n", .{ctx.port});
+    std.debug.print("no garrett server on :{d} and it could not be started. `garrett --server-only` starts it here and shows why.\n", .{ctx.port});
     return 1;
 }
 
@@ -1222,7 +1249,11 @@ fn cmdHelp() u8 {
         \\garrett — the local agentic swarm + chat control plane
         \\
         \\USAGE
-        \\  garrett                      open the app: desktop window + its server, in ONE process
+        \\  garrett                      open the app: desktop window + its server, in ONE process. On a build
+        \\                               with no desktop window, in a terminal: the home screen (see `home`)
+        \\  garrett home                 the home screen: your account and usage, the sentinel, the loops, and
+        \\                               the way into chat, billing and sign-in. GARRETT_PLAIN=1 keeps every
+        \\                               command to plain lines
         \\  garrett temporary            one hosted question from stdin, no local chat history
         \\  garrett private --port PORT --model LOCAL_MODEL
         \\                               text-only chat with a trusted model on 127.0.0.1, no sign-in
@@ -1234,9 +1265,14 @@ fn cmdHelp() u8 {
         \\                               where an explicitly supplied token is stored in plain text
         \\
         \\ACCOUNT
+        \\  login                        sign this computer in to Agent Garrett. It waits for the browser and
+        \\                               goes on by itself. With no browser here, it prints the page to open on
+        \\                               another device
+        \\  logout                       sign this computer out
         \\  usage [--days N]             your plan, what is left of it, and what you used each day
-        \\  billing                      open the billing page in your browser
-        \\  billing credits              buy AI credits
+        \\  billing                      open your account's billing page in your browser
+        \\  billing credits              buy AI credits: it says the pack and its price, opens the checkout page,
+        \\                               and waits until the credits are on your account (--no-wait returns at once)
         \\  billing plan <name>          start or change to a plan (`garrett billing plans` lists them)
         \\  route                        which Agent Garrett model each role runs on
         \\  route general|balanced|economy
@@ -1245,6 +1281,25 @@ fn cmdHelp() u8 {
         \\                               choose a model for one role or more
         \\  mode                         hosted or private, and the models found on this computer
         \\  mode private | mode hosted   switch the running app; signing in works in both
+        \\
+        \\SENTINEL (watches this computer's programs while the server runs)
+        \\  sentinel                     whether it is running, in which mode, and the latest cases
+        \\  sentinel on [--mode pause|report|kill] [--yes]
+        \\                               switch it on. It asks for your consent; --yes gives it. A computer with
+        \\                               no sentinel program gets the published one first (see `sentinel fetch`)
+        \\  sentinel off                 switch it off; every program it paused continues
+        \\  sentinel mode pause|report|kill
+        \\                               pause a hostile program and ask you, only report it, or end it at once
+        \\  sentinel judge on|off        let Agent Garrett's model read the cases and judge paused programs: it
+        \\                               ends one only when highly confident, and never lets one continue
+        \\  sentinel cases               the latest cases, and every one that waits for you
+        \\  sentinel stop <case>         end a program the sentinel paused
+        \\  sentinel release <case>      let it continue
+        \\  sentinel trust <case>        this program is mine: leave it alone from now on
+        \\  sentinel confirm <case>      this was an attack: never leave that program running again
+        \\  sentinel restore <case>      put back everything cleaned up under a case
+        \\  sentinel fetch               get the sentinel program for this computer from the sentinels project,
+        \\                               checked against the project's signed list
         \\
         \\SWARMS
         \\  --swarm "<goal>" [flags]     cast a swarm and WATCH it: every mind's step on the right, one chat line
@@ -1265,7 +1320,16 @@ fn cmdHelp() u8 {
         \\  lineage accept|reject <id> <n>  promote proposal n into the live memory, or reject it for good
         \\
         \\CHAT (the server-side garrett brain)
-        \\  chat [conv]                  interactive chat; steer/stop a running turn inline
+        \\  chat [conv]                  interactive chat. A line sent while a turn runs is added to that turn,
+        \\                               Escape stops it, /help lists the commands
+        \\  loop "<task>" [--every 5m] [--until "<condition>"] [--max N] [--for 2d] [--watch <target>]
+        \\                               a LOOP: the task is sent again and again until it is done, stopped or out
+        \\                               of time. Each tick is a turn that can start swarms, open sub-chats and
+        \\                               schedule tasks. It runs on the server, with the terminal open or closed
+        \\  loop status|stop|resume|now [--conv id]
+        \\                               speak to a loop that is set
+        \\  loops                        every loop and where it stands
+        \\                               in any chat: /loop <task>   /loop   /loop stop   /loop resume   /loop now
         \\  goal "<what to achieve>"     a GOAL LOOP: pick the next best improvement, do it, measure it, repeat;
         \\      [--budget N] [--forever] [--check "<cmd>"] [--conv id]   ends when achieved, spent, or nothing improves
         \\                               in any chat: /goal <text>   /goal   /goal stop   /goal resume
@@ -1321,6 +1385,7 @@ fn cmdHelp() u8 {
         \\                               ledgers into app health (learned tool behavior, schedule
         \\                               fail-streaks, per-model usage) — works with the server down
         \\  desktop                      open the app window (same as a bare `garrett`, but detached)
+        \\  splash                       draw the agent in this terminal
         \\  version                      print the server version
         \\
     , .{});
@@ -1616,6 +1681,92 @@ fn cmdChat(ctx: *Ctx, args: []const []const u8) u8 {
     return chat_cli.run(ctx, args, call, followConv, ensureServer, unreachable_msg);
 }
 
+/// Open the chat with `text` as its first message and stay in it (a new conversation when `conv` is empty). Off a
+/// terminal there is nobody to stay for: the message's turn is followed to its end.
+pub fn chatSay(ctx: *Ctx, conv: []const u8, text: []const u8) u8 {
+    const live = (std.Io.File.stdin().isTty(ctx.io) catch false) and (std.Io.File.stdout().isTty(ctx.io) catch false);
+    var argv: [4][]const u8 = undefined;
+    var n: usize = 0;
+    argv[n] = "--say";
+    n += 1;
+    argv[n] = text;
+    n += 1;
+    if (!live) {
+        argv[n] = "--once";
+        n += 1;
+    }
+    if (conv.len > 0) {
+        argv[n] = conv;
+        n += 1;
+    }
+    return chat_cli.run(ctx, argv[0..n], call, followConv, ensureServer, unreachable_msg);
+}
+
+/// One command to a conversation, answered and done: `text` is sent, its answer printed as plain lines. A turn
+/// that is running there takes it as a line of its own (`/loop stop` during a tick stops the loop).
+pub fn chatOnce(ctx: *Ctx, conv: []const u8, text: []const u8) u8 {
+    if (!ensureServer(ctx)) return unreachable_msg(ctx);
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const wire = chat_cli.Wire.read(ctx, arena.allocator(), false, false);
+    var jb: std.ArrayListUnmanaged(u8) = .empty;
+    defer jb.deinit(ctx.gpa);
+    if (!wire.body(ctx.gpa, &jb, text)) return 1;
+    const before = convEnd(ctx, conv);
+    var pb: [220]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "/api/v1/chat/convs/{s}/messages", .{conv}) catch return 1;
+    const resp = call(ctx, "POST", path, jb.items, 30, false) catch return unreachable_msg(ctx);
+    defer if (resp.body.len > 0) ctx.gpa.free(resp.body);
+    if (resp.status == 409) {
+        // A turn is running there (the loop's own tick): the command goes into it and is answered as a note.
+        var sb: std.ArrayListUnmanaged(u8) = .empty;
+        defer sb.deinit(ctx.gpa);
+        sb.appendSlice(ctx.gpa, "{\"op\":\"steer\",\"text\":") catch return 1;
+        jstr(ctx.gpa, &sb, text);
+        sb.append(ctx.gpa, '}') catch return 1;
+        var cb: [220]u8 = undefined;
+        const cpath = std.fmt.bufPrint(&cb, "/api/v1/chat/convs/{s}/control", .{conv}) catch return 1;
+        const reply = call(ctx, "POST", cpath, sb.items, 8, false) catch return unreachable_msg(ctx);
+        defer if (reply.body.len > 0) ctx.gpa.free(reply.body);
+        if (reply.status != 200 or std.mem.indexOf(u8, reply.body, "\"command\":true") == null) {
+            out("A turn is running in that conversation and did not take the command. Try again when it has ended.\n", .{});
+            return 1;
+        }
+        // The answer is a note in the conversation, written before the reply came back.
+        var from = before;
+        var tries: u32 = 0;
+        var shown = false;
+        while (tries < 12 and !shown) : (tries += 1) {
+            var eb: [220]u8 = undefined;
+            const epath = std.fmt.bufPrint(&eb, "/api/v1/chat/convs/{s}/events?from={d}", .{ conv, from }) catch return 1;
+            const page = call(ctx, "GET", epath, null, 8, false) catch break;
+            defer if (page.body.len > 0) ctx.gpa.free(page.body);
+            const whole = if (std.mem.lastIndexOfScalar(u8, page.body, '\n')) |nl| nl + 1 else 0;
+            var it = std.mem.splitScalar(u8, page.body[0..whole], '\n');
+            while (it.next()) |line| {
+                if (std.mem.indexOf(u8, line, "\"kind\":\"message\"") == null or std.mem.indexOf(u8, line, "\"role\":\"system\"") == null) continue;
+                if (jsonStr(ctx.gpa, line, "content")) |c| {
+                    defer ctx.gpa.free(c);
+                    out("{s}\n", .{c});
+                    shown = true;
+                }
+            }
+            from += whole;
+            if (!shown) bu.sleepMs(250);
+        }
+        return 0;
+    }
+    if (resp.status != 200 and resp.status != 201 and resp.status != 202) {
+        const why = jsonStr(ctx.gpa, resp.body, "err") orelse jsonStr(ctx.gpa, resp.body, "error");
+        defer if (why) |w| ctx.gpa.free(w);
+        if (why) |w| out("{s}\n", .{w}) else out("The server refused the command (HTTP {d}).\n", .{resp.status});
+        return 1;
+    }
+    followConv(ctx, conv, before);
+    out("\n", .{});
+    return 0;
+}
+
 /// `veil goal "<what to achieve>" [--budget N] [--forever] [--check "<command>"] [--conv <id>]` - start a GOAL LOOP
 /// (worker/chat/goal.zig) in a chat conversation and follow it to its end. `veil goal status|stop|resume --conv <id>`
 /// manages one. It is `veil chat --say "/goal ..." --once`: the same command works typed into any chat.
@@ -1699,7 +1850,7 @@ pub fn followConv(ctx: *Ctx, conv: []const u8, start: usize) void {
             const use = if (nl_end == 0 and resp.body.len >= (512 << 10)) resp.body else resp.body[0..nl_end];
             if (use.len > 0) {
                 renderConvFrames(ctx, use);
-                runDelegatedTools(ctx, conv, use); // CLIENT MODE: execute any tool_request the server sent
+                runDelegatedTools(ctx, conv, use, null); // CLIENT MODE: execute any tool_request the server sent
                 from += use.len;
                 idle = 0;
                 if (std.mem.indexOf(u8, use, "\"kind\":\"done\"") != null) return;
@@ -1734,7 +1885,27 @@ pub fn convEnd(ctx: *Ctx, conv: []const u8) usize {
 /// Also materializes {kind:"file_sync"} frames — a finished hive's output, or a cf_ download, pushed down so it
 /// exists HERE — in the same ordered pass, so a synced file always lands before the delegated tool (or the
 /// server's file_pull read-back) that reads it.
-fn runDelegatedTools(ctx: *Ctx, conv: []const u8, bytes: []const u8) void {
+/// Whether a bare start may open the home screen: both ends are a terminal that takes escape codes, and plain
+/// lines were not asked for. The same test `tty.Tty.open` makes.
+pub fn homeFits(io: Io, environ: *const std.process.Environ.Map) bool {
+    if (!(std.Io.File.stdout().isTty(io) catch false) or !(std.Io.File.stdin().isTty(io) catch false)) return false;
+    if (environ.get("TERM")) |term| if (std.mem.eql(u8, term, "dumb")) return false;
+    if (environ.get("GARRETT_PLAIN")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) return false;
+    return true;
+}
+
+/// Set by a live screen: it shows what a handed-over tool did in its own rows, and a line printed from the thread
+/// that runs the tool would land in the middle of them.
+pub var quiet_tools: bool = false;
+
+/// How a live screen runs a handed-over tool: in a process it can end when the turn is stopped. `run` answers null
+/// when the call was ended or withdrawn, and then nothing is sent back: no turn waits for it.
+pub const ToolRunner = struct {
+    of: *anyopaque,
+    run: *const fn (of: *anyopaque, conv: []const u8, id: []const u8, tool: []const u8, args: []const u8) ?[]u8,
+};
+
+pub fn runDelegatedTools(ctx: *Ctx, conv: []const u8, bytes: []const u8, runner: ?ToolRunner) void {
     var it = std.mem.splitScalar(u8, bytes, '\n');
     while (it.next()) |line| {
         const ln = std.mem.trim(u8, line, " \r\t");
@@ -1760,7 +1931,7 @@ fn runDelegatedTools(ctx: *Ctx, conv: []const u8, bytes: []const u8) void {
                     bad_root = true;
                     break :blk ".";
                 }
-                std.debug.print("  [projecting {s} for the server...]\n", .{r});
+                if (!quiet_tools) std.debug.print("  [projecting {s} for the server...]\n", .{r});
                 break :blk r;
             } else ".";
             const resp = if (bad_root) (ctx.gpa.dupe(u8, "{\"probe\":\"\",\"files\":[]}") catch continue) else cync.manifestResponse(ctx.gpa, ctx.io, wd);
@@ -1782,7 +1953,7 @@ fn runDelegatedTools(ctx: *Ctx, conv: []const u8, bytes: []const u8) void {
                 }
                 break :blk r;
             } else ".";
-            std.debug.print("  [sending files to the server...]\n", .{});
+            if (!quiet_tools) std.debug.print("  [sending files to the server...]\n", .{});
             const resp = if (bad_root) (ctx.gpa.dupe(u8, "{\"files\":[]}") catch continue) else cync.readResponse(ctx.gpa, ctx.io, wd, ln);
             defer ctx.gpa.free(resp);
             postToolResult(ctx, conv, id, resp);
@@ -1795,10 +1966,10 @@ fn runDelegatedTools(ctx: *Ctx, conv: []const u8, bytes: []const u8) void {
         defer ctx.gpa.free(tool);
         const args = jsonStr(ctx.gpa, ln, "args") orelse ctx.gpa.dupe(u8, "{}") catch continue;
         defer ctx.gpa.free(args);
-        std.debug.print("\n  [running {s} on this machine...]\n", .{tool});
+        if (!quiet_tools) std.debug.print("\n  [running {s} on this machine...]\n", .{tool});
         postToolAck(ctx, conv, id); // pickup signal: the server's short no-ack window ends here, and the
         //                             full tool patience starts (the CLI runs the tool synchronously below)
-        const result = exec_tool.runTool(ctx, ".", tool, args); // workdir = the CLI's current directory
+        const result = if (runner) |r| (r.run(r.of, conv, id, tool, args) orelse continue) else exec_tool.runTool(ctx, ".", tool, args); // workdir = the CLI's current directory
         defer ctx.gpa.free(result);
         postToolResult(ctx, conv, id, result);
     }
@@ -1814,12 +1985,12 @@ fn applyFileSync(ctx: *Ctx, line: []const u8) void {
     defer ctx.gpa.free(content);
     if (std.fs.path.dirname(path)) |parent| _ = std.Io.Dir.cwd().createDirPathStatus(ctx.io, parent, .default_dir) catch {};
     std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = content }) catch return;
-    std.debug.print("  [synced {s} from the server — {d}b]\n", .{ path, content.len });
+    if (!quiet_tools) std.debug.print("  [synced {s} from the server — {d}b]\n", .{ path, content.len });
 }
 
 /// POST {"id":..,"ack":true} — tell the blocked server turn its tool was picked up and is running here, so
 /// its fast "no client attached" window doesn't fire while a slow tool works. Best-effort.
-fn postToolAck(ctx: *Ctx, conv: []const u8, id: []const u8) void {
+pub fn postToolAck(ctx: *Ctx, conv: []const u8, id: []const u8) void {
     var body: std.ArrayListUnmanaged(u8) = .empty;
     defer body.deinit(ctx.gpa);
     body.appendSlice(ctx.gpa, "{\"id\":") catch return;
@@ -1846,8 +2017,22 @@ fn postToolResult(ctx: *Ctx, conv: []const u8, id: []const u8, result: []const u
     if (resp.body.len > 0) ctx.gpa.free(resp.body);
 }
 
+/// The reply being printed arrived as it was written, so the whole message that follows it is not printed again.
+var reply_streamed: bool = false;
+/// What was printed as it was written since the last whole message. A turn that ends early (a stop, an error) sends
+/// the sentence before its last tool once more, whole: that one is not printed twice.
+var reply_spoken: std.ArrayListUnmanaged(u8) = .empty;
+
+/// Whether a whole message is the text already shown piece by piece.
+pub fn sameWords(whole: []const u8, shown: []const u8) bool {
+    const said = std.mem.trim(u8, shown, " \r\n\t");
+    return said.len > 0 and std.mem.eql(u8, std.mem.trim(u8, whole, " \r\n\t"), said);
+}
+
 /// Render the chat event frames a terminal cares about: assistant tokens (streamed inline), tool starts, and
-/// status lines. Reasoning/usage/message-echo frames are skipped to keep the transcript readable.
+/// status lines. Reasoning/usage frames and the echo of the user's own message are skipped to keep the transcript
+/// readable. An answer that arrives whole, with no tokens before it, is printed: that is how `/loop`, `/goal status`
+/// and `/help` answer, and they used to print nothing here.
 fn renderConvFrames(ctx: *Ctx, bytes: []const u8) void {
     var it = std.mem.splitScalar(u8, bytes, '\n');
     while (it.next()) |line| {
@@ -1859,8 +2044,28 @@ fn renderConvFrames(ctx: *Ctx, bytes: []const u8) void {
             if (jsonStr(ctx.gpa, ln, "delta")) |d| {
                 defer ctx.gpa.free(d);
                 out("{s}", .{d}); // the reply itself — stdout, so piping a chat turn captures it
+                if (!reply_streamed) reply_spoken.clearRetainingCapacity();
+                reply_streamed = true;
+                reply_spoken.appendSlice(ctx.gpa, d) catch {};
+            }
+        } else if (std.mem.eql(u8, kind, "message")) {
+            const role = jsonStr(ctx.gpa, ln, "role") orelse continue;
+            defer ctx.gpa.free(role);
+            if (std.mem.eql(u8, role, "assistant")) {
+                if (!reply_streamed) if (jsonStr(ctx.gpa, ln, "content")) |c| {
+                    defer ctx.gpa.free(c);
+                    if (!sameWords(c, reply_spoken.items)) out("{s}\n", .{c});
+                };
+                reply_spoken.clearRetainingCapacity();
+                reply_streamed = false;
+            } else if (std.mem.eql(u8, role, "system")) {
+                if (jsonStr(ctx.gpa, ln, "content")) |c| {
+                    defer ctx.gpa.free(c);
+                    std.debug.print("\n  · {s}\n", .{c});
+                }
             }
         } else if (std.mem.eql(u8, kind, "tool")) {
+            reply_streamed = false;
             if (jsonStr(ctx.gpa, ln, "tool")) |tname| {
                 defer ctx.gpa.free(tname);
                 const state = jsonStr(ctx.gpa, ln, "state") orelse ctx.gpa.dupe(u8, "") catch continue;
@@ -1899,10 +2104,108 @@ var out_writer: ?std.Io.File.Writer = null;
 /// progress lines appear while the CLI waits on the daemon.
 pub fn out(comptime fmt: []const u8, args: anytype) void {
     const io = stdout_io orelse return std.debug.print(fmt, args);
+    const w = stdoutWriter(io) orelse return;
+    if (out_margin.len > 0) {
+        var buf: [4096]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, fmt, args)) |text| {
+            outMargined(w, text);
+            return;
+        } else |_| {}
+    }
+    w.print(fmt, args) catch return;
+    w.flush() catch {};
+}
+
+var out_margin: []const u8 = "";
+var out_line_open = false;
+
+/// A left margin for every line `out` writes while it is set ("" ends it). The live screens keep two columns clear
+/// on the left; a plain command they run inside themselves (usage, the plans table, the sentinel's status) is
+/// written with the same margin, so its lines stand in one column with the screen's own.
+pub fn outMargin(margin: []const u8) void {
+    out_margin = margin;
+    out_line_open = false;
+}
+
+fn outMargined(w: *std.Io.Writer, text: []const u8) void {
+    const room = @max(splash.terminalSize().cols, 40) -| (1 + ui.cols(out_margin));
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len > 0) {
+            // Only a line written whole is wrapped. The rest of one begun earlier goes on where that stopped.
+            if (out_line_open) {
+                w.writeAll(line) catch return;
+            } else writeWrapped(w, line, out_margin, room) catch return;
+            out_line_open = true;
+        }
+        if (it.peek() == null) break;
+        w.writeByte('\n') catch return;
+        out_line_open = false;
+    }
+    w.flush() catch {};
+}
+
+/// `line` in rows of at most `room` columns, broken between words. A line that starts with a label ("judge      off:
+/// ...") goes on under the words after the label, another one under its own first word.
+fn writeWrapped(w: *std.Io.Writer, line: []const u8, margin: []const u8, room: usize) std.Io.Writer.Error!void {
+    var hang: usize = 0;
+    while (hang < line.len and line[hang] == ' ') hang += 1;
+    if (hang == 0) if (std.mem.indexOf(u8, line, "  ")) |gap| if (gap < 16) {
+        var at = gap;
+        while (at < line.len and line[at] == ' ') at += 1;
+        if (at <= 16) hang = at;
+    };
+    if (hang + 20 > room) hang = 0;
+    var rest = line;
+    var first = true;
+    while (true) {
+        const width = if (first) room else room - hang;
+        try w.writeAll(margin);
+        if (!first) try w.splatByteAll(' ', hang);
+        const most = ui.fit(rest, width);
+        if (most >= rest.len) return w.writeAll(rest);
+        const lead = if (first) hang else 0;
+        const cut = if (rest[most] == ' ') most else if (std.mem.lastIndexOfScalar(u8, rest[0..most], ' ')) |sp| (if (sp > lead) sp else most) else most;
+        if (cut == 0) return w.writeAll(rest); // no room for even one character
+        try w.writeAll(std.mem.trimEnd(u8, rest[0..cut], " "));
+        rest = std.mem.trimStart(u8, rest[cut..], " ");
+        if (rest.len == 0) return;
+        try w.writeByte('\n');
+        first = false;
+    }
+}
+
+test "a plain command's long line wraps between words inside a live screen, under its label" {
+    var buf: [600]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeWrapped(&w, "judge      off: paused programs wait for you, one by one", "  ", 40);
+    try std.testing.expectEqualStrings("  judge      off: paused programs wait for\n             you, one by one", w.buffered());
+    w = .fixed(&buf);
+    try writeWrapped(&w, "short", "  ", 40);
+    try std.testing.expectEqualStrings("  short", w.buffered());
+    w = .fixed(&buf);
+    try writeWrapped(&w, "0123456789012345678901234567890123456789abc", "", 40); // one word too long for a row
+    try std.testing.expectEqualStrings("0123456789012345678901234567890123456789\nabc", w.buffered());
+}
+
+test "a message is known again when it was already shown as it was written" {
+    try std.testing.expect(sameWords("Let me look.\n", " Let me look."));
+    try std.testing.expect(!sameWords("Let me look again.", "Let me look."));
+    try std.testing.expect(!sameWords("", ""));
+}
+
+/// The one stdout writer, for output that is not a format string (the splash's frames).
+pub fn stdoutWriter(io: std.Io) ?*std.Io.Writer {
     if (out_writer == null) out_writer = std.Io.File.stdout().writer(io, &out_buf);
-    const w = &out_writer.?;
-    w.interface.print(fmt, args) catch return;
-    w.interface.flush() catch {};
+    return &out_writer.?.interface;
+}
+
+/// `garrett splash`: the agent, drawn in the terminal. It stays on the screen.
+fn cmdSplash(ctx: *Ctx) u8 {
+    const w = stdoutWriter(ctx.io) orelse return 1;
+    if (!splash.play(ctx.gpa, ctx.io, ctx.environ, w, .stay)) return 1;
+    if (std.Io.File.stdout().isTty(ctx.io) catch false) _ = splash.noteSeen(ctx.io, ctx.data); // shown: not again before the next command
+    return 0;
 }
 
 /// `--flag value` reader: if `a == flag`, advance `*i` past the value and return it (empty when it's the last

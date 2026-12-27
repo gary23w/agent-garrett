@@ -13,6 +13,11 @@ test {
     _ = @import("auth/login_guard.zig"); // per-IP fail window, lockout expiry, per-address isolation
     _ = @import("cli.zig");
     _ = @import("cli/account.zig"); // usage, billing, route, mode: the account from the command line
+    _ = @import("cli/sentinel.zig"); // the sentinel from the command line: what a status says, which answers are consent
+    _ = @import("cli/splash.zig"); // the agent drawn in a terminal: every frame, and what each terminal is given
+    _ = @import("cli/ui.zig"); // the live screens: reply layout, keys, the line editor, the lines drawn in place
+    _ = @import("cli/exec_tool.zig"); // a handed-over tool in a process of its own: its answer, and its end when stopped
+    _ = @import("cli/loops.zig"); // loop mode from the command line: what a listed loop says
     _ = @import("cli/hub.zig"); // broadcast body escaping: a pasted CRLF must not break the JSON
     _ = @import("config/cf_oauth.zig");
     _ = @import("config/datalock.zig"); // one server per data dir: the lock is exclusive across processes, stale-safe, and names its holder

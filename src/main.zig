@@ -560,6 +560,14 @@ pub fn main(init: std.process.Init) !void {
         cli.own_version = VERSION;
         return std.process.exit(cli.dispatch(&cctx, cli_sub, cli_args.items));
     }
+    // A build with no desktop window, started with no arguments in a terminal: the home screen is its app. The
+    // server keeps its own start, `--server-only`, which is what service managers and the command line's own
+    // auto-start pass; and with no terminal, or with GARRETT_PLAIN set, a bare start boots the server as before.
+    if (!HAS_GUI and cli_sub.len == 0 and cli.homeFits(io, init.environ_map)) {
+        var cctx = cli.Ctx{ .gpa = gpa, .io = io, .data = paths.data, .home = paths.home, .port = cli_port, .environ = init.environ_map };
+        cli.own_version = VERSION;
+        return std.process.exit(cli.dispatch(&cctx, "home", &.{}));
+    }
 
     // NEVER FAIL SILENTLY IN APP MODE. Past the CLI verbs, an error returned from main — an account store the
     // stricter loader refuses (auth.warm, fatal since v1.1.26), a folder it cannot create — ended a double-clicked
@@ -944,6 +952,7 @@ pub fn main(init: std.process.Init) !void {
     router.get("/api/v1/garrett/sentinel/local", sentinel_local.status, .{});
     router.post("/api/v1/garrett/sentinel/local", sentinel_local.set, .{});
     router.post("/api/v1/garrett/sentinel/local/decide", sentinel_local.decide, .{});
+    router.post("/api/v1/garrett/sentinel/local/fetch", sentinel_local.fetch, .{});
     router.get("/api/v1/oauth/garrett/callback", garrett_oauth.callback, .{});
     router.post("/api/v1/oauth/cloudflare/start", cf_oauth.start, .{});
     router.get("/api/v1/oauth/cloudflare/callback", cf_oauth.callback, .{});
@@ -998,6 +1007,7 @@ pub fn main(init: std.process.Init) !void {
     router.post("/api/v1/chat/convs/:id/messages", chat_service.postMessage, .{});
     router.post("/api/v1/chat/convs/:id/control", chat_service.chatControl, .{});
     router.post("/api/v1/chat/convs/:id/tool_result", chat_service.toolResult, .{});
+    router.get("/api/v1/chat/loops", sched.listLoops, .{});
     router.get("/api/v1/sched", sched.listTasks, .{});
     router.post("/api/v1/sched", sched.createTask, .{});
     router.post("/api/v1/sched/:id", sched.updateTask, .{});
@@ -1081,8 +1091,11 @@ pub fn main(init: std.process.Init) !void {
     };
     cf_tunnel.bootAsync(&app, tunnel_forced or tunnel_env);
     sentinel_local.bootAsync(&app);
-    // ---- SERVER-ONLY: today's behaviour, unchanged. listen() blocks main until the process is stopped. ----
-    if (!desktop_mode or !HAS_GUI) return server.listen();
+    // ---- SERVER-ONLY: listen() blocks main until the process is stopped. ----
+    if (!desktop_mode or !HAS_GUI) {
+        StopWatch.start(&app, &claim);
+        return server.listen();
+    }
 
     // ---- APP MODE: one process, GUI on the main thread, server on a background thread. ----
     // raylib's window creation and event pump are main-thread-only, and `try server.listen()` blocks forever —
@@ -1320,6 +1333,42 @@ fn awaitServer(gpa: std.mem.Allocator, io: std.Io, port: u16, budget_ms: u64) vo
 const EXIT_DATA_DIR_HELD: u8 = 75;
 
 /// The one-server rule's verdict for this start (see the claim in main).
+/// SERVER-ONLY, on macOS and Linux: a stop request (SIGTERM from a service manager, SIGINT from a terminal,
+/// SIGHUP when that terminal closes) ends the process with no defer run. The tunnel's connector and the sentinel
+/// child would then run on with nothing left to stop them, and a program the sentinel paused would stay frozen with
+/// nobody left to decide it. The handler only raises a flag; a thread sees it and leaves the way closing the app's
+/// window does. The handler is taken off by its first signal, so a second one ends the process at once. A signal the
+/// server was started to ignore (`nohup`, a script's background job) stays ignored.
+const StopWatch = if (builtin.os.tag == .windows) struct {
+    fn start(_: *http.App, _: *DataDirClaim) void {}
+} else struct {
+    var asked = std.atomic.Value(bool).init(false);
+
+    fn onSignal(_: std.posix.SIG) callconv(.c) void {
+        asked.store(true, .release);
+    }
+
+    fn start(app: *http.App, claim: *DataDirClaim) void {
+        const th = vthread.spawn("stop-watch", run, .{ app, claim }) catch return; // no thread: a signal ends it as before
+        th.detach();
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESETHAND };
+        for ([_]std.posix.SIG{ .TERM, .INT, .HUP }) |sig| {
+            var was: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, null, &was);
+            if (was.handler.handler != std.posix.SIG.IGN) std.posix.sigaction(sig, &act, null);
+        }
+    }
+
+    fn run(app: *http.App, claim: *DataDirClaim) void {
+        while (!asked.load(.acquire)) threadSleepMs(app.io, 200);
+        log.info("stop requested: shutting down", .{});
+        cf_tunnel.shutdown(app); // the public URL first: it must not outlive the server it fronts
+        sentinel_local.shutdown(app); // the sentinel child, and the programs it paused are let continue
+        if (claim.* == .serve) claim.serve.release(app.io); // exit() runs no defer: let the data dir go by hand
+        std.process.exit(0);
+    }
+};
+
 const DataDirClaim = union(enum) {
     /// Nobody served the dir: this process does, and holds the lock until it exits.
     serve: datalock.Lock,

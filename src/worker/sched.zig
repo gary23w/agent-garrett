@@ -1703,6 +1703,72 @@ pub fn listTasks(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.body = try res.arena.dupe(u8, arr.items);
 }
 
+/// One loop as a list shows it. The stored loop (chat/loop.zig) also holds the provider keys its ticks run on;
+/// this has no field for them, so they cannot ride an HTTP response.
+pub const LoopRow = struct {
+    conv: []const u8,
+    prompt: []const u8,
+    until: []const u8,
+    status: []const u8,
+    every_s: i64,
+    max_runs: u32,
+    runs: u32,
+    next_due: i64,
+    last_fire: i64,
+    expires: i64,
+    /// A tick is out: its turn is running or its answer is not read yet.
+    awaiting: bool,
+    last_signal: []const u8,
+    last_note: []const u8,
+    watch: []const u8,
+    /// Held until the Agent Garrett account can pay again.
+    account_paused: bool,
+    /// Not a /loop the user set: one tick that resumes an auto-loop.
+    resume_tick: bool,
+};
+
+pub fn loopRow(l: loop_mod.Loop) LoopRow {
+    return .{
+        .conv = l.conv,
+        .prompt = l.prompt,
+        .until = l.until,
+        .status = @tagName(l.status),
+        .every_s = l.every_s,
+        .max_runs = l.max_runs,
+        .runs = l.runs,
+        .next_due = l.next_due,
+        .last_fire = l.last_fire,
+        .expires = l.expires,
+        .awaiting = l.awaiting,
+        .last_signal = @tagName(l.last_signal),
+        .last_note = l.last_note,
+        .watch = l.watch,
+        .account_paused = l.billing_paused,
+        .resume_tick = l.drive != 0,
+    };
+}
+
+/// GET /api/v1/chat/loops — every loop this user has set, whatever its state: {ok, now, loops:[LoopRow]}. Admin
+/// only, as starting one is. Read without the sched lock, like listTasks: saves are rename-atomic.
+pub fn listLoops(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = gate(app, req, res) orelse return;
+    const root = try std.fmt.allocPrint(res.arena, "{s}/u{d}/_loops", .{ app.data, u.id });
+    var rows: std.ArrayListUnmanaged(LoopRow) = .empty;
+    if (std.Io.Dir.cwd().openDir(app.io, root, .{ .iterate = true })) |dir_const| {
+        var dir = dir_const;
+        defer dir.close(app.io);
+        var it = dir.iterate();
+        while (it.next(app.io) catch null) |ent| {
+            if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".json")) continue;
+            const conv = safeSeg(ent.name[0 .. ent.name.len - 5]);
+            if (conv.len == 0) continue;
+            const l = loop_mod.load(res.arena, app.io, root, conv) orelse continue;
+            try rows.append(res.arena, loopRow(l));
+        }
+    } else |_| {} // no _loops folder yet: no loops
+    try res.json(.{ .ok = true, .now = nowSecs(app.io), .loops = rows.items }, .{});
+}
+
 /// POST /api/v1/sched — create a task. Validates the schedule shape up front (name+prompt required; every_min
 /// >= 1 for "every"; hm must parse for "daily") so a bad task can never reach the tick loop, then mints the id
 /// from the name + a local-time stamp and computes the first next_due.
@@ -2403,4 +2469,36 @@ test "a scheduled run and a loop tick ask for the account's Agent Garrett tools"
     const run_end = std.mem.indexOfPos(u8, SRC, run_at, "\n}\n") orelse SRC.len;
     try std.testing.expect(std.mem.indexOf(u8, SRC[run_at..run_end], "text, 1, false, \"\", false, false, true, null, null);") != null);
     try std.testing.expect(std.mem.indexOf(u8, SRC, "text, l.drive, false, \"\", l.fast, false, l.garrett, null, null);") != null);
+}
+
+test "a listed loop carries what a list shows and never the keys or addresses its ticks run on" {
+    const gpa = std.testing.allocator;
+    const l: loop_mod.Loop = .{
+        .conv = "c1",
+        .prompt = "check the feed",
+        .until = "the feed is back",
+        .status = .active,
+        .every_s = 300,
+        .runs = 4,
+        .next_due = 1_700_000_300,
+        .awaiting = true,
+        .last_signal = .quiet,
+        .last_note = "nothing new",
+        .billing_paused = true,
+        .base_url = "https://provider.example/v1",
+        .model = "some-model",
+        .api_key = "KEY-ONE",
+        .think_base_url = "https://think.example/v1",
+        .think_api_key = "KEY-TWO",
+        .prompt_base_url = "https://prompt.example/v1",
+        .prompt_api_key = "KEY-THREE",
+    };
+    const body = try std.json.Stringify.valueAlloc(gpa, .{ .ok = true, .loops = &[_]LoopRow{loopRow(l)} }, .{});
+    defer gpa.free(body);
+    for ([_][]const u8{ "KEY-ONE", "KEY-TWO", "KEY-THREE", "provider.example", "think.example", "prompt.example", "api_key", "base_url" }) |secret| {
+        try std.testing.expect(std.mem.indexOf(u8, body, secret) == null);
+    }
+    for ([_][]const u8{ "\"conv\":\"c1\"", "\"status\":\"active\"", "\"every_s\":300", "\"runs\":4", "\"awaiting\":true", "\"last_signal\":\"quiet\"", "\"account_paused\":true", "\"resume_tick\":false" }) |shown| {
+        try std.testing.expect(std.mem.indexOf(u8, body, shown) != null);
+    }
 }

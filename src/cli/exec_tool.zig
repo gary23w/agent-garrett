@@ -11,6 +11,9 @@ const tools = @import("../worker/tools.zig");
 const osc = @import("../worker/oscillation.zig");
 const cync = @import("../worker/chat/sync.zig");
 const mcp_client = @import("../worker/mcp/client.zig");
+const bounded = @import("../worker/bounded.zig");
+const vthread = @import("../threads.zig");
+const bu = @import("../worker/browser/util.zig");
 
 const NEURON_EXE = if (builtin.os.tag == .windows) "neuron.exe" else "neuron";
 
@@ -60,6 +63,204 @@ pub fn runTool(ctx: *cli.Ctx, workdir: []const u8, name: []const u8, args_json: 
         .browser_daemon = true,
     };
     return tools.execute(&tctx, name, args_json);
+}
+
+/// How often a tool that is still running says so. The server gives up on a call it heard nothing about for 180 s.
+const BEAT_MS: usize = 30_000;
+
+/// runTool in a process of its own (`garrett exec-tool`, as the desk does it), so a stopped turn can end it: a
+/// command left running on the user's computer after they pressed Escape is a command they did not want. Returns the
+/// tool's answer, or null when `halt` ended it. `conv` and `id` name the call, for the sign of life.
+pub fn runApart(ctx: *cli.Ctx, conv: []const u8, id: []const u8, name: []const u8, args_json: []const u8, halt: *const std.atomic.Value(bool)) ?[]u8 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    var xb: [4096]u8 = undefined;
+    const exe = if (std.process.executablePath(io, &xb)) |n| xb[0..n] else |_| return runTool(ctx, ".", name, args_json);
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const tag = std.fmt.bytesToHex(rnd, .lower);
+    const args_path = std.fmt.allocPrint(gpa, "{s}/.cli-tool-{s}.json", .{ ctx.data, tag }) catch return runTool(ctx, ".", name, args_json);
+    defer gpa.free(args_path);
+    const out_path = std.fmt.allocPrint(gpa, "{s}/.cli-tool-{s}.out", .{ ctx.data, tag }) catch return runTool(ctx, ".", name, args_json);
+    defer gpa.free(out_path);
+    const cwd = std.Io.Dir.cwd();
+    cwd.writeFile(io, .{ .sub_path = args_path, .data = args_json }) catch return runTool(ctx, ".", name, args_json);
+    defer cwd.deleteFile(io, args_path) catch {};
+    defer cwd.deleteFile(io, out_path) catch {};
+    const end = apart(gpa, io, &.{ exe, "exec-tool", name, "--workdir", ".", "--args-file", args_path }, out_path, halt, .{ .ctx = ctx, .conv = conv, .id = id });
+    if (end == .halted) return null;
+    if (end == .unstarted) return runTool(ctx, ".", name, args_json);
+    const said = cwd.readFileAlloc(io, out_path, gpa, .limited(8 << 20)) catch gpa.dupe(u8, "") catch @constCast("");
+    if (said.len > 0) return said;
+    return gpa.dupe(u8, "(the tool ended on this computer without an answer)") catch @constCast("");
+}
+
+const Beat = struct { ctx: *cli.Ctx, conv: []const u8, id: []const u8 };
+const End = enum { exited, halted, unstarted };
+
+/// Run `argv` with its output in the file `out_path` until it exits or `halt` is set, then end it with everything
+/// it started.
+fn apart(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, out_path: []const u8, halt: *const std.atomic.Value(bool), beat: ?Beat) End {
+    const Wait = struct {
+        child: std.process.Child,
+        io: std.Io,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            _ = w.child.wait(w.io) catch {};
+            w.done.store(true, .release);
+        }
+    };
+    const file = std.Io.Dir.cwd().createFile(io, out_path, .{}) catch return .unstarted;
+    defer file.close(io);
+    var w: Wait = .{ .io = io, .child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .{ .file = file },
+        .stderr = .ignore,
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    }) catch return .unstarted };
+    const seen = w.child; // killTree reads the id; the waiting thread owns the child itself
+    const th = vthread.spawn("cli-tool", Wait.run, .{&w}) catch {
+        w.run(); // no thread to wait on it: it runs to its end
+        return .exited;
+    };
+    var ended = false;
+    var ms: usize = 0;
+    while (!w.done.load(.acquire)) {
+        if (halt.load(.acquire)) {
+            ended = true;
+            var below: std.ArrayListUnmanaged(i32) = .empty;
+            defer below.deinit(gpa);
+            startedBy(gpa, io, &seen, &below);
+            if (!w.done.load(.acquire)) bounded.killTree(io, &seen);
+            if (builtin.os.tag != .windows) for (below.items) |pid| {
+                std.posix.kill(-pid, .KILL) catch {}; // a tool's command leads a group of its own
+                std.posix.kill(pid, .KILL) catch {};
+            };
+            break;
+        }
+        bu.sleepMs(25);
+        ms += 25;
+        if (ms % BEAT_MS == 0) if (beat) |b| cli.postToolAck(b.ctx, b.conv, b.id);
+    }
+    th.join();
+    return if (ended) .halted else .exited;
+}
+
+/// macOS and Linux: the processes started below `child`, at any depth. Read before the kill: a process whose parent
+/// is gone belongs to init, and nothing says any more where it came from. Windows ends a whole tree by itself.
+fn startedBy(gpa: std.mem.Allocator, io: std.Io, child: *const std.process.Child, into: *std.ArrayListUnmanaged(i32)) void {
+    if (builtin.os.tag == .windows) return;
+    const root: i32 = @intCast(child.id orelse return);
+    const Row = struct { pid: i32, parent: i32 };
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer rows.deinit(gpa);
+    if (builtin.os.tag == .linux) {
+        var dir = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+            var nb: [40]u8 = undefined;
+            const path = std.fmt.bufPrint(&nb, "{d}/stat", .{pid}) catch continue;
+            // Read as a stream: these files say they are 0 bytes long, and a whole-file read believes it.
+            const file = dir.openFile(io, path, .{}) catch continue; // it ended meanwhile
+            defer file.close(io);
+            var text: [1024]u8 = undefined;
+            var into_text = [_][]u8{&text};
+            const n = file.readStreaming(io, &into_text) catch continue;
+            rows.append(gpa, .{ .pid = pid, .parent = parentIn(text[0..n]) orelse continue }) catch return;
+        }
+    } else {
+        var r = bounded.run(gpa, io, .{ .argv = &.{ "/bin/ps", "-A", "-o", "pid=", "-o", "ppid=" }, .bound_ms = 5_000, .stdout_limit = 1 << 20, .stderr_limit = 4096 });
+        defer r.deinit(gpa);
+        var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const pid = std.fmt.parseInt(i32, words.next() orelse continue, 10) catch continue;
+            const parent = std.fmt.parseInt(i32, words.next() orelse continue, 10) catch continue;
+            rows.append(gpa, .{ .pid = pid, .parent = parent }) catch return;
+        }
+    }
+    // One pass for each level: a process joins when its parent is the root or already in.
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (rows.items) |row| {
+            if (row.pid == root or std.mem.indexOfScalar(i32, into.items, row.pid) != null) continue;
+            if (row.parent != root and std.mem.indexOfScalar(i32, into.items, row.parent) == null) continue;
+            into.append(gpa, row.pid) catch return;
+            grew = true;
+        }
+    }
+}
+
+/// The parent's id in a /proc/<pid>/stat line: "<pid> (<name>) <state> <parent> ...". The name may hold anything.
+fn parentIn(stat: []const u8) ?i32 {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var words = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+    _ = words.next() orelse return null;
+    return std.fmt.parseInt(i32, words.next() orelse return null, 10) catch null;
+}
+
+test "a process's parent is read past a name with spaces and brackets in it" {
+    try std.testing.expectEqual(@as(?i32, 7), parentIn("42 (a) b) S 7 42 42 0"));
+    try std.testing.expectEqual(@as(?i32, null), parentIn("42"));
+}
+
+test "what a process started is found while it runs, whatever group it is in" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // taskkill walks the tree there
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "sh -c 'sleep 5; true'; true" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+    defer child.kill(io);
+    defer bounded.killTree(io, &child);
+    var below: std.ArrayListUnmanaged(i32) = .empty;
+    defer below.deinit(gpa);
+    var tries: u32 = 0;
+    while (tries < 40 and below.items.len < 2) : (tries += 1) {
+        bu.sleepMs(50);
+        below.clearRetainingCapacity();
+        startedBy(gpa, io, &child, &below);
+    }
+    try std.testing.expectEqual(@as(usize, 2), below.items.len); // the inner shell and its sleep
+}
+
+test "a tool run apart gives its answer, and one that is stopped ends at once with what it started" {
+    const gpa = std.testing.allocator;
+    const root = "zig-tool-apart-tmp";
+    const out_path = root ++ "/out";
+    // the real environment: an empty one leaves a Windows child without SystemRoot and PATH
+    const environ: std.process.Environ = if (builtin.os.tag == .windows) .{ .block = .global } else .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var halt = std.atomic.Value(bool).init(false);
+    const quick: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd", "/C", "echo hello" } else &.{ "/bin/sh", "-c", "echo hello" };
+    try std.testing.expectEqual(End.exited, apart(gpa, io, quick, out_path, &halt, null));
+    const said = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .limited(100));
+    defer gpa.free(said);
+    try std.testing.expectEqualStrings("hello", std.mem.trim(u8, said, " \r\n"));
+
+    const slow: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd", "/C", "ping -n 40 127.0.0.1 >" ++ root ++ "\\held.txt" } else &.{ "/bin/sh", "-c", "sh -c 'i=0; while [ $i -lt 400 ]; do echo x >> " ++ root ++ "/held.txt; i=$((i+1)); sleep 0.1; done'; true" };
+    const Stop = struct {
+        fn run(h: *std.atomic.Value(bool)) void {
+            bu.sleepMs(400);
+            h.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Stop.run, .{&halt});
+    defer th.join();
+    const from = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    try std.testing.expectEqual(End.halted, apart(gpa, io, slow, out_path, &halt, null));
+    try std.testing.expect(std.Io.Timestamp.now(io, .real).toMilliseconds() - from < 20_000);
+    try bounded.expectTreeGone(io, root ++ "/held.txt");
 }
 
 /// Single-process exercise of the Feature 2 browser tools through tools.execute (dispatch + NL_BROWSER_DRIVER

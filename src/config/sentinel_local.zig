@@ -20,8 +20,14 @@
 //!   GET  /api/v1/garrett/sentinel/local          the agent, the switch, and the latest cases
 //!   POST /api/v1/garrett/sentinel/local          {"on","consent","mode","judge","bin"}: any of them
 //!   POST /api/v1/garrett/sentinel/local/decide   {"key","action"}: stop, release, trust, confirm or restore
+//!   POST /api/v1/garrett/sentinel/local/fetch    get the agent's program file when this computer has none
 //!
-//! All three are for the owner (requireAdmin): the child pauses and ends programs on this computer.
+//! All four are for the owner (requireAdmin): the child pauses and ends programs on this computer.
+//!
+//! Which program file is run: the one the owner named, else the one the agent's own installers put on this
+//! system, else this app's own copy, {data}/_sentinel/bin. That copy is what `fetch` brings: the file the
+//! sentinels project publishes for this kind of computer, taken only when the project's signed list names
+//! its checksum (signedList, fetchAgent). A computer nobody installed the agent on is watched all the same.
 //!
 //! What this does not do. The child runs as the user who runs this app, so it sees and stops what that user
 //! can; a sentinel installed for the whole machine is a separate process this module neither finds nor
@@ -90,6 +96,8 @@ const Live = struct {
 var live: Live = .{};
 var mu: std.Io.Mutex = .init;
 var files_mu: std.Io.Mutex = .init; // settings.json and verdicts.jsonl: read, change, write as one step
+/// Held for the length of a fetch, so two never write the same part file.
+var fetch_mu: std.Io.Mutex = .init;
 var child_mu: std.Io.Mutex = .init; // starting or stopping the child, from the first check to the last: taken before the others
 var exited = std.atomic.Value(bool).init(true);
 var quit = std.atomic.Value(bool).init(false);
@@ -218,6 +226,26 @@ fn installed(buf: []u8) []const u8 {
     };
 }
 
+/// This app's own copy of the agent's program file, inside its data folder. `fetch` puts it there.
+const OWN = if (builtin.os.tag == .windows) "bin/garrett-agent.exe" else "bin/garrett-agent";
+
+fn isThere(app: *App, path: []const u8) bool {
+    std.Io.Dir.cwd().access(app.io, path, .{}) catch return false;
+    return true;
+}
+
+/// The program file to try, in `buf` unless it is the owner's own path: the one the owner named, else the
+/// installed one when it is there, else this app's own copy when that is there. With none of them it is the
+/// installed path again, so the answer about it reads as it always did.
+fn agentPath(app: *App, s: Settings, buf: []u8) []const u8 {
+    if (s.bin.len > 0) return s.bin;
+    var ib: [600]u8 = undefined;
+    const system = installed(&ib);
+    if (system.len > 0 and isThere(app, system)) return std.fmt.bufPrint(buf, "{s}", .{system}) catch "";
+    if (inDir(app, buf, OWN)) |own| if (isThere(app, own)) return own;
+    return std.fmt.bufPrint(buf, "{s}", .{system}) catch "";
+}
+
 fn output(app: *App, a: std.mem.Allocator, argv: []const []const u8) ?[]const u8 {
     var r = bounded.run(app.gpa, app.io, .{ .argv = argv, .bound_ms = QUICK_MS, .stdout_limit = 8 << 10, .stderr_limit = 4 << 10, .stderr_tail = true });
     defer r.deinit(app.gpa);
@@ -231,8 +259,8 @@ const Agent = struct { bin: []const u8, version: []const u8 };
 /// `status` as the sentinel agent does and the state folder is not enrolled with a service. The error is a
 /// sentence for the owner.
 fn findAgent(app: *App, a: std.mem.Allocator, s: Settings) union(enum) { ok: Agent, err: []const u8 } {
-    var ib: [600]u8 = undefined;
-    const bin = if (s.bin.len > 0) s.bin else installed(&ib);
+    var ib: [700]u8 = undefined;
+    const bin = agentPath(app, s, &ib);
     if (bin.len == 0) return .{ .err = "Give the path of the sentinel program on this computer." };
     var sb: [700]u8 = undefined;
     const state = inDir(app, &sb, "state") orelse return .{ .err = "The data folder's path is too long." };
@@ -327,11 +355,16 @@ fn waitExit(tenths: usize) bool {
 /// Stop the child and let every program it paused continue. Asked first where the system can ask (SIGTERM),
 /// then ended; the waiter thread seeing the exit is the proof it is gone.
 fn stop(app: *App) void {
-    const io = app.io;
     // Without this the loop saw the old child gone and started the next one while this was still waiting: that
     // one was then forgotten, ran on beside its successor, and could no longer be turned off.
-    child_mu.lockUncancelable(io);
-    defer child_mu.unlock(io);
+    child_mu.lockUncancelable(app.io);
+    defer child_mu.unlock(app.io);
+    stopHeld(app);
+}
+
+/// stop(), for a caller that holds child_mu.
+fn stopHeld(app: *App) void {
+    const io = app.io;
     var bb: [520]u8 = undefined;
     var bin: []const u8 = "";
     var had = false;
@@ -374,6 +407,220 @@ fn stop(app: *App) void {
     // has no service credential for it to remove.
     if (bin.len > 0 and !agentDoes(app, bin, "forget", null)) setErr(io, "The sentinel was stopped, but programs it paused could not be let continue.");
     log.info("sentinel stopped", .{});
+}
+
+// ------------------------------------------------------------------------------ the agent, fetched
+
+/// Where the sentinels project publishes its agent: a list (`update.txt`: the release, then the SHA-256 of
+/// the program file for each kind of computer), the list's signature, and the program files themselves.
+pub const SITE = "https://gary23w.github.io/sentinels";
+/// The public half of the key that signs the list. The agent's own updater (the sentinels project's
+/// rust/src/update.rs) holds the same one; nothing is taken because of where it came from, only because of
+/// this.
+const LIST_KEY = "6404e6be33e1f94de39079c51e22bd0b592586a24f2a5b5590ffce7d8888a984";
+const CURL = if (builtin.os.tag == .windows) "curl.exe" else "curl";
+const FETCH_S = "300";
+/// No release of the agent is near this; a file past it is not the agent.
+const AGENT_MAX = 64 << 20;
+
+/// The agent's program file on the site for a kind of computer, by the names its own updater uses; null
+/// where the project publishes none.
+pub fn siteName(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?[]const u8 {
+    return switch (os) {
+        .linux => switch (arch) {
+            .x86_64 => "garrett-linux-x86_64",
+            .aarch64 => "garrett-linux-aarch64",
+            .arm => "garrett-linux-armv7",
+            else => null,
+        },
+        .macos => "garrett-macos",
+        .windows => if (arch == .x86_64) "garrett-windows.exe" else null,
+        else => null,
+    };
+}
+
+/// Whether `list` carries the project's signature: `sig_hex` is the Ed25519 signature of the list's bytes
+/// by LIST_KEY, as 128 hex characters.
+pub fn signedList(list: []const u8, sig_hex: []const u8) bool {
+    return signedBy(list, sig_hex, LIST_KEY);
+}
+
+fn signedBy(list: []const u8, sig_hex: []const u8, key_hex: []const u8) bool {
+    const Ed = std.crypto.sign.Ed25519;
+    var key: [Ed.PublicKey.encoded_length]u8 = undefined;
+    var sig: [Ed.Signature.encoded_length]u8 = undefined;
+    const said = std.mem.trim(u8, sig_hex, " \r\n\t");
+    if (key_hex.len != key.len * 2 or said.len != sig.len * 2) return false;
+    _ = std.fmt.hexToBytes(&key, key_hex) catch return false;
+    _ = std.fmt.hexToBytes(&sig, said) catch return false;
+    const public = Ed.PublicKey.fromBytes(key) catch return false;
+    Ed.Signature.fromBytes(sig).verify(list, public) catch return false;
+    return true;
+}
+
+pub const Listed = struct { version: []const u8, sum: []const u8 };
+
+/// What the list says about the program file `name`: the release, and that file's SHA-256 as 64 lowercase
+/// hex characters. Null when the first line is not "garrett <version>" or no line names the file.
+pub fn readList(list: []const u8, name: []const u8) ?Listed {
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    const version = parseVersion(lines.next() orelse return null) orelse return null;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len < 66 or !std.mem.eql(u8, std.mem.trimStart(u8, line[64..], " *"), name)) continue;
+        if (line[64] != ' ') return null;
+        for (line[0..64]) |c| {
+            if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
+        }
+        return .{ .version = version, .sum = line[0..64] };
+    }
+    return null;
+}
+
+/// A release as its numbers ("1.9.3" is 1, 9, 3); null when it is anything but numbers with dots between.
+fn numbers(version: []const u8) ?[4]u32 {
+    var out: [4]u32 = @splat(0);
+    var parts = std.mem.splitScalar(u8, version, '.');
+    var n: usize = 0;
+    while (parts.next()) |part| : (n += 1) {
+        if (n == out.len or part.len == 0 or part.len > 9) return null;
+        for (part) |c| if (c < '0' or c > '9') return null;
+        out[n] = std.fmt.parseInt(u32, part, 10) catch return null;
+    }
+    return out;
+}
+
+/// Whether `candidate` is a later release than `current`. Anything that is not a plain version is not later,
+/// the rule the agent's own updater follows.
+pub fn newer(candidate: []const u8, current: []const u8) bool {
+    const c = numbers(candidate) orelse return false;
+    const h = numbers(current) orelse return false;
+    return std.mem.order(u32, &c, &h) == .gt;
+}
+
+/// The SHA-256 of a file as lowercase hex; null when it cannot be read or is larger than the agent can be.
+fn sumOfFile(app: *App, a: std.mem.Allocator, path: []const u8) ?[64]u8 {
+    const data = std.Io.Dir.cwd().readFileAlloc(app.io, path, a, .limited(AGENT_MAX)) catch return null;
+    defer a.free(data);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// A small text file from the site, over HTTPS only; null when it could not be had.
+fn siteText(app: *App, a: std.mem.Allocator, comptime tail: []const u8, limit: usize) ?[]const u8 {
+    var r = bounded.run(app.gpa, app.io, .{
+        .argv = &.{ CURL, "--disable", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "60", SITE ++ tail },
+        .bound_ms = 70_000,
+        .stdout_limit = limit,
+        .stderr_limit = 4 << 10,
+        .stderr_tail = true,
+    });
+    defer r.deinit(app.gpa);
+    if (!r.ok()) return null;
+    return a.dupe(u8, r.stdout) catch null;
+}
+
+pub const Fetched = union(enum) {
+    /// The program file this computer now has, and its release. `new`: it was fetched just now.
+    ok: struct { bin: []const u8, version: []const u8, new: bool },
+    /// Why not: a sentence for the owner.
+    err: []const u8,
+};
+
+/// Make sure this computer has the agent's program file. One the owner named or an installer put here is
+/// left as it is. Else this app's own copy is brought from the project's site, or replaced when the site
+/// lists a later release: the list must carry the project's signature, the file must have the checksum the
+/// list names, and it must answer `version` with the release the list names. A file that fails any of the
+/// three is deleted and nothing changes. A copy that runs is never replaced by an earlier release, so an old
+/// list, signed in its day, cannot bring an old program back.
+///
+/// A running child that runs the own copy is stopped for the swap and the loop starts the new one. Stopping
+/// lets paused programs continue, so while a program is frozen the swap is refused: the owner decides first.
+///
+/// One at a time (`fetch_mu`). The child's own lock is taken for the swap alone: switching the sentinel off, or
+/// closing the app, waits for that lock and must not wait for a download.
+fn fetchAgent(app: *App, a: std.mem.Allocator) Fetched {
+    const io = app.io;
+    fetch_mu.lockUncancelable(io);
+    defer fetch_mu.unlock(io);
+    const s = readSettings(app, a);
+    var ob: [700]u8 = undefined;
+    const own = inDir(app, &ob, OWN) orelse return .{ .err = "The data folder's path is too long." };
+    var ib: [700]u8 = undefined;
+    const now = agentPath(app, s, &ib);
+    if (now.len > 0 and !std.mem.eql(u8, now, own) and (s.bin.len > 0 or isThere(app, now))) {
+        if (output(app, a, &.{ now, "version" })) |said| if (parseVersion(said)) |version|
+            return .{ .ok = .{ .bin = a.dupe(u8, now) catch now, .version = version, .new = false } };
+        return .{ .err = if (s.bin.len > 0)
+            "The program at the path you gave is not the sentinel agent. Clear the path to use this app's own copy."
+        else
+            "The sentinel program installed on this computer did not run. Reinstall it, or give the path of another." };
+    }
+    const name = siteName(builtin.os.tag, builtin.cpu.arch) orelse return .{ .err = "The sentinel has no program for this kind of computer." };
+    const list = siteText(app, a, "/update.txt", 64 << 10) orelse return .{ .err = "The sentinel's site could not be reached. Check the connection and that curl is installed." };
+    const sig = siteText(app, a, "/update.txt.sig", 1024) orelse return .{ .err = "The sentinel's site could not be reached. Check the connection and that curl is installed." };
+    if (!signedList(list, sig)) return .{ .err = "The sentinel's release list is not signed by its project. Nothing was installed." };
+    const listed = readList(list, name) orelse return .{ .err = "The sentinel's release list has no program for this kind of computer." };
+
+    const have: ?[]const u8 = if (isThere(app, own)) (if (output(app, a, &.{ own, "version" })) |said| parseVersion(said) else null) else null;
+    if (have) |version| if (!newer(listed.version, version))
+        return .{ .ok = .{ .bin = a.dupe(u8, own) catch own, .version = version, .new = false } };
+
+    var db: [700]u8 = undefined;
+    if (inDir(app, &db, "bin")) |dir| _ = std.Io.Dir.cwd().createDirPathStatus(io, dir, .default_dir) catch {};
+    // The part file keeps the program's ending: Windows runs a file only by it.
+    const part = std.fmt.allocPrint(a, "{s}.part{s}", .{ own, if (builtin.os.tag == .windows) ".exe" else "" }) catch return .{ .err = "Out of memory." };
+    std.Io.Dir.cwd().deleteFile(io, part) catch {};
+    const url = std.fmt.allocPrint(a, SITE ++ "/{s}", .{name}) catch return .{ .err = "Out of memory." };
+    log.info("fetching the sentinel agent {s} from {s}", .{ listed.version, url });
+    var r = bounded.run(app.gpa, io, .{
+        .argv = &.{ CURL, "--disable", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", FETCH_S, "--max-filesize", std.fmt.comptimePrint("{d}", .{AGENT_MAX}), "--output", part, url },
+        .bound_ms = 310_000,
+        .stdout_limit = 1024,
+        .stderr_limit = 4 << 10,
+        .stderr_tail = true,
+    });
+    const got = r.ok();
+    r.deinit(app.gpa);
+    defer std.Io.Dir.cwd().deleteFile(io, part) catch {};
+    if (!got) return .{ .err = "The sentinel program could not be downloaded. Nothing was installed." };
+    const sum = sumOfFile(app, a, part) orelse return .{ .err = "The downloaded sentinel program could not be read. Nothing was installed." };
+    if (!std.mem.eql(u8, &sum, listed.sum)) return .{ .err = "The downloaded sentinel program does not have its signed checksum. Nothing was installed." };
+    if (builtin.os.tag != .windows) {
+        var c = bounded.run(app.gpa, io, .{ .argv = &.{ "chmod", "755", part }, .bound_ms = QUICK_MS, .stdout_limit = 1024, .stderr_limit = 1024 });
+        c.deinit(app.gpa);
+    }
+    const answers = if (output(app, a, &.{ part, "version" })) |said| parseVersion(said) else null;
+    if (answers == null or !std.mem.eql(u8, answers.?, listed.version)) return .{ .err = "The downloaded sentinel program does not run on this computer. Nothing was installed." };
+
+    // The swap. A child that runs the old copy holds its file on Windows, and would run on beside the new one.
+    child_mu.lockUncancelable(io);
+    defer child_mu.unlock(io);
+    if (quit.load(.monotonic)) return .{ .err = "The app is closing. Nothing was installed." };
+    const mine = blk: {
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        break :blk live.running and std.mem.eql(u8, live.bin[0..live.bin_len], own);
+    };
+    if (mine) {
+        if (readFrozen(app, a).len > 0) return .{ .err = "A program is paused and waits for your decision. Decide it, then fetch again." };
+        stopHeld(app);
+    }
+    std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), own, io) catch return .{ .err = "The sentinel program could not be put in place. Nothing was installed." };
+    const version = a.dupe(u8, listed.version) catch listed.version;
+    const bin = a.dupe(u8, own) catch own;
+    if (s.bin.len == 0) remember(io, .{ .bin = bin, .version = version });
+    {
+        // The loop starts it again within a few seconds when the switch is on, with a fresh count of tries.
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        live.restarts = 0;
+        live.started_at = 0;
+        live.err_len = 0;
+    }
+    log.info("sentinel agent {s} is in place ({s})", .{ version, bin });
+    return .{ .ok = .{ .bin = bin, .version = version, .new = true } };
 }
 
 // ------------------------------------------------------------------------------ cases and verdicts
@@ -908,6 +1155,18 @@ pub fn decide(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try res.json(.{ .ok = true }, .{});
 }
 
+/// POST /api/v1/garrett/sentinel/local/fetch: make sure this computer has the agent's program file
+/// (fetchAgent). The answer names the file and its release, and whether it was fetched just now.
+pub fn fetch(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    _ = requireAdmin(app, req, res) orelse return;
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    switch (fetchAgent(app, arena.allocator())) {
+        .ok => |got| try res.json(.{ .ok = true, .fetched = got.new, .version = got.version, .bin = got.bin }, .{}),
+        .err => |why| try res.json(.{ .ok = false, .err = why }, .{}),
+    }
+}
+
 // ------------------------------------------------------------------------------ tests
 
 const tt = std.testing;
@@ -970,6 +1229,109 @@ test "the settings are kept, and a mode or path that is not allowed reads as the
     const odd = readSettings(&ta.app, a);
     try tt.expectEqualStrings("pause", odd.mode);
     try tt.expectEqualStrings("", odd.bin);
+}
+
+// The list and signature the sentinels project published for release 1.9.3, as its site served them.
+const LIST_193 =
+    "garrett 1.9.3\n" ++
+    "e50bde5ec8232f3ae9a4b299801359f3916271596e3bb003a177f46fec48acba  garrett-linux-x86_64\n" ++
+    "5d7a10269d9f68c311b5de2105e2b31400b9d784c8a7ebb9fbb846c36e3c77ed  garrett-linux-aarch64\n" ++
+    "9ee1e39ebfd558ff6faf3d5100a8bf6115f82eeca073b4869531a7fc6411443b  garrett-linux-armv7\n" ++
+    "a6dd6c371050c08bf97e1b66e8965be04269f44adf3f57b86fe9e047a8a35dd7  garrett-macos\n" ++
+    "f2e26ce0337be5901f8903062de3270425bf90ef44df61d928038c0c9312dee5  garrett-windows.exe\n";
+const SIG_193 = "a72fa92ae266eea6158e147af58bf471b01d614e5181f93c3b10cb1ca7c98d8d2366420dc8334e9b12341d0565d57a59e335180106503192b7db826c69bd2508";
+
+test "the fetch route is for the owner, and an anonymous caller starts no download" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    var ta = try http.testApp(gpa, threaded.io(), "zig-sentinel-local-fetch-tmp");
+    defer ta.deinit();
+    var web = httpz.testing.init(.{});
+    defer web.deinit();
+    try fetch(&ta.app, web.req, web.res);
+    try web.expectStatus(401);
+    var pb: [700]u8 = undefined;
+    try tt.expect(!isThere(&ta.app, inDir(&ta.app, &pb, "bin").?));
+}
+
+test "a release list is taken only with the project's signature over exactly its bytes" {
+    try tt.expect(signedList(LIST_193, SIG_193));
+    try tt.expect(signedList(LIST_193, SIG_193 ++ "\n"));
+    // One character of the list, of a checksum or of the signature changed: refused.
+    var list = LIST_193.*;
+    list[12] = '4';
+    try tt.expect(!signedList(&list, SIG_193));
+    list = LIST_193.*;
+    list[14] = 'f';
+    try tt.expect(!signedList(&list, SIG_193));
+    try tt.expect(!signedList(LIST_193[0 .. LIST_193.len - 1], SIG_193));
+    var sig = SIG_193.*;
+    sig[0] = 'b';
+    try tt.expect(!signedList(LIST_193, &sig));
+    for ([_][]const u8{ "", "a72f", SIG_193[0..127], SIG_193 ++ "00", "z" ** 128 }) |bad| try tt.expect(!signedList(LIST_193, bad));
+    // A signature that is valid, by a key that is not the project's: refused.
+    const Ed = std.crypto.sign.Ed25519;
+    const other = try Ed.KeyPair.generateDeterministic(@splat(7));
+    const forged = std.fmt.bytesToHex((try other.sign(LIST_193, null)).toBytes(), .lower);
+    try tt.expect(!signedList(LIST_193, &forged));
+    try tt.expect(signedBy(LIST_193, &forged, &std.fmt.bytesToHex(other.public_key.toBytes(), .lower)));
+}
+
+test "only a later release replaces the one this computer has" {
+    try tt.expect(newer("1.9.4", "1.9.3") and newer("1.10.0", "1.9.3") and newer("2.0.0", "1.9.3") and newer("1.9.3.1", "1.9.3"));
+    try tt.expect(!newer("1.9.3", "1.9.3") and !newer("1.9.2", "1.9.3") and !newer("1.9", "1.9.0") and !newer("0.99.99", "1.0.0"));
+    // What is not a plain version is never later, on either side.
+    for ([_][]const u8{ "", "1.9.x", "1..9", "2.0.0-rc1", "v2.0.0", "1.2.3.4.5", "9999999999.0", " 2.0.0" }) |odd| {
+        try tt.expect(!newer(odd, "1.9.3"));
+        try tt.expect(!newer("9.9.9", odd));
+    }
+}
+
+test "the list names one checksum for each kind of computer the project publishes for" {
+    const x64 = readList(LIST_193, siteName(.linux, .x86_64).?).?;
+    try tt.expectEqualStrings("1.9.3", x64.version);
+    try tt.expectEqualStrings("e50bde5ec8232f3ae9a4b299801359f3916271596e3bb003a177f46fec48acba", x64.sum);
+    try tt.expectEqualStrings("5d7a10269d9f68c311b5de2105e2b31400b9d784c8a7ebb9fbb846c36e3c77ed", readList(LIST_193, siteName(.linux, .aarch64).?).?.sum);
+    try tt.expectEqualStrings("9ee1e39ebfd558ff6faf3d5100a8bf6115f82eeca073b4869531a7fc6411443b", readList(LIST_193, siteName(.linux, .arm).?).?.sum);
+    try tt.expectEqualStrings("a6dd6c371050c08bf97e1b66e8965be04269f44adf3f57b86fe9e047a8a35dd7", readList(LIST_193, siteName(.macos, .aarch64).?).?.sum);
+    try tt.expectEqualStrings("f2e26ce0337be5901f8903062de3270425bf90ef44df61d928038c0c9312dee5", readList(LIST_193, siteName(.windows, .x86_64).?).?.sum);
+    try tt.expect(siteName(.windows, .aarch64) == null);
+    try tt.expect(siteName(.linux, .riscv64) == null);
+    try tt.expect(siteName(.freebsd, .x86_64) == null);
+    // A name that is only the end or the start of a listed one is not that file.
+    for ([_][]const u8{ "x86_64", "garrett-linux", "garrett-windows", "garrett-macos.exe", "" }) |name| try tt.expect(readList(LIST_193, name) == null);
+    const sum = "e50bde5ec8232f3ae9a4b299801359f3916271596e3bb003a177f46fec48acba";
+    try tt.expect(readList(sum ++ "  garrett-macos\n", "garrett-macos") == null); // no release line
+    try tt.expect(readList("veil 1.2.3\n" ++ sum ++ "  garrett-macos\n", "garrett-macos") == null);
+    try tt.expect(readList("garrett 1.2.3\nshort  garrett-macos\n", "garrett-macos") == null);
+    try tt.expect(readList("garrett 1.2.3\n" ++ "E" ++ sum[1..] ++ "  garrett-macos\n", "garrett-macos") == null);
+    try tt.expect(readList("garrett 1.2.3\n" ++ sum ++ "0 garrett-macos\n", "garrett-macos") == null);
+    try tt.expectEqualStrings(sum, readList("garrett 1.2.3\r\n" ++ sum ++ " *garrett-macos\r\n", "garrett-macos").?.sum);
+}
+
+test "the program file run is the one named, else the installed one, else this app's own copy" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-sentinel-local-own-tmp");
+    defer ta.deinit();
+    var b1: [700]u8 = undefined;
+    var b2: [700]u8 = undefined;
+    var ib: [600]u8 = undefined;
+    const system = installed(&ib);
+    const named = if (builtin.os.tag == .windows) "C:\\tools\\garrett.exe" else "/opt/tools/garrett-agent";
+    try tt.expectEqualStrings(named, agentPath(&ta.app, .{ .bin = named }, &b1));
+    // The test machine may have the agent installed; where it has not, the own copy decides.
+    if (system.len == 0 or !isThere(&ta.app, system)) {
+        try tt.expectEqualStrings(system, agentPath(&ta.app, .{}, &b1));
+        const own = inDir(&ta.app, &b2, OWN).?;
+        _ = try std.Io.Dir.cwd().createDirPathStatus(io, inDir(&ta.app, &b1, "bin").?, .default_dir);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = own, .data = "x" });
+        try tt.expectEqualStrings(own, agentPath(&ta.app, .{}, &b1));
+        try tt.expectEqualStrings(named, agentPath(&ta.app, .{ .bin = named }, &b1));
+    }
 }
 
 test "only the sentinel agent's own answers are taken for it" {
