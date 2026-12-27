@@ -10,13 +10,27 @@
 #             macOS: ~/Applications/Agent Garrett.app
 #   remove    run this script with GARRETT_UNINSTALL=1
 #
+# A Linux computer with no desktop (a server, a single-board computer, a container) gets the server alone:
+# the same folder and command, no window and no menu entry, and
+#   service   garrett.service, a systemd user service that keeps the server running and starts it with the
+#             computer. For that it asks systemd to keep your services running while you are logged out
+#             (loginctl enable-linger), and leaves that on at removal: other services of yours may use it.
+#   sentinel  one question at the end: let the sentinel watch this computer's programs
+# From there everything is the garrett command: garrett login, garrett sentinel, garrett chat.
+#
 # Your data (chats, sign-in, settings) is the `data` folder inside the program folder. Installing over an
 # existing install replaces the program files only. Uninstalling keeps `data` unless GARRETT_PURGE=1.
 #
 # Environment switches:
 #   GARRETT_VERSION=v1.2.3     install that release instead of the latest
 #   GARRETT_INSTALL_DIR=path   install somewhere else
-#   GARRETT_NO_INTEGRATION=1   files only: no command, menu entry or app
+#   GARRETT_NO_INTEGRATION=1   files only: no command, menu entry, app or service
+#   GARRETT_SERVER=1           Linux: the server alone, also where there is a desktop     GARRETT_SERVER=0   the app
+#   GARRETT_SENTINEL=pause|report|kill
+#                              the server alone: switch the sentinel on in that mode without asking. Setting it
+#                              is your consent: you own or manage this computer, and you authorize the sentinel
+#                              to watch its running programs and connections and to act as that mode says
+#   GARRETT_SENTINEL=off       do not ask
 #   GARRETT_UNINSTALL=1        remove the install     GARRETT_PURGE=1   also delete `data`
 set -eu
 
@@ -25,10 +39,15 @@ DIR="${GARRETT_INSTALL_DIR:-$HOME/.local/share/garrett}"
 BIN="$HOME/.local/bin"
 DESKTOP="${XDG_DATA_HOME:-$HOME/.local/share}/applications/garrett.desktop"
 APP="$HOME/Applications/Agent Garrett.app"
+UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/garrett.service"
+SERVER_NOTE="$DIR/.agent-garrett-server"
 INTEGRATE=1
 [ "${GARRETT_NO_INTEGRATION:-}" = 1 ] && INTEGRATE=0
 
 die() { echo "! $*" >&2; exit 1; }
+
+case "${GARRETT_SERVER:-}" in ""|0|1) ;; *) die "GARRETT_SERVER is 1 or 0." ;; esac
+case "${GARRETT_SENTINEL:-}" in ""|pause|report|kill|off) ;; *) die "GARRETT_SENTINEL is pause, report, kill or off." ;; esac
 
 case "$(uname -s)" in
   Linux) OS=linux ;;
@@ -66,7 +85,7 @@ if [ -f "$DIR/bin/neuron" ] && app_exe "$DIR" >/dev/null; then
     owned=1
   fi
 fi
-for item in garrett agent-garrett start start.cmd veil-install.txt .agent-garrett-script LICENSE README.txt bin/neuron; do
+for item in garrett agent-garrett start start.cmd veil-install.txt .agent-garrett-script .agent-garrett-server LICENSE README.txt bin/neuron; do
   if [ -L "$DIR/$item" ] || [ -d "$DIR/$item" ] || { [ -e "$DIR/$item" ] && [ "$owned" = 0 ]; }; then
     die "Another installation or file occupies $DIR/$item. Keep each channel in its own directory."
   fi
@@ -82,12 +101,68 @@ owns_mac() {
   [ ! -L "$APP/Contents/Info.plist" ] && [ ! -f "$APP/Contents/MacOS/AgentGarrett" ] &&
   owns_launcher "$APP/Contents/MacOS/garrett"
 }
-if [ -d "$DIR" ] && EXISTING="$(app_exe "$DIR")" && command -v pgrep >/dev/null 2>&1 && pgrep -f "^$EXISTING" >/dev/null 2>&1; then
+owns_unit() {
+  [ -f "$UNIT" ] && [ ! -L "$UNIT" ] && grep -Fxq "WorkingDirectory=$DIR" "$UNIT"
+}
+# systemd is running for this user and answers.
+user_systemd() {
+  command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+remove_unit() {
+  if user_systemd; then systemctl --user disable garrett.service >/dev/null 2>&1 || true; fi
+  rm -f "$UNIT"
+  if user_systemd; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
+}
+
+# The server alone, or the desktop app. An install keeps its kind until GARRETT_SERVER says otherwise;
+# a new one is the server alone where no desktop is running.
+KIND=desktop
+if [ "$OS" = linux ]; then
+  case "${GARRETT_SERVER:-}" in
+    1) KIND=server ;;
+    0) ;;
+    *) if [ "$owned" = 1 ]; then
+         if [ -f "$SERVER_NOTE" ] && [ ! -L "$SERVER_NOTE" ]; then KIND=server; fi
+       elif [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+         KIND=server
+       fi ;;
+  esac
+elif [ "${GARRETT_SERVER:-}" = 1 ]; then
+  die "GARRETT_SERVER=1 is for Linux."
+fi
+
+WORK=
+RESTART=0
+finish() {
+  if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+  # A change that did not happen leaves the service as it was found: running.
+  if [ "$RESTART" = 1 ]; then systemctl --user start garrett.service >/dev/null 2>&1 || true; fi
+}
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+
+EXISTING="$(app_exe "$DIR" 2>/dev/null)" || EXISTING=
+# Removing a server: switch the sentinel off first, while its server still answers, so every program it
+# paused continues. A stopped server has no sentinel running.
+if [ "${GARRETT_UNINSTALL:-}" = 1 ] && [ "$owned" = 1 ] && [ -f "$SERVER_NOTE" ] && [ -n "$EXISTING" ] &&
+   command -v pgrep >/dev/null 2>&1 && pgrep -f "^$EXISTING" >/dev/null 2>&1 &&
+   "$EXISTING" help 2>/dev/null | grep -q 'sentinel off'; then
+  "$EXISTING" sentinel off >/dev/null 2>&1 || true
+fi
+# This installer's own service is stopped for the change.
+if [ "$OS" = linux ] && [ "$INTEGRATE" = 1 ] && owns_unit && user_systemd && systemctl --user is-active --quiet garrett.service; then
+  systemctl --user stop garrett.service >/dev/null 2>&1 || true
+  [ "${GARRETT_UNINSTALL:-}" = 1 ] || RESTART=1
+fi
+if [ -n "$EXISTING" ] && command -v pgrep >/dev/null 2>&1 && pgrep -f "^$EXISTING" >/dev/null 2>&1; then
+  if [ -f "$SERVER_NOTE" ]; then
+    die "Agent Garrett is running from $DIR. Stop it (pkill -f '^$EXISTING'), then run this again."
+  fi
   die "Agent Garrett is running from $DIR. Quit it, then run this again."
 fi
 if [ "${GARRETT_UNINSTALL:-}" = 1 ]; then
   if [ "$owned" = 1 ]; then
-    rm -f "$MARKER" "$DIR/garrett" "$DIR/agent-garrett" "$DIR/start" "$DIR/start.cmd" "$DIR/veil-install.txt" "$DIR/LICENSE" "$DIR/README.txt" "$DIR/bin/neuron"
+    rm -f "$MARKER" "$SERVER_NOTE" "$DIR/garrett" "$DIR/agent-garrett" "$DIR/start" "$DIR/start.cmd" "$DIR/veil-install.txt" "$DIR/LICENSE" "$DIR/README.txt" "$DIR/bin/neuron"
     rmdir "$DIR/bin" 2>/dev/null || true
     if [ "${GARRETT_PURGE:-}" = 1 ]; then rm -rf "$DIR/data"; fi
     rmdir "$DIR" 2>/dev/null || true
@@ -95,6 +170,7 @@ if [ "${GARRETT_UNINSTALL:-}" = 1 ]; then
   if [ "$INTEGRATE" = 1 ]; then
     if owns_launcher "$BIN/garrett"; then rm -f "$BIN/garrett"; fi
     if [ "$OS" = linux ] && owns_desktop; then rm -f "$DESKTOP"; fi
+    if [ "$OS" = linux ] && owns_unit; then remove_unit; fi
     if [ "$OS" = macos ] && owns_mac; then
       rm -f "$APP/Contents/MacOS/garrett" "$APP/Contents/Info.plist"
       rmdir "$APP/Contents/MacOS" "$APP/Contents" "$APP" 2>/dev/null || true
@@ -108,8 +184,11 @@ if [ "$INTEGRATE" = 1 ]; then
   if { [ -e "$BIN/garrett" ] || [ -L "$BIN/garrett" ]; } && ! owns_launcher "$BIN/garrett"; then
     die "The garrett command is already in use. Set GARRETT_NO_INTEGRATION=1 to install the files only."
   fi
-  if [ "$OS" = linux ] && { [ -e "$DESKTOP" ] || [ -L "$DESKTOP" ]; } && ! owns_desktop; then
+  if [ "$KIND" = desktop ] && [ "$OS" = linux ] && { [ -e "$DESKTOP" ] || [ -L "$DESKTOP" ]; } && ! owns_desktop; then
     die "A different launcher is installed at $DESKTOP."
+  fi
+  if [ "$KIND" = server ] && { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! owns_unit; then
+    die "A different service is installed at $UNIT."
   fi
   if [ "$OS" = macos ] && { [ -e "$APP" ] || [ -L "$APP" ]; } && ! owns_mac; then
     die "An existing Mac app occupies $APP. Keep using that installer or set GARRETT_NO_INTEGRATION=1."
@@ -149,6 +228,9 @@ if [ "$OS" = linux ]; then
   minimum_glibc() {
     printf '%s\n' "$libc" | awk -v minor="$1" '$1 == "glibc" {split($2, v, "[.]"); ok=(v[1]>2 || (v[1]==2 && v[2]>=minor))} END {exit !ok}'
   }
+  if [ "$KIND" = server ]; then
+    minimum_glibc 35 || die "The Agent Garrett server needs glibc 2.35 or later. This computer has ${libc:-another C library}."
+  fi
   minimum_glibc 35 || die "Agent Garrett requires glibc 2.35 or later. For other Linux systems use Flatpak."
   if [ "$PLATFORM" = linux-arm64 ] || ! minimum_glibc 39; then
     case "$TAG-$PLATFORM" in
@@ -206,18 +288,33 @@ else
 fi
 BASE="https://github.com/$REPO/releases/download/$TAG"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/garrett-install.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT INT TERM
+
+# The checksum the release's list names for a file.
+listed() {
+  awk -v f="$1" '{ n=$2; sub(/^\*/, "", n); if (n == f) print tolower($1) }' "$WORK/sums.txt" | head -n 1
+}
 
 echo "Downloading Agent Garrett $TAG..."
 curl -fsSL -o "$WORK/$ARCHIVE" "$BASE/$ARCHIVE"
+if [ -z "$NATIVE_SHA" ] || [ "$KIND" = server ]; then
+  curl -fsSL -o "$WORK/sums.txt" "$BASE/SHA256SUMS-$PLATFORM.txt"
+fi
 WANT="$NATIVE_SHA"
 if [ -z "$WANT" ]; then
-  curl -fsSL -o "$WORK/sums.txt" "$BASE/SHA256SUMS-$PLATFORM.txt"
-  WANT="$(awk -v f="$ARCHIVE" '{ n=$2; sub(/^\*/, "", n); if (n == f) print tolower($1) }' "$WORK/sums.txt" | head -n 1)"
+  WANT="$(listed "$ARCHIVE")"
   [ -n "$WANT" ] || die "The release's checksum list has no entry for $ARCHIVE."
 fi
 GOT="$(sha256 "$WORK/$ARCHIVE")"
 [ "$GOT" = "$WANT" ] || die "Checksum mismatch for $ARCHIVE. Expected $WANT, got $GOT. Nothing was installed."
+if [ "$KIND" = server ]; then
+  # The server program is its own release file. The neuron beside it comes from the archive above.
+  SERVER_FILE="agent-garrett-server-$TAG-$PLATFORM"
+  WANT="$(listed "$SERVER_FILE")"
+  [ -n "$WANT" ] || die "Release $TAG has no server-only build for $PLATFORM."
+  curl -fsSL -o "$WORK/$SERVER_FILE" "$BASE/$SERVER_FILE"
+  GOT="$(sha256 "$WORK/$SERVER_FILE")"
+  [ "$GOT" = "$WANT" ] || die "Checksum mismatch for $SERVER_FILE. Expected $WANT, got $GOT. Nothing was installed."
+fi
 
 mkdir "$WORK/x"
 if [ -n "$NATIVE_SHA" ]; then
@@ -239,30 +336,71 @@ else
 fi
 [ -d "$BUNDLE" ] || die "The release archive is not laid out as expected."
 if ! app_exe "$BUNDLE" >/dev/null || [ ! -f "$BUNDLE/bin/neuron" ]; then die "The release archive is missing the app."; fi
+if [ "$KIND" = server ]; then
+  # The server takes the app's place. This installer updates it: the app's own updater is not in it.
+  rm -f "$BUNDLE/agent-garrett" "$BUNDLE/start.cmd" "$BUNDLE/veil-install.txt" "$BUNDLE/README.txt"
+  cp "$WORK/$SERVER_FILE" "$BUNDLE/garrett"
+  printf '%s\n' 'agent-garrett-script-v1' > "$BUNDLE/.agent-garrett-script"
+  printf '%s\n' 'agent-garrett-server-v1' > "$BUNDLE/.agent-garrett-server"
+  printf '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\nexec ./garrett --server-only "$@"\n' > "$BUNDLE/start"
+fi
 
 chmod +x "$BUNDLE/bin/neuron" "$(app_exe "$BUNDLE")"
 reported="$("$(app_exe "$BUNDLE")" --build-version)" || die "The downloaded app cannot run on this computer. The existing installation is unchanged."
 [ "$reported" = "${TAG#v}" ] || die "Unexpected version in $ARCHIVE. Nothing was installed."
 mkdir -p "$DIR/bin"
 # Use an explicit file list so reinstalling cannot overwrite a profile.
-for item in garrett agent-garrett start start.cmd veil-install.txt .agent-garrett-script LICENSE README.txt bin/neuron; do
+for item in garrett agent-garrett start start.cmd veil-install.txt .agent-garrett-script .agent-garrett-server LICENSE README.txt bin/neuron; do
   if [ -f "$BUNDLE/$item" ]; then cp "$BUNDLE/$item" "$DIR/$item"; fi
 done
-if [ -n "$NATIVE_SHA" ]; then
-  rm -f "$DIR/veil-install.txt"
+if [ "$KIND" = server ]; then
+  rm -f "$DIR/veil-install.txt" "$DIR/start.cmd" "$DIR/README.txt"
 else
-  rm -f "$MARKER"
+  rm -f "$SERVER_NOTE"
+  if [ -n "$NATIVE_SHA" ]; then rm -f "$DIR/veil-install.txt"; else rm -f "$MARKER"; fi
 fi
 EXE="$(app_exe "$DIR")"
 [ "$(basename "$EXE")" = garrett ] && rm -f "$DIR/agent-garrett"
 chmod +x "$EXE" "$DIR/bin/neuron" "$DIR/start" 2>/dev/null || true
+SERVICE_ON=0
+LINGER=0
 
 if [ "$INTEGRATE" = 1 ]; then
   mkdir -p "$BIN"
   rm -f "$BIN/garrett"
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$EXE" > "$BIN/garrett"
   chmod +x "$BIN/garrett"
-  if [ "$OS" = linux ]; then
+  if [ "$KIND" = server ]; then
+    if owns_desktop; then rm -f "$DESKTOP"; fi # it was the desktop app before
+    if user_systemd; then
+      mkdir -p "$(dirname "$UNIT")"
+      # KillMode=mixed: a stop asks the server alone, which stops its own sentinel and lets go of what it paused.
+      cat > "$UNIT" <<SERVICE
+[Unit]
+Description=Agent Garrett server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart="$EXE" --server-only
+WorkingDirectory=$DIR
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+SERVICE
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      if systemctl --user enable garrett.service >/dev/null 2>&1 && systemctl --user restart garrett.service >/dev/null 2>&1; then
+        SERVICE_ON=1
+        RESTART=0
+        # Without this the user's services stop at logout and start at login, not with the computer.
+        if command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(id -un)" >/dev/null 2>&1; then LINGER=1; fi
+      fi
+    fi
+  elif [ "$OS" = linux ]; then
+    if owns_unit; then remove_unit; RESTART=0; fi # it was the server alone before
     mkdir -p "$(dirname "$DESKTOP")"
     printf '[Desktop Entry]\nType=Application\nName=Agent Garrett\nExec="%s"\nPath=%s\nTerminal=false\nCategories=Utility;Development;\n' "$EXE" "$DIR" > "$DESKTOP"
   else
@@ -283,6 +421,56 @@ if [ "$INTEGRATE" = 1 ]; then
 </dict></plist>
 PLIST
   fi
+fi
+
+if [ "$KIND" = server ]; then
+  # What this release's command line can do: an older one has no splash and no sentinel commands.
+  HELP="$("$EXE" help 2>/dev/null || true)"
+  can() { printf '%s\n' "$HELP" | grep -q "^  $1"; }
+  if [ -t 1 ] && can 'splash'; then "$EXE" splash || true; fi
+  echo ""
+  echo "Installed the Agent Garrett server $reported in $DIR"
+  if [ "$INTEGRATE" = 0 ]; then
+    echo "Run it: $EXE --server-only"
+    exit 0
+  fi
+  if [ "$SERVICE_ON" = 1 ]; then
+    echo "It runs as the service garrett.service (systemctl --user status garrett)."
+    if [ "$LINGER" = 1 ]; then echo "It starts with this computer and keeps running while you are logged out."
+    else echo "It starts when you log in. To start it with the computer: sudo loginctl enable-linger $(id -un)"; fi
+    # Wait for it to answer, so the first command below talks to the service and starts no second server.
+    tries=0
+    while [ "$tries" -lt 20 ] && ! curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:${NL_PORT:-8787}/api/v1/health"; do
+      tries=$((tries + 1)); sleep 1
+    done
+  else
+    echo "No systemd user service could be set up here, so nothing starts it with the computer."
+    echo "Any garrett command starts it for now. To keep it running, have your service manager run:"
+    echo "  $EXE --server-only"
+  fi
+  if can 'sentinel on'; then
+    case "${GARRETT_SENTINEL:-}" in
+      off) ;;
+      pause|report|kill)
+        "$EXE" sentinel on --mode "$GARRETT_SENTINEL" --yes || echo "The sentinel is not on. Try again: garrett sentinel on" ;;
+      *)
+        # The script itself may be arriving on standard input (curl | sh): ask at the terminal.
+        if [ -t 1 ] && (exec < /dev/tty) 2>/dev/null; then
+          echo ""
+          "$EXE" sentinel on < /dev/tty || echo "The sentinel is not on. Switch it on any time: garrett sentinel on"
+        else
+          echo "The sentinel is not on. Switch it on: garrett sentinel on"
+        fi ;;
+    esac
+  fi
+  echo ""
+  if can 'login'; then echo "Sign in to Agent Garrett:  garrett login"; fi
+  echo "Everything it can do:      garrett help"
+  case ":$PATH:" in
+    *":$BIN:"*) ;;
+    *) echo "To use the garrett command, add ~/.local/bin to your PATH:  export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+  esac
+  exit 0
 fi
 
 echo ""
