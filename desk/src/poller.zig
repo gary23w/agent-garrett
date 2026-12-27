@@ -1191,6 +1191,14 @@ pub const Poller = struct {
     /// The owner confirms the purchase or change there; the account is read again shortly after.
     fn doGarrettBilling(self: *Poller, intent: []const u8, plan: []const u8) void {
         const title = if (std.mem.eql(u8, intent, "credits")) "Buy credits" else if (std.mem.eql(u8, intent, "plan")) "Change plan" else "Billing";
+        // Managing billing means the account's own billing page, where the plan is changed, features are added and
+        // the payment side is reached. It is never the payment processor's page opened directly.
+        if (std.mem.eql(u8, intent, "manage")) {
+            self.openUrl(garrett_account.dashboard ++ "#billing-panel");
+            self.watchBilling();
+            self.store.pushNotif(title, "Opened in your browser. This window updates by itself when something changes there.", 0);
+            return;
+        }
         var bb: [96]u8 = undefined;
         const body = (if (std.mem.eql(u8, intent, "plan"))
             std.fmt.bufPrint(&bb, "{{\"intent\":\"plan\",\"plan\":\"{s}\"}}", .{plan})
@@ -1212,7 +1220,14 @@ pub const Poller = struct {
             return;
         }
         self.openUrl(url);
-        // Watch for the purchase or change: the account is read fresh until it differs from now (billingTick).
+        self.watchBilling();
+        const reason = valueForKey(resp.body, "reason", &eb);
+        self.store.pushNotif(title, if (reason.len > 0) reason else "Opened in your browser. Finish there, and this window updates by itself.", 0);
+    }
+
+    /// Watch for a purchase or change on the page just opened: the account is read fresh until it differs from now
+    /// (billingTick).
+    fn watchBilling(self: *Poller) void {
         self.store.lock();
         const known = self.store.garrett_acct.known;
         self.billing_mark = if (known) self.store.garrett_acct.mark() else 0;
@@ -1220,8 +1235,6 @@ pub const Poller = struct {
         self.store.unlock();
         self.billing_from_s = Io.Timestamp.now(self.io, .real).toSeconds();
         self.billing_last_s = self.billing_from_s;
-        const reason = valueForKey(resp.body, "reason", &eb);
-        self.store.pushNotif(title, if (reason.len > 0) reason else "Opened in your browser. Finish there, and this window updates by itself.", 0);
     }
 
     /// How long a billing page is watched for a purchase or plan change (doGarrettBilling).
