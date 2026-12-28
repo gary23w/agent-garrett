@@ -33,6 +33,10 @@
 //! can; a sentinel installed for the whole machine is a separate process this module neither finds nor
 //! controls. `--update off` because an agent that replaces its own program file starts its successor
 //! outside this module's sight. On Windows the child has no console, so it is ended, not asked to stop.
+//!
+//! The child must not outlive the app. On Windows an app that is ended runs none of `shutdown`, and the Store app's
+//! children are in no job of the app's, so the child gets a kill-on-close job of its own (tieToApp). One left by an
+//! earlier version is ended before the next is started (endLeftovers): two on one state folder judge each other.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -87,6 +91,7 @@ const Live = struct {
     judge_retry_at: i64 = 0,
     bin: [520]u8 = undefined,
     bin_len: usize = 0,
+    file: ?FileMark = null, // the program file as it was when the child was started from it
     version: [24]u8 = undefined,
     version_len: usize = 0,
     err: [200]u8 = undefined,
@@ -95,6 +100,23 @@ const Live = struct {
     judge_err_len: usize = 0,
 };
 var live: Live = .{};
+
+/// What tells one version of a program file from the next at the same path.
+const FileMark = struct {
+    size: u64,
+    changed: i96,
+
+    fn of(io: std.Io, path: []const u8) ?FileMark {
+        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+        return .{ .size = st.size, .changed = st.mtime.nanoseconds };
+    }
+};
+
+/// Whether another file has taken the place of the one a child runs from. A file that is missing (moved aside, its
+/// successor not there yet) has not been replaced.
+fn replaced(was: ?FileMark, is: ?FileMark) bool {
+    return !std.meta.eql(was orelse return false, is orelse return false);
+}
 var mu: std.Io.Mutex = .init;
 var files_mu: std.Io.Mutex = .init; // settings.json and verdicts.jsonl: read, change, write as one step
 /// Held for the length of a fetch, so two never write the same part file.
@@ -319,6 +341,9 @@ fn start(app: *App, a: std.mem.Allocator, s: Settings) ?[]const u8 {
     var sb: [700]u8 = undefined;
     const state = inDir(app, &sb, "state") orelse return "The data folder's path is too long.";
     _ = std.Io.Dir.cwd().createDirPathStatus(io, state, .default_dir) catch {};
+    const left = endLeftovers(a, state);
+    if (left > 0) log.info("ended {d} sentinel(s) an earlier run of this app left behind", .{left});
+    const file = FileMark.of(io, agent.bin);
     exited.store(false, .monotonic);
     var child = std.process.spawn(io, .{
         .argv = &.{ agent.bin, "--state-dir", state, "run", "--mode", s.mode, "--update", "off" },
@@ -331,6 +356,7 @@ fn start(app: *App, a: std.mem.Allocator, s: Settings) ?[]const u8 {
         exited.store(true, .monotonic);
         return "The sentinel could not be started.";
     };
+    tieToApp(&child);
     {
         mu.lockUncancelable(io);
         defer mu.unlock(io);
@@ -338,6 +364,7 @@ fn start(app: *App, a: std.mem.Allocator, s: Settings) ?[]const u8 {
         live.running = true;
         live.stopping = false;
         live.started_at = nowS(io);
+        live.file = file;
         live.err_len = 0;
     }
     child = undefined;
@@ -345,6 +372,115 @@ fn start(app: *App, a: std.mem.Allocator, s: Settings) ?[]const u8 {
     if (th) |t| t.detach();
     log.info("sentinel started (mode {s}, version {s})", .{ s.mode, agent.version });
     return null;
+}
+
+const win = if (builtin.os.tag == .windows) struct {
+    const HANDLE = std.os.windows.HANDLE;
+    const BOOL = c_int;
+    const BasicLimits = extern struct {
+        PerProcessUserTimeLimit: i64 = 0,
+        PerJobUserTimeLimit: i64 = 0,
+        LimitFlags: u32 = 0,
+        MinimumWorkingSetSize: usize = 0,
+        MaximumWorkingSetSize: usize = 0,
+        ActiveProcessLimit: u32 = 0,
+        Affinity: usize = 0,
+        PriorityClass: u32 = 0,
+        SchedulingClass: u32 = 0,
+    };
+    const ExtendedLimits = extern struct {
+        Basic: BasicLimits = .{},
+        Io: [6]u64 = @splat(0),
+        ProcessMemoryLimit: usize = 0,
+        JobMemoryLimit: usize = 0,
+        PeakProcessMemoryUsed: usize = 0,
+        PeakJobMemoryUsed: usize = 0,
+    };
+    const EXTENDED_LIMITS: c_int = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const COMMAND_LINE: c_int = 60; // ProcessCommandLineInformation: a UNICODE_STRING, then its text
+    const TERMINATE: u32 = 0x0001;
+    const QUERY_LIMITED: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const UnicodeString = extern struct { len: u16, max: u16, text: ?[*]const u16 };
+    extern "kernel32" fn CreateJobObjectW(sec: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetInformationJobObject(job: HANDLE, class: c_int, info: *const anyopaque, len: u32) callconv(.winapi) BOOL;
+    extern "kernel32" fn AssignProcessToJobObject(job: HANDLE, proc: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn TerminateProcess(proc: HANDLE, code: u32) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+    extern "kernel32" fn K32EnumProcesses(pids: [*]u32, bytes: u32, used: *u32) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+    extern "ntdll" fn NtQueryInformationProcess(proc: HANDLE, class: c_int, info: *anyopaque, len: u32, used: ?*u32) callconv(.winapi) i32;
+} else struct {};
+
+/// The job every child is put in. It is never closed: Windows closes it when this process is gone, however it went,
+/// and ends the child with it. Under child_mu.
+var child_job: if (builtin.os.tag == .windows) ?win.HANDLE else void = if (builtin.os.tag == .windows) null else {};
+
+fn tieToApp(child: *const std.process.Child) void {
+    if (builtin.os.tag != .windows) return;
+    const proc = child.id orelse return;
+    const job = child_job orelse blk: {
+        const made = win.CreateJobObjectW(null, null) orelse return;
+        const limits: win.ExtendedLimits = .{ .Basic = .{ .LimitFlags = win.KILL_ON_JOB_CLOSE } };
+        if (win.SetInformationJobObject(made, win.EXTENDED_LIMITS, &limits, @sizeOf(win.ExtendedLimits)) == 0) {
+            std.os.windows.CloseHandle(made);
+            return;
+        }
+        child_job = made;
+        break :blk made;
+    };
+    if (win.AssignProcessToJobObject(job, proc) == 0) log.warn("the sentinel could not be tied to this app", .{});
+}
+
+/// Whether a command line is the agent running on this very state folder: `<agent> --state-dir <state> run ...`, as
+/// `start` writes it. The data folder has one server at a time, so any such process but the current child is a leftover.
+pub fn runsOn(cmdline: []const u8, state: []const u8) bool {
+    var rest = cmdline;
+    if (std.mem.startsWith(u8, rest, "\"")) {
+        const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse return false;
+        rest = rest[end + 1 ..];
+    } else rest = rest[std.mem.indexOfScalar(u8, rest, ' ') orelse return false ..];
+    rest = std.mem.trimStart(u8, rest, " ");
+    const flag = "--state-dir ";
+    if (state.len == 0 or !std.mem.startsWith(u8, rest, flag)) return false;
+    rest = std.mem.trimStart(u8, rest[flag.len..], " ");
+    const quoted = std.mem.startsWith(u8, rest, "\"");
+    if (quoted) rest = rest[1..];
+    if (rest.len < state.len) return false;
+    for (rest[0..state.len], state) |a, b| {
+        const same = if (a == '/' or a == '\\') b == '/' or b == '\\' else std.ascii.toLower(a) == std.ascii.toLower(b);
+        if (!same) return false;
+    }
+    rest = rest[state.len..];
+    if (quoted) rest = if (std.mem.startsWith(u8, rest, "\"")) rest[1..] else return false;
+    return std.mem.eql(u8, rest, " run") or std.mem.startsWith(u8, rest, " run ");
+}
+
+/// End every sentinel still running on this state folder. Returns how many there were. The caller holds child_mu and
+/// has no child running.
+fn endLeftovers(a: std.mem.Allocator, state: []const u8) usize {
+    if (builtin.os.tag != .windows) return 0;
+    var pids: [8192]u32 = undefined;
+    var used: u32 = 0;
+    if (win.K32EnumProcesses(&pids, @sizeOf(@TypeOf(pids)), &used) == 0) return 0;
+    const raw = a.alignedAlloc(u8, .of(win.UnicodeString), 65_600) catch return 0; // a command line is at most 32,767 units
+    var ended: usize = 0;
+    for (pids[0..@min(used / 4, pids.len)]) |pid| {
+        if (pid == 0 or pid == win.GetCurrentProcessId()) continue;
+        const proc = win.OpenProcess(win.QUERY_LIMITED | win.TERMINATE | win.SYNCHRONIZE, 0, pid) orelse continue;
+        defer std.os.windows.CloseHandle(proc);
+        if (win.NtQueryInformationProcess(proc, win.COMMAND_LINE, raw.ptr, @intCast(raw.len), null) < 0) continue;
+        const said: *const win.UnicodeString = @ptrCast(raw.ptr);
+        const text = said.text orelse continue;
+        const line = std.unicode.wtf16LeToWtf8Alloc(a, text[0 .. said.len / 2]) catch continue;
+        if (!runsOn(line, state)) continue;
+        if (win.TerminateProcess(proc, 1) == 0) continue;
+        _ = win.WaitForSingleObject(proc, 3000);
+        ended += 1;
+    }
+    return ended;
 }
 
 fn waitExit(tenths: usize) bool {
@@ -367,7 +503,23 @@ fn stop(app: *App) void {
 fn stopHeld(app: *App) void {
     const io = app.io;
     var bb: [520]u8 = undefined;
-    var bin: []const u8 = "";
+    const bin = blk: {
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        @memcpy(bb[0..live.bin_len], live.bin[0..live.bin_len]);
+        break :blk bb[0..live.bin_len];
+    };
+    if (!endChild(app)) return;
+    // With no agent left to act on a decision, whatever it paused is let go. `forget` does that; this folder
+    // has no service credential for it to remove.
+    if (bin.len > 0 and !agentDoes(app, bin, "forget", null)) setErr(io, "The sentinel was stopped, but programs it paused could not be let continue.");
+    log.info("sentinel stopped", .{});
+}
+
+/// End the child and nothing more: what it paused stays paused for the next one. False with no child. The caller holds
+/// child_mu.
+fn endChild(app: *App) bool {
+    const io = app.io;
     var had = false;
     var pid: i64 = 0;
     {
@@ -375,15 +527,13 @@ fn stopHeld(app: *App) void {
         defer mu.unlock(io);
         live.stopping = true;
         had = live.child != null;
-        bin = bb[0..live.bin_len];
-        @memcpy(bb[0..live.bin_len], live.bin[0..live.bin_len]);
         if (builtin.os.tag != .windows) {
             if (live.child) |c| if (c.id) |id| {
                 pid = id;
             };
         }
     }
-    if (!had) return;
+    if (!had) return false;
     if (pid > 0) {
         var pb: [24]u8 = undefined;
         if (std.fmt.bufPrint(&pb, "{d}", .{pid})) |ps| {
@@ -404,10 +554,7 @@ fn stopHeld(app: *App) void {
         live.running = false;
         live.err_len = 0;
     }
-    // With no agent left to act on a decision, whatever it paused is let go. `forget` does that; this folder
-    // has no service credential for it to remove.
-    if (bin.len > 0 and !agentDoes(app, bin, "forget", null)) setErr(io, "The sentinel was stopped, but programs it paused could not be let continue.");
-    log.info("sentinel stopped", .{});
+    return true;
 }
 
 // ------------------------------------------------------------------------------ the agent, fetched
@@ -938,6 +1085,7 @@ fn tick(app: *App) void {
     if (isRunning(io)) {
         const s = readSettings(app, a);
         if (s.want_on and s.judge) judge(app, a, s);
+        renew(app, a);
         return;
     }
     child_mu.lockUncancelable(io);
@@ -951,6 +1099,27 @@ fn tick(app: *App) void {
     if (again) live.restarts = if (ran >= HEALTHY_S) 1 else live.restarts + 1;
     mu.unlock(io);
     if (!again) return;
+    if (start(app, a, s)) |why| setErr(io, why);
+}
+
+/// Move the sentinel onto the program file that has taken the place of its own: the copy installed on this computer keeps
+/// itself current, and the child started from it would run the earlier version until the app ends.
+fn renew(app: *App, a: std.mem.Allocator) void {
+    const io = app.io;
+    child_mu.lockUncancelable(io);
+    defer child_mu.unlock(io);
+    const s = readSettings(app, a);
+    var bb: [520]u8 = undefined;
+    const was, const bin = blk: {
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        if (!live.running or live.stopping) return;
+        @memcpy(bb[0..live.bin_len], live.bin[0..live.bin_len]);
+        break :blk .{ live.file, bb[0..live.bin_len] };
+    };
+    if (!s.want_on or quit.load(.monotonic) or !replaced(was, FileMark.of(io, bin))) return;
+    log.info("the sentinel's program file was replaced; starting it from the new one", .{});
+    _ = endChild(app);
     if (start(app, a, s)) |why| setErr(io, why);
 }
 
@@ -1701,6 +1870,30 @@ test "nothing is started while a stop is under way, nor after the switch went of
     writeSettings(&ta.app, .{ .want_on = true, .bin = "/no-such-folder/garrett" });
     tick(&ta.app);
     try tt.expect(live.err_len > 0);
+}
+
+test "a program file counts as replaced only when another one is in its place" {
+    const was: FileMark = .{ .size = 10, .changed = 5 };
+    try tt.expect(!replaced(was, was) and !replaced(null, was) and !replaced(was, null));
+    try tt.expect(replaced(was, .{ .size = 11, .changed = 5 }) and replaced(was, .{ .size = 10, .changed = 6 }));
+}
+
+test "only the agent running on this state folder counts as a leftover" {
+    const state = "C:\\Users\\A B\\LocalState/data/_sentinel/state";
+    try tt.expect(runsOn("\"C:\\Program Files\\garrett\\garrett.exe\" --state-dir \"C:\\Users\\A B\\LocalState/data/_sentinel/state\" run --mode report --update off", state));
+    try tt.expect(runsOn("C:\\g\\garrett.exe --state-dir c:\\d\\_sentinel\\STATE run", "C:\\d/_sentinel/state"));
+    for ([_][]const u8{
+        "",
+        "garrett.exe",
+        "\"C:\\Program Files\\garrett\\garrett.exe",
+        "\"C:\\Program Files\\garrett\\garrett.exe\" --state-dir \"C:\\ProgramData\\garrett\" run --mode kill",
+        "garrett.exe --state-dir \"C:\\Users\\A B\\LocalState/data/_sentinel/state\" cases",
+        "garrett.exe --state-dir \"C:\\Users\\A B\\LocalState/data/_sentinel/state2\" run",
+        "garrett.exe --state-dir \"C:\\Users\\A B\\LocalState/data/_sentinel/state\" runs",
+        "notepad.exe C:\\notes --state-dir \"C:\\Users\\A B\\LocalState/data/_sentinel/state\" run",
+        "powershell.exe -Command \"garrett.exe --state-dir 'C:\\Users\\A B\\LocalState/data/_sentinel/state' run\"",
+    }) |other| try tt.expect(!runsOn(other, state));
+    try tt.expect(!runsOn("garrett.exe --state-dir  run", ""));
 }
 
 test "a child that keeps exiting is started three times in a row, then again five minutes after its last start" {

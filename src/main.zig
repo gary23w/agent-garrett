@@ -318,7 +318,11 @@ fn detachOwnConsole(gpa: std.mem.Allocator, io: std.Io, environ: *std.process.En
     // THE GUARD. Anything other than "exactly us" means a shell owns this console — leave it alone.
     var pids: [8]u32 = undefined;
     if (winapp.GetConsoleProcessList(&pids, pids.len) != 1) return false;
+    return startAgain(gpa, io, environ, sub, rest);
+}
 
+/// Start this program again with the arguments this run was given, with no console of its own. The caller then leaves.
+fn startAgain(gpa: std.mem.Allocator, io: std.Io, environ: *std.process.Environ.Map, sub: []const u8, rest: []const []const u8) bool {
     var exe_buf: [4096]u8 = undefined;
     const exe_n = std.process.executablePath(io, &exe_buf) catch return false;
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -619,10 +623,16 @@ pub fn main(init: std.process.Init) !void {
             }
             // The desk drives the holder, not whatever port its settings.json names (desk AttachTarget). A record with no
             // port (a holder between its open and its write, a garbled file) pins nothing: the desk falls back to its own.
-            if (HAS_GUI) desk.runApp(paths.data, if (h.port != 0) desk.AttachTarget{ .port = h.port } else null) catch |e| {
+            served_by = h.pid;
+            if (HAS_GUI) desk.runApp(paths.data, if (h.port != 0) desk.AttachTarget{ .port = h.port, .gone = if (h.known()) servingEnded else null } else null) catch |e| {
                 log.err("desktop GUI exited with an error: {t} — the server at pid {d} keeps running; open http://127.0.0.1:{d} in a browser", .{ e, h.pid, h.port });
                 return std.process.exit(1);
             };
+            if (HAS_GUI and desk.serverEnded()) {
+                log.info("the server at pid {d} has ended — starting again with a server of our own", .{h.pid});
+                if (!startAgain(gpa, io, init.environ_map, cli_sub, cli_args.items)) return std.process.exit(1);
+                return std.process.exit(0);
+            }
             log.info("desktop window closed — the server at pid {d} is not ours and keeps running", .{h.pid});
             return std.process.exit(0);
         },
@@ -1372,6 +1382,13 @@ const StopWatch = if (builtin.os.tag == .windows) struct {
         std.process.exit(0);
     }
 };
+
+/// The process serving the data dir this run's window is a client of (claimDataDir's `.attach`).
+var served_by: u32 = 0;
+
+fn servingEnded() bool {
+    return !datalock.pidAlive(served_by);
+}
 
 const DataDirClaim = union(enum) {
     /// Nobody served the dir: this process does, and holds the lock until it exits.
