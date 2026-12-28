@@ -82,7 +82,7 @@ async function run() {
     await check('garrett/temporary', 400, { text: 'x'.repeat(1537) });
     await check('garrett/temporary', 401, input);
     assert.equal((await check('dataset')).recording, false);
-    await check('dataset/start', 403, { label: 'example' });
+    await check('dataset/start', 400, { label: 'example' }); // refused without consent
     assert.equal((await check('dataset')).recording, false);
     assert.equal((await check('oauth/cloudflare/r2')).auto, false);
     await check('oauth/cloudflare/r2/sync', 400, {});
