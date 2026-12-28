@@ -534,7 +534,17 @@ pub fn main() !void {
 pub const AttachTarget = struct {
     port: u16,
     host: []const u8 = "",
+    /// Whether the process that serves the data dir has ended. The desk then closes, and `serverEnded` says why, so its
+    /// caller can start the app again with a server of its own instead of leaving a window with nothing behind it.
+    gone: ?*const fn () bool = null,
 };
+
+var server_ended = false;
+
+/// Whether the last runApp returned because the server it was a client of had ended.
+pub fn serverEnded() bool {
+    return server_ended;
+}
 
 /// THE GUI. Owns the raylib window and must run on the process's MAIN thread — raylib's window creation and
 /// event pump are main-thread-only on macOS and unreliable off it elsewhere. Returns when the user closes the
@@ -705,6 +715,8 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         watchdog.start(chat_threaded.io(), wdb[0..wdn], rl.getWindowHandle());
     }
     defer watchdog.stop();
+    server_ended = false;
+    var gone_at: f64 = 0;
     while (true) {
         watchdog.beat(.idle_start);
         if (updater.phase.load(.acquire) == .restart) break;
@@ -722,6 +734,15 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
             exitReason(&store, "ui.close_req (tray Quit / File>Quit)");
             break;
         }
+        // Asked once a second, and not while the window is put away: starting again would bring it back unasked.
+        if (attach) |target| if (target.gone) |gone| if (!ui.hidden and rl.getTime() >= gone_at) {
+            gone_at = rl.getTime() + 1;
+            if (gone()) {
+                server_ended = true;
+                exitReason(&store, "the server this window used has ended");
+                break;
+            }
+        };
         // The close GESTURE — titlebar X, Alt+F4, taskbar Close — puts the desk away and leaves the
         // server running. With no tray icon to bring it back, it still means quit.
         if (os_close or ui.hide_req) {
@@ -5021,8 +5042,9 @@ fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     y = settingSection(x, y, colw, "WHAT LEAVES THIS COMPUTER");
     y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
     y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
-    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), use the Local mode button below or start it with garrett --local. It stays in local mode until you switch back.", x, y, colw) + 6;
-    return y + t.GAP;
+    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), turn on local mode here or start it with garrett --local. It stays in local mode until you switch back.", x, y, colw) + t.GAP;
+    modeRow(store, x, &y, t.btnW("local mode: OFF", 32));
+    return y;
 }
 
 /// Settings > Models in private mode (shown as local mode), above the provider settings: what it means, and what was found to run on.
@@ -5036,7 +5058,7 @@ fn drawPrivateMode(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     var y = settingSection(x, y0, colw, "LOCAL MODE IS ON");
     y = helpPara("Chats and swarms send their model requests to the model you choose below, not to Agent Garrett. A task uses the model it was saved with. Signing in, your usage and account details, and the tools of a signed-in account still reach Agent Garrett.", x, y, colw) + 6;
     y = helpPara("Chats made in local mode show only in local mode. What the app remembers is shared by both modes, and so is any chat of your account that you continue here. Your tasks are shared too: after you switch back, they run on Agent Garrett.", x, y, colw) + t.GAP;
-    y += t.GAP;
+    modeRow(store, x, &y, t.btnW("local mode: OFF", 32));
 
     y = settingSection(x, y, colw, "MODELS FOUND HERE");
     const again: [:0]const u8 = if (busy) "Looking..." else "Look again";
@@ -12135,9 +12157,14 @@ fn helpPara(s: []const u8, x: f32, y_in: f32, maxw: f32) f32 {
 /// over all chip labels), so the chips are flush left and every description starts at the same x — the per-label
 /// widths this replaces are why the page read as "all over the place". Returns true on click; the caller flips.
 fn settingRow(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, desc: [:0]const u8) bool {
+    return settingRowIf(x, y, w, label, on, desc, true);
+}
+
+/// settingRow, for a setting that cannot be changed right now: `desc` then says why.
+fn settingRowIf(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, desc: [:0]const u8, enabled: bool) bool {
     const top = y.*;
     const stacked = ui.settings_colw - w < 240;
-    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, true);
+    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, enabled);
     const dx = if (stacked) x else x + w + 18;
     const dy = if (stacked) top + 42 else top + 6;
     const bottom = helpPara(desc, dx, dy, ui.settings_colw - (dx - x));
@@ -12159,20 +12186,15 @@ test "the mode switch says why it cannot be used" {
     try std.testing.expect(std.mem.startsWith(u8, modeLocked(.{}).?, "Not available"));
 }
 
-/// The one switch between the two ways the app can run, at the foot of the General and Models pages: it names the other
-/// one. The local server holds the mode and remembers it, so the label follows its last answer, never the click alone.
-fn drawModeButton(store: *Store, r: t.Rect) void {
+/// The switch between the two ways the app can run, a row like any other. The local server holds the mode and remembers
+/// it, so the row follows its last answer, never the click alone.
+fn modeRow(store: *Store, x: f32, y: *f32, w: f32) void {
     store.lock();
     const m = store.mode;
     store.unlock();
-    t.hline(@intFromFloat(r.x), @intFromFloat(r.y), @intFromFloat(r.width), t.border);
-    const label: [:0]const u8 = if (m.private) "Agent Garrett" else "Local mode";
-    const w = @max(t.btnW("Agent Garrett", t.BTN_MD), t.btnW("Local mode", t.BTN_MD)) + 20;
-    const y = r.y + 10;
     const why = modeLocked(m);
-    if (t.button(.{ .x = r.x, .y = y, .width = @min(w, r.width), .height = t.BTN_MD }, label, t.blue, why == null)) store.pushCmd(store_mod.mkCmd(.garrett_mode, if (m.private) "hosted" else "private", ""));
-    const what = why orelse if (m.private) "You are in local mode: chats run on your own models." else "Chats run on Agent Garrett. Local mode uses your own models.";
-    if (r.width - w > 60) t.textClip(what, @intFromFloat(r.x + w + 14), @intFromFloat(y + (t.BTN_MD - t.textH(11)) / 2), 11, t.comment, @intFromFloat(r.width - w - 14));
+    const what = why orelse if (m.private) "chats run on your own models. turn it off to go back to Agent Garrett." else "chats run on Agent Garrett. turn it on to run them on your own models.";
+    if (settingRowIf(x, y, w, if (m.private) "local mode: ON" else "local mode: OFF", m.private, what, why == null)) store.pushCmd(store_mod.mkCmd(.garrett_mode, if (m.private) "hosted" else "private", ""));
 }
 
 fn datasetOn(store: *Store) bool {
@@ -12259,9 +12281,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         nx += width + 6;
     }
     const content_y = ny + t.rowH() + t.GAP;
-    const foot: f32 = if (ui.settings_page <= 1) t.BTN_MD + 10 else 0; // the mode button stays in view under these two
-    const body = t.Rect{ .x = x, .y = content_y, .width = colw, .height = @max(1, frame.y + frame.height - content_y - t.PAD - foot) };
-    if (foot > 0) drawModeButton(store, .{ .x = x, .y = body.y + body.height, .width = colw, .height = foot });
+    const body = t.Rect{ .x = x, .y = content_y, .width = colw, .height = @max(1, frame.y + frame.height - content_y - t.PAD) };
     // While a dropdown is open, block the form's buttons/toggles from eating a click meant for the dropdown
     // list drawn over them (flushChatDropdown clears this before drawing the list, so the options still work).
     t.setBlockClicks(ui.open_dd != .none);
@@ -12427,6 +12447,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         tog_w = @max(tog_w, t.btnW(t.z("browser window: SHOWN", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("reasoning: ADVANCED", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("tool map: OFF", .{}), 32));
+        tog_w = @max(tog_w, t.btnW("local mode: OFF", 32));
         tog_w = @max(tog_w, t.btnW(size_name, 32));
 
         // ---- APPEARANCE & ACCESSIBILITY -------------------------------------------------------------------
@@ -12518,6 +12539,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             store.unlock();
             store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
         }
+        modeRow(store, x, &y, tog_w);
         y += 10;
     }
     // ---- chat model provider (the Chat tab's brain; casts use the same provider) ----
