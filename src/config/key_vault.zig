@@ -4,6 +4,7 @@ const std = @import("std");
 const log = std.log.scoped(.vault);
 const Neuron = @import("../worker/neuron/client.zig").Neuron;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
+const private_files = @import("private_files.zig");
 const NL = Aes256Gcm.nonce_length;
 const TL = Aes256Gcm.tag_length;
 
@@ -79,7 +80,7 @@ fn persistKey(io: std.Io, path: []const u8, key: *const [32]u8) !void {
     var b64buf: [64]u8 = undefined;
     const b64 = b64buf[0..enc.calcSize(32)];
     _ = enc.encode(b64, key);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = b64 });
+    try private_files.writeFile(io, path, b64);
 }
 
 /// The server's at-rest key, which seals what the vault stores. With NL_SECRET set it is derived from that and
@@ -98,6 +99,10 @@ pub fn deriveServerKey(gpa: std.mem.Allocator, io: std.Io, environ: *const std.p
         return key;
     };
     defer gpa.free(path);
+    private_files.restrictFile(io, path) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => log.warn("could not restrict the at-rest key file ({t})", .{e}),
+    };
     if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096))) |raw| {
         defer gpa.free(raw);
         defer std.crypto.secureZero(u8, raw);
@@ -234,6 +239,7 @@ const CachedResolve = struct {
 /// is up. It also bounds how long unsealed key material sits resident in process memory.
 const RESOLVE_TTL_S: i64 = 20;
 const RESOLVE_SLOTS = 16;
+const MAX_PENDING_REVOCATIONS: usize = 128;
 
 pub const KeyVault = struct {
     gpa: std.mem.Allocator,
@@ -242,6 +248,9 @@ pub const KeyVault = struct {
     server_key: [32]u8,
     mu: std.Io.Mutex = .init,
     cache: [RESOLVE_SLOTS]CachedResolve = @splat(.{}),
+    // A failed disk delete must not leave a credential usable in this process.
+    // Keep the denial until a new, confirmed explicit write replaces the slot.
+    revoked: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, nb: Neuron, server_key: [32]u8) KeyVault {
         return .{ .gpa = gpa, .io = io, .nb = nb, .server_key = server_key };
@@ -253,6 +262,9 @@ pub const KeyVault = struct {
     /// user is gone.
     pub fn deinit(self: *KeyVault) void {
         for (&self.cache) |*e| self.cacheFree(e);
+        var revoked = self.revoked.keyIterator();
+        while (revoked.next()) |key| self.gpa.free(key.*);
+        self.revoked.deinit(self.gpa);
     }
 
     // --- resolve cache. Every one of these runs with `mu` already held by the calling method. ---
@@ -332,6 +344,27 @@ pub const KeyVault = struct {
         return std.fmt.bufPrint(buf, "kv_{d}_{s}", .{ uid, provider }) catch "";
     }
 
+    fn denied(self: *KeyVault, uid: u64, provider: []const u8) bool {
+        var sb: [80]u8 = undefined;
+        return self.revoked.contains(scopeKey(uid, provider, &sb));
+    }
+
+    fn deny(self: *KeyVault, scope: []const u8) !void {
+        if (self.revoked.contains(scope)) return;
+        if (self.revoked.count() >= MAX_PENDING_REVOCATIONS) return error.PendingRevocationsFull;
+        const owned = try self.gpa.dupe(u8, scope);
+        errdefer self.gpa.free(owned);
+        try self.revoked.put(self.gpa, owned, {});
+    }
+
+    fn storeConfirmed(self: *KeyVault, scope: []const u8, sealed: []const u8) !void {
+        try self.nb.put(scope, sealed);
+        const stored = (try self.nb.get(scope)) orelse return error.KeyNotPersisted;
+        defer self.gpa.free(stored);
+        if (!std.mem.eql(u8, sealed, stored)) return error.KeyNotPersisted;
+        if (self.revoked.fetchRemove(scope)) |old| self.gpa.free(old.key);
+    }
+
     pub fn put(self: *KeyVault, uid: u64, provider: []const u8, key: []const u8, base_url: []const u8) !void {
         if (!validProvider(provider)) return error.BadProvider;
         if (key.len == 0 or key.len > 512 or !cleanValue(key)) return error.BadKey;
@@ -347,7 +380,7 @@ pub const KeyVault = struct {
         const sealed = seal(self.gpa, self.io, self.server_key, json) catch return error.SealFailed;
         defer self.gpa.free(sealed);
         var sb: [80]u8 = undefined;
-        try self.nb.put(scopeKey(uid, provider, &sb), sealed);
+        try self.storeConfirmed(scopeKey(uid, provider, &sb), sealed);
     }
 
     /// Store an OAuth bundle (access + refresh token, expiry, account id) sealed under `provider`. Same
@@ -367,7 +400,7 @@ pub const KeyVault = struct {
         const sealed = seal(self.gpa, self.io, self.server_key, json) catch return error.SealFailed;
         defer self.gpa.free(sealed);
         var sb: [80]u8 = undefined;
-        try self.nb.put(scopeKey(uid, provider, &sb), sealed);
+        try self.storeConfirmed(scopeKey(uid, provider, &sb), sealed);
     }
 
     /// Read back an OAuth bundle (null if absent/unsealable). `account_id`/`refresh_token` are empty for a
@@ -376,6 +409,7 @@ pub const KeyVault = struct {
         if (!validProvider(provider)) return null;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.denied(uid, provider)) return null;
         var sb: [80]u8 = undefined;
         const sealed = (self.nb.get(scopeKey(uid, provider, &sb)) catch return null) orelse return null;
         defer self.gpa.free(sealed);
@@ -401,6 +435,7 @@ pub const KeyVault = struct {
         if (!validProvider(provider)) return null;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.denied(uid, provider)) return null;
         const now = std.Io.Timestamp.now(self.io, .real).toSeconds();
         if (self.cacheFind(uid, provider)) |e| {
             if (now - e.at < RESOLVE_TTL_S) {
@@ -441,19 +476,27 @@ pub const KeyVault = struct {
         if (!validProvider(provider)) return false;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.denied(uid, provider)) return false;
         var sb: [80]u8 = undefined;
         const v = (self.nb.get(scopeKey(uid, provider, &sb)) catch return false) orelse return false;
         self.gpa.free(v);
         return true;
     }
 
-    pub fn del(self: *KeyVault, uid: u64, provider: []const u8) void {
-        if (!validProvider(provider)) return;
+    pub fn del(self: *KeyVault, uid: u64, provider: []const u8) !void {
+        if (!validProvider(provider)) return error.BadProvider;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         defer self.cacheDrop(uid, provider); // a revoked key must stop being served immediately, not in TTL seconds
         var sb: [80]u8 = undefined;
-        self.nb.del(scopeKey(uid, provider, &sb));
+        const scope = scopeKey(uid, provider, &sb);
+        try self.deny(scope);
+        try self.nb.delChecked(scope);
+        if (try self.nb.get(scope)) |remaining| {
+            self.gpa.free(remaining);
+            return error.KeyNotDeleted;
+        }
+        if (self.revoked.fetchRemove(scope)) |old| self.gpa.free(old.key);
     }
 
     pub fn list(self: *KeyVault, uid: u64, alloc: std.mem.Allocator) ![]KeyMeta {
@@ -468,6 +511,7 @@ pub const KeyVault = struct {
         }
         var out: std.ArrayListUnmanaged(KeyMeta) = .empty;
         for (scs) |sc| {
+            if (self.revoked.contains(sc)) continue;
             const sealed = (self.nb.get(sc) catch continue) orelse continue;
             defer self.gpa.free(sealed);
             const pt = open(self.gpa, self.server_key, std.mem.trim(u8, sealed, " \r\n\t")) orelse continue;
@@ -1248,7 +1292,7 @@ test "live neuron-db: a rotation or a revocation is served at once, not RESOLVE_
 
     // Same for a revocation: gone means gone, this second — including from list(), which still sees the
     // scope id after a forget but must not report a key whose value is no longer there.
-    V.del(3, "openai");
+    try V.del(3, "openai");
     try std.testing.expect(V.resolve(3, "openai", gpa) == null);
     try std.testing.expect(!V.has(3, "openai"));
     const after = try V.list(3, gpa);
@@ -1313,6 +1357,62 @@ test "live neuron-db: an OAuth bundle round-trips whole, and its refresh token i
     try std.testing.expectEqual(@as(usize, 0), plain.refresh_token.len);
     try std.testing.expectEqual(@as(usize, 0), plain.account_id.len);
     try std.testing.expectEqual(@as(i64, 0), plain.expires_at);
+}
+
+test "a failed credential delete is reported and stays denied until a confirmed new write" {
+    var h: Live = undefined;
+    try h.start("zig-keyvault-delete-failure-tmp");
+    defer h.stop();
+    const a = h.gpa;
+    const vault = &h.vault;
+    try vault.putOAuth(9, "cf-oauth", "previous-access", "previous-refresh", 1_900_000_000, "account", "");
+    const bin = vault.nb.bin;
+    vault.nb.bin = "definitely-not-a-real-neuron-binary";
+    if (vault.del(9, "cf-oauth")) |_| return error.UnconfirmedDeletionAccepted else |_| {}
+    try std.testing.expect(vault.resolveOAuth(9, "cf-oauth", a) == null);
+    try std.testing.expect(vault.resolve(9, "cf-oauth", a) == null);
+    try std.testing.expect(!vault.has(9, "cf-oauth"));
+    vault.nb.bin = bin;
+    var scope_buf: [80]u8 = undefined;
+    const stored = (try vault.nb.get(KeyVault.scopeKey(9, "cf-oauth", &scope_buf))) orelse return error.FailedDeleteDidNotPreserveFixture;
+    a.free(stored);
+    const hidden = try vault.list(9, a);
+    defer a.free(hidden);
+    try std.testing.expectEqual(@as(usize, 0), hidden.len);
+    try vault.putOAuth(9, "cf-oauth", "replacement-access", "replacement-refresh", 1_900_000_000, "account", "");
+    const replacement = vault.resolveOAuth(9, "cf-oauth", a) orelse return error.NewConsentStayedBlocked;
+    defer {
+        a.free(replacement.key);
+        a.free(replacement.refresh_token);
+        a.free(replacement.account_id);
+        a.free(replacement.base_url);
+    }
+    try std.testing.expectEqualStrings("replacement-access", replacement.key);
+    try vault.del(9, "cf-oauth");
+    try std.testing.expectEqual(@as(usize, 0), vault.revoked.count());
+    try vault.del(9, "not-configured");
+    try std.testing.expectEqual(@as(usize, 0), vault.revoked.count());
+    var reloaded = KeyVault.init(a, h.threaded.io(), vault.nb, TEST_SERVER_KEY);
+    defer reloaded.deinit();
+    try std.testing.expect(reloaded.resolveOAuth(9, "cf-oauth", a) == null);
+}
+
+test "unconfirmed revocations are bounded and a full queue refuses a new delete before storage" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var vault = KeyVault.init(a, io, Neuron.init(a, io, "definitely-not-a-real-neuron-binary", "unused-vault.db"), TEST_SERVER_KEY);
+    defer vault.deinit();
+    var scope_buf: [80]u8 = undefined;
+    for (0..MAX_PENDING_REVOCATIONS) |i| {
+        const scope = try std.fmt.bufPrint(&scope_buf, "kv_1_provider{d}", .{i});
+        try vault.deny(scope);
+    }
+    try std.testing.expectError(error.PendingRevocationsFull, vault.del(1, "new-provider"));
+    try std.testing.expectEqual(MAX_PENDING_REVOCATIONS, vault.revoked.count());
+    try std.testing.expect(vault.denied(1, "provider0"));
+    try std.testing.expect(!vault.denied(1, "new-provider"));
 }
 
 test "deriveServerKey: an UNPERSISTABLE key is not stable across boots — the case that loses data" {

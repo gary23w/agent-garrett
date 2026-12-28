@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const httpz = @import("httpz");
 const bu = @import("../worker/browser/util.zig"); // sleepMs: a raw-thread sleep, no Io park
 const http = @import("../gateway/http.zig");
+const oauth_binding = @import("oauth_binding.zig");
 const cf_oauth = @import("cf_oauth.zig"); // the one curl transport, and the PKCE and encoding helpers
 const cf_garrett = @import("cf_garrett.zig");
 const garrett_account = @import("garrett_account.zig"); // its kept answer is dropped on sign-in and sign-out
@@ -38,6 +39,10 @@ const CLIENT_NAME = "Agent Garrett desktop";
 /// Refresh when the access token is within this many seconds of running out.
 const REFRESH_SKEW_S: i64 = 120;
 const REFRESH_WAIT_MS: u32 = 20_000;
+const BIND_COOKIE = "garrett_oauth_browser";
+// A disconnect waits for an exchange already in flight, then removes its result.
+// An exchange that starts later re-reads the now-empty vault before doing work.
+var credential_mtx: std.Io.Mutex = .init;
 
 fn nowS(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toSeconds();
@@ -54,12 +59,13 @@ const Pending = struct {
     client_len: usize = 0,
     uid: u64 = 0,
     created_s: i64 = 0,
+    binding: oauth_binding.Binding = .{},
 };
 const PENDING_TTL_S: i64 = 600; // the service keeps an authorization request for ten minutes
 var pending_mtx: std.Io.Mutex = .init;
 var pending: [8]Pending = @splat(.{});
 
-fn storePending(io: std.Io, state: []const u8, verifier: []const u8, client: []const u8, uid: u64) void {
+fn storePending(io: std.Io, state: []const u8, verifier: []const u8, client: []const u8, uid: u64, binding: oauth_binding.Binding) void {
     pending_mtx.lockUncancelable(io);
     defer pending_mtx.unlock(io);
     const now = nowS(io);
@@ -85,10 +91,15 @@ fn storePending(io: std.Io, state: []const u8, verifier: []const u8, client: []c
     @memcpy(p.client[0..p.client_len], client[0..p.client_len]);
     p.uid = uid;
     p.created_s = now;
+    p.binding = binding;
 }
 
 /// The flow `state` names, once: a second callback with the same state finds nothing.
 fn takePending(io: std.Io, state: []const u8) ?Pending {
+    return pendingFor(io, state, true);
+}
+
+fn pendingFor(io: std.Io, state: []const u8, consume: bool) ?Pending {
     pending_mtx.lockUncancelable(io);
     defer pending_mtx.unlock(io);
     const now = nowS(io);
@@ -100,11 +111,17 @@ fn takePending(io: std.Io, state: []const u8) ?Pending {
         }
         if (std.mem.eql(u8, p.state[0..p.state_len], state)) {
             const got = p.*;
-            p.* = .{};
+            if (consume) p.* = .{};
             return got;
         }
     }
     return null;
+}
+
+fn cancelPending(io: std.Io, uid: u64) void {
+    pending_mtx.lockUncancelable(io);
+    defer pending_mtx.unlock(io);
+    for (&pending) |*p| if (p.uid == uid) { p.* = .{}; };
 }
 
 // ------------------------------------------------------------------------------ what the service says
@@ -206,22 +223,25 @@ fn authorizeUrl(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), issuer
 
 /// POST /api/v1/oauth/garrett/start: register, remember the flow, answer the URL to open.
 pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    const u = http.requireUser(app, req, res) orelse return;
+    const identity = http.requireIdentity(app, req, res) orelse return;
+    credential_mtx.lockUncancelable(app.io);
+    defer credential_mtx.unlock(app.io);
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const client = register(app, a) orelse {
-        res.status = 502;
-        try res.json(.{ .ok = false, .err = "Agent Garrett did not answer the sign-in request. Check your connection and try again." }, .{});
-        return;
-    };
     var vbuf: [64]u8 = undefined;
     const verifier = vbuf[0..cf_oauth.randToken(app.io, 32, &vbuf)];
     var chal: [43]u8 = undefined;
     cf_oauth.pkceChallenge(verifier, &chal);
     var sbuf: [48]u8 = undefined;
     const state = sbuf[0..cf_oauth.randToken(app.io, 24, &sbuf)];
-    storePending(app.io, state, verifier, client, u.id);
+    const binding = (try oauth_binding.begin(app, req, res, identity, app.garrett_oauth_redirect, BIND_COOKIE, state)) orelse return;
+    const client = register(app, a) orelse {
+        res.status = 502;
+        try res.json(.{ .ok = false, .err = "Agent Garrett did not answer the sign-in request. Check your connection and try again." }, .{});
+        return;
+    };
+    storePending(app.io, state, verifier, client, identity.user.id, binding);
 
     var url: std.ArrayListUnmanaged(u8) = .empty;
     defer url.deinit(app.gpa);
@@ -233,13 +253,23 @@ pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// GET /api/v1/oauth/garrett/callback?code&state: the browser, back from the service. Public: the state is
 /// what ties it to a flow this server started and to the user who started it.
 pub fn callback(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    credential_mtx.lockUncancelable(app.io);
+    var credential_locked = true;
+    defer if (credential_locked) credential_mtx.unlock(app.io);
     const q = try req.query();
     const state = q.get("state") orelse "";
+    const code = q.get("code") orelse "";
+    const candidate = pendingFor(app.io, state, false) orelse return page(res, false, "This sign-in expired or was already used. Start again from the app.");
+    switch (try oauth_binding.check(&candidate.binding, app, req, res, app.garrett_oauth_redirect, BIND_COOKIE, state, code, q.get("error") orelse "", q.get("error_description") orelse "")) {
+        .allow => {},
+        .redirect => return,
+        .deny => return page(res, false, "Return to the browser or desktop app that started this sign-in and try again."),
+    }
+    try oauth_binding.clear(res, app.garrett_oauth_redirect, BIND_COOKIE, state);
     if (q.get("error")) |e| {
         if (state.len > 0) _ = takePending(app.io, state);
         return page(res, false, if (std.mem.eql(u8, e, "access_denied")) "The sign-in was cancelled." else "Agent Garrett refused the sign-in.");
     }
-    const code = q.get("code") orelse "";
     if (code.len == 0 or state.len == 0) return page(res, false, "The sign-in reply was incomplete.");
     const flow = takePending(app.io, state) orelse return page(res, false, "This sign-in expired or was already used. Start again from the app.");
 
@@ -250,6 +280,8 @@ pub fn callback(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return page(res, false, "Agent Garrett did not complete the sign-in. Start again from the app.");
     app.vault.putOAuth(flow.uid, PROVIDER, tok.access, tok.refresh, tok.expires_at, flow.client[0..flow.client_len], RESOURCE) catch
         return page(res, false, "The sign-in could not be saved on this computer.");
+    credential_mtx.unlock(app.io);
+    credential_locked = false;
     garrett_seal.forget(app.io);
     garrett_account.forget(app.io);
     garrett_model.forgetModels(app.io, flow.uid); // which models may be named is this account's, asked again
@@ -298,6 +330,8 @@ pub fn credsFor(app: *App, uid: u64, a: std.mem.Allocator) ?cf_garrett.Creds {
             b = app.vault.resolveOAuth(uid, PROVIDER, sa) orelse return null;
         } else {
             defer refreshing.store(false, .release);
+            credential_mtx.lockUncancelable(app.io);
+            defer credential_mtx.unlock(app.io);
             b = app.vault.resolveOAuth(uid, PROVIDER, sa) orelse return null;
             if (nowS(app.io) + REFRESH_SKEW_S >= b.expires_at) {
                 if (exchange(app, sa, b.account_id, "", "", b.refresh_token)) |fresh| {
@@ -318,7 +352,16 @@ pub fn credsFor(app: *App, uid: u64, a: std.mem.Allocator) ?cf_garrett.Creds {
 }
 
 /// Sign out: revoke the grant on the service (best effort) and drop the sealed bundle.
-pub fn forget(app: *App, uid: u64) void {
+pub fn forget(app: *App, uid: u64) !void {
+    defer {
+        garrett_seal.forget(app.io);
+        garrett_account.forget(app.io);
+        garrett_model.forgetModels(app.io, uid);
+        @import("cf_r2.zig").revoke(app.io, uid);
+    }
+    credential_mtx.lockUncancelable(app.io);
+    defer credential_mtx.unlock(app.io);
+    cancelPending(app.io, uid);
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -337,11 +380,7 @@ pub fn forget(app: *App, uid: u64) void {
             if (call(app, url, body.items, "application/x-www-form-urlencoded")) |raw| app.gpa.free(raw);
         }
     }
-    app.vault.del(uid, PROVIDER);
-    garrett_seal.forget(app.io);
-    garrett_account.forget(app.io);
-    garrett_model.forgetModels(app.io, uid);
-    @import("cf_r2.zig").revoke(app.io, uid);
+    try app.vault.del(uid, PROVIDER);
 }
 
 // ------------------------------------------------------------------------------ tests
@@ -370,11 +409,80 @@ test "a pending flow is found once by its state, and never by another" {
     var threaded = std.Io.Threaded.init(tt.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    storePending(io, "state-a", "verifier-a", "gpc_01234567-89ab-cdef-0123-456789abcdef", 7);
+    storePending(io, "state-a", "verifier-a", "gpc_01234567-89ab-cdef-0123-456789abcdef", 7, .{});
     try tt.expect(takePending(io, "state-b") == null);
     const got = takePending(io, "state-a").?;
     try tt.expectEqual(@as(u64, 7), got.uid);
     try tt.expectEqualStrings("verifier-a", got.verifier[0..got.verifier_len]);
     try tt.expectEqualStrings("gpc_01234567-89ab-cdef-0123-456789abcdef", got.client[0..got.client_len]);
     try tt.expect(takePending(io, "state-a") == null);
+}
+
+test "the Garrett callback refuses another browser before exchange and completes the initiating browser once" {
+    const fakehttp = @import("../worker/fakehttp.zig");
+    const a = tt.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(a, io, "zig-garrett-callback-binding-tmp");
+    defer ta.deinit();
+    ta.app.serve_port = 8787;
+    ta.auth.register("callback-owner@example.test", "correct horse battery") catch return error.SkipZigTest;
+    const probe = std.process.run(a, io, .{ .argv = &.{ "curl", "--version" }, .stdout_limit = .limited(16 << 10) }) catch return error.SkipZigTest;
+    defer a.free(probe.stdout);
+    defer a.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.SkipZigTest;
+    const session = try ta.auth.login("callback-owner@example.test", "correct horse battery");
+    defer a.free(session);
+    const uid = ta.auth.whoami(session).?.id;
+    const cookie = try std.fmt.allocPrint(a, http.COOKIE ++ "={s}", .{session});
+    defer a.free(cookie);
+    const state = "callback-test-state";
+    var initiating = httpz.testing.init(.{});
+    defer initiating.deinit();
+    initiating.header("host", "127.0.0.1:8787");
+    initiating.header("cookie", cookie);
+    const identity = http.requireIdentity(&ta.app, initiating.req, initiating.res).?;
+    const binding = (try oauth_binding.begin(&ta.app, initiating.req, initiating.res, identity, ta.app.garrett_oauth_redirect, BIND_COOKIE, state)).?;
+    storePending(io, state, "a-verifier-for-this-flow-only", "gpc_01234567-89ab-cdef-0123-456789abcdef", uid, binding);
+
+    const access = "gto_" ++ "a" ** 64;
+    const refresh = "gtr_" ++ "b" ** 64;
+    var server: fakehttp.Server = undefined;
+    try server.start(io, fakehttp.wire("{\"access_token\":\"" ++ access ++ "\",\"refresh_token\":\"" ++ refresh ++ "\",\"expires_in\":3600}"));
+    defer server.stop();
+    var url_buf: [100]u8 = undefined;
+    ta.app.garrett_oauth_issuer = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{server.port});
+    for ([_][]const u8{ "", BIND_COOKIE ++ "_" ++ state ++ "=some-other-browser" }) |wrong_cookie| {
+        var rejected = httpz.testing.init(.{});
+        defer rejected.deinit();
+        rejected.header("host", "127.0.0.1:8787");
+        if (wrong_cookie.len > 0) rejected.header("cookie", wrong_cookie);
+        rejected.query("state", state);
+        rejected.query("code", "provider-code");
+        try callback(&ta.app, rejected.req, rejected.res);
+        try rejected.expectStatus(400);
+        try tt.expect(pendingFor(io, state, false) != null);
+    }
+    try tt.expectEqual(@as(u32, 0), server.conns.load(.acquire));
+    const accepted_cookie = try std.fmt.allocPrint(a, BIND_COOKIE ++ "_{s}={s}; {s}", .{ state, binding.nonce, cookie });
+    defer a.free(accepted_cookie);
+    var accepted = httpz.testing.init(.{});
+    defer accepted.deinit();
+    accepted.header("host", "127.0.0.1:8787");
+    accepted.header("cookie", accepted_cookie);
+    accepted.query("state", state);
+    accepted.query("code", "provider-code");
+    try callback(&ta.app, accepted.req, accepted.res);
+    try accepted.expectStatus(200);
+    try tt.expect(pendingFor(io, state, false) == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const saved = ta.vault.resolveOAuth(uid, PROVIDER, arena.allocator()) orelse return error.CallbackWasNotSaved;
+    try tt.expectEqualStrings(access, saved.key);
+    try tt.expectEqualStrings(refresh, saved.refresh_token);
+    storePending(io, "cancelled-state", "another-verifier", "gpc_01234567-89ab-cdef-0123-456789abcdef", uid, binding);
+    try forget(&ta.app, uid);
+    try tt.expect(pendingFor(io, "cancelled-state", false) == null);
+    try tt.expect(!signedIn(&ta.app, uid));
 }

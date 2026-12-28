@@ -14,6 +14,55 @@ const authErr = http.authErr;
 
 const Creds = struct { email: []const u8, password: []const u8 };
 
+fn normalizedAuthority(authority: []const u8, secure: bool) []const u8 {
+    const default_port: []const u8 = if (secure) ":443" else ":80";
+    return if (std.mem.endsWith(u8, authority, default_port)) authority[0 .. authority.len - default_port.len] else authority;
+}
+
+fn sameOrigin(req: *httpz.Request, origin: []const u8) bool {
+    const host = req.header("host") orelse return false;
+    // Only a proxy connected over this machine's loopback may describe the
+    // browser's HTTPS origin. A direct LAN client cannot upgrade its trust by
+    // supplying Cloudflare or forwarding headers of its own.
+    const proxy = http.isLoopbackPeer(req.address) and http.viaProxy(req);
+    const secure = proxy and (req.header("cf-ray") != null or req.header("cf-connecting-ip") != null or
+        std.ascii.eqlIgnoreCase(req.header("x-forwarded-proto") orelse "", "https"));
+    const scheme: []const u8 = if (secure) "https://" else "http://";
+    if (!std.mem.startsWith(u8, origin, scheme)) return false;
+    const authority = origin[scheme.len..];
+    if (authority.len == 0 or std.mem.indexOfAny(u8, authority, "/?#@ \t\r\n") != null) return false;
+    return std.ascii.eqlIgnoreCase(normalizedAuthority(authority, secure), normalizedAuthority(host, secure));
+}
+
+/// Login does not yet have a session to protect it with SameSite. Refuse a
+/// browser's cross-origin credential submission, including a text/plain form
+/// whose field name and '=' separator happen to form valid JSON credentials.
+fn browserJson(req: *httpz.Request, res: *httpz.Response) !bool {
+    if (req.header("sec-fetch-site")) |site| {
+        if (!std.mem.eql(u8, site, "same-origin") and !std.mem.eql(u8, site, "none")) {
+            res.status = 403;
+            try res.json(.{ .ok = false, .err = "Sign in from this app's own page." }, .{});
+            return false;
+        }
+    }
+    if (req.header("origin")) |origin| {
+        if (!sameOrigin(req, origin)) {
+            res.status = 403;
+            try res.json(.{ .ok = false, .err = "Sign in from this app's own page." }, .{});
+            return false;
+        }
+    }
+    const content_type = req.header("content-type") orelse "";
+    const end = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type[0..end], " \t"), "application/json")) {
+        res.status = 415;
+        try res.json(.{ .ok = false, .err = "Send credentials as application/json." }, .{});
+        return false;
+    }
+    res.header("Cache-Control", "no-store");
+    return true;
+}
+
 pub fn register(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // NEVER through a tunnel or proxy, whatever the flag says. A Cloudflare Tunnel makes this server
     // reachable from the whole internet at a loopback socket; open registration there would hand accounts
@@ -27,6 +76,7 @@ pub fn register(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         res.status = 403;
         return res.json(.{ .ok = false, .err = "Registration is closed. Ask the administrator to create a login in Desk." }, .{});
     }
+    if (!try browserJson(req, res)) return;
     const body = (req.json(Creds) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "missing email/password");
     app.auth.register(body.email, body.password) catch |e| return switch (e) {
         error.StorageFailure => http.serverErr(res, "could not persist account"),
@@ -41,6 +91,7 @@ pub fn login(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         res.status = 429;
         return res.json(.{ .ok = false, .err = "too many failed attempts — try again later" }, .{});
     }
+    if (!try browserJson(req, res)) return;
     const body = (req.json(Creds) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "missing email/password");
     const token = app.auth.login(body.email, body.password) catch |e| {
         app.login_guard.fail(http.clientAddress(req));
@@ -148,6 +199,7 @@ test "a private instance stays private: registration is refused and no account a
     var web = httpz.testing.init(.{});
     defer web.deinit();
     web.json(.{ .email = "stranger@example.test", .password = "correct horse battery" });
+    web.header("content-type", "application/json");
     try register(&ta.app, web.req, web.res);
     try web.expectStatus(403);
     // Refused, not merely unreported: nobody can log in as that address afterwards.
@@ -170,6 +222,7 @@ test "registration reports storage failure without creating a live-only account"
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.json(.{ .email = email, .password = password });
+        web.header("content-type", "application/json");
         try register(&ta.app, web.req, web.res);
         try web.expectStatus(500);
     }
@@ -187,6 +240,7 @@ test "registration reports storage failure without creating a live-only account"
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.json(.{ .email = email, .password = password });
+        web.header("content-type", "application/json");
         try register(&ta.app, web.req, web.res);
         try web.expectStatus(201);
     }
@@ -211,6 +265,7 @@ test "the login throttle answers 429 before it ever looks at the credentials" {
         var web = httpz.testing.init(.{});
         defer web.deinit();
         web.json(.{ .email = "someone@example.test", .password = "wrong-guess" });
+        web.header("content-type", "application/json");
         try login(&ta.app, web.req, web.res);
         try web.expectStatus(401); // each attempt is refused on its merits…
     }
@@ -229,6 +284,101 @@ test "the login throttle answers 429 before it ever looks at the credentials" {
         defer web.deinit();
         try login(&ta.app, web.req, web.res);
         try web.expectStatus(429);
+    }
+}
+
+test "a cross-site JSON-shaped form cannot change the browser's local login or create an account" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    var ta = try http.testApp(a, threaded.io(), "zig-authapi-login-csrf-tmp");
+    defer ta.deinit();
+    const email = "attacker-owned@example.test";
+    ta.auth.register(email, "=knownpass") catch return error.SkipZigTest;
+    // A text/plain form's '=' falls inside the chosen password. It is valid
+    // credentials JSON even with unknown fields forbidden by the real parser.
+    const form_json = "{\"email\":\"attacker-owned@example.test\",\"password\":\"=knownpass\"}\r\n";
+    var form = httpz.testing.init(.{});
+    defer form.deinit();
+    form.header("host", "127.0.0.1:8787");
+    form.header("origin", "https://attacker.test");
+    form.header("sec-fetch-site", "cross-site");
+    form.header("content-type", "text/plain");
+    form.body(form_json);
+    const parsed = (try form.req.json(Creds)).?;
+    try std.testing.expectEqualStrings(email, parsed.email);
+    try std.testing.expect(try ta.auth.passwordMatches(parsed.email, parsed.password));
+    try login(&ta.app, form.req, form.res);
+    try form.expectStatus(403);
+    try std.testing.expect(form.res.headers.get("Set-Cookie") == null);
+    try std.testing.expectEqual(@as(usize, 0), ta.auth.sessions.count());
+
+    for ([_][]const u8{ "", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=example" }) |media| {
+        var legacy = httpz.testing.init(.{});
+        defer legacy.deinit();
+        legacy.header("host", "127.0.0.1:8787");
+        if (media.len > 0) legacy.header("content-type", media);
+        legacy.body(form_json);
+        try login(&ta.app, legacy.req, legacy.res);
+        try legacy.expectStatus(415);
+        try std.testing.expect(legacy.res.headers.get("Set-Cookie") == null);
+    }
+    ta.app.open_registration = true;
+    var signup = httpz.testing.init(.{});
+    defer signup.deinit();
+    signup.header("host", "127.0.0.1:8787");
+    signup.header("origin", "https://attacker.test");
+    signup.header("content-type", "application/json");
+    signup.json(.{ .email = "created-cross-site@example.test", .password = "correct horse battery" });
+    try register(&ta.app, signup.req, signup.res);
+    try signup.expectStatus(403);
+    try std.testing.expect(ta.auth.idForEmail("created-cross-site@example.test") == null);
+}
+
+test "login accepts same-origin and native JSON while proxy headers cannot forge the browser origin" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    var ta = try http.testApp(a, threaded.io(), "zig-authapi-origin-cases-tmp");
+    defer ta.deinit();
+    ta.auth.register("origin-owner@example.test", "correct horse battery") catch return error.SkipZigTest;
+    const Case = struct {
+        host: []const u8 = "127.0.0.1:8787",
+        origin: ?[]const u8 = null,
+        site: ?[]const u8 = null,
+        proxy: bool = false,
+        remote: bool = false,
+        status: u16 = 200,
+    };
+    const cases = [_]Case{
+        .{}, // the desktop/CLI's native JSON client sends no browser metadata
+        .{ .origin = "http://127.0.0.1:8787", .site = "same-origin" },
+        .{ .host = "127.0.0.1:80", .origin = "http://127.0.0.1", .site = "same-origin" },
+        .{ .host = "desk.example.test", .origin = "https://desk.example.test", .site = "same-origin", .proxy = true },
+        .{ .origin = "https://attacker.test", .site = "same-origin", .status = 403 },
+        .{ .origin = "http://127.0.0.1:8000", .site = "same-site", .status = 403 },
+        .{ .site = "cross-site", .status = 403 },
+        .{ .origin = "null", .site = "none", .status = 403 },
+        .{ .host = "desk.example.test", .origin = "https://desk.example.test", .proxy = true, .remote = true, .status = 403 },
+    };
+    for (cases) |case| {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.req.address = .{ .ip4 = .{ .bytes = if (case.remote) .{ 192, 0, 2, 9 } else .{ 127, 0, 0, 1 }, .port = 40000 } };
+        web.header("host", case.host);
+        web.header("content-type", "application/json; charset=utf-8");
+        if (case.origin) |origin| web.header("origin", origin);
+        if (case.site) |site| web.header("sec-fetch-site", site);
+        if (case.proxy) web.header("cf-connecting-ip", "203.0.113.9");
+        web.json(.{ .email = "origin-owner@example.test", .password = "correct horse battery" });
+        try login(&ta.app, web.req, web.res);
+        try web.expectStatus(case.status);
+        if (case.status == 200) {
+            const cookie = web.res.headers.get("Set-Cookie") orelse return error.LoginDidNotSetCookie;
+            try std.testing.expect(std.mem.indexOf(u8, cookie, "HttpOnly") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cookie, "SameSite=Strict") != null);
+            try std.testing.expectEqual(case.proxy, std.mem.indexOf(u8, cookie, "; Secure") != null);
+        } else try std.testing.expect(web.res.headers.get("Set-Cookie") == null);
     }
 }
 

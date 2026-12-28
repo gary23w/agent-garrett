@@ -48,6 +48,7 @@ const cf_r2 = @import("config/cf_r2.zig");
 const cf_tunnel = @import("config/cf_tunnel.zig");
 const server_config = @import("config/server_config.zig");
 const datalock = @import("config/datalock.zig"); // one server per data dir: the lock every serving start takes
+const private_files = @import("config/private_files.zig");
 const lan_mod = @import("config/lan.zig");
 const worker = @import("worker/run.zig");
 const tools = @import("worker/tools.zig");
@@ -86,7 +87,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.73";
+const VERSION = "1.1.75";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -503,7 +504,10 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("NEURON_LOOPS_DATA")) |d| {
         if (d.len > 0) paths.data = try gpa.dupe(u8, d);
     }
-    _ = std.Io.Dir.cwd().createDirPathStatus(io, paths.data, .default_dir) catch {};
+    private_files.ensureDir(io, paths.data) catch |e| {
+        if (desktop_mode and HAS_GUI) startupFailed(io, paths.data, e);
+        return e;
+    };
     // The tool-env overlay ({data}/tool-env.json): what `tool_env` persisted — PATH entries, NL_PYTHON_BIN —
     // merged into every tool child's environment. The same path `veil exec-tool` and a swarm worker register,
     // so a change made from any of them reaches the others' next spawn with no restart.
@@ -768,7 +772,7 @@ pub fn main(init: std.process.Init) !void {
     const plug_registry = plugins.loadAll(gpa, io, init.environ_map, paths.data, .{});
     log.info("plugins: {d} loaded, {d} themes in workspace", .{ plug_registry.count(), plug_registry.themes.count });
 
-    cf_tunnel.configure(init.environ_map, cli_port);
+    cf_tunnel.configure(init.environ_map, serve_port);
     sentinel_local.configure(init.environ_map);
     dataset.init(gpa, io);
 
@@ -1455,7 +1459,7 @@ fn writeAdminPassword(io: std.Io, data_dir: []const u8, pw: []const u8) !void {
     const text = try std.fmt.bufPrint(&body, "admin password: {s}\n\n" ++
         "Generated because NL_ADMIN_PASSWORD was not set. Set NL_ADMIN_PASSWORD\n" ++
         "to choose your own.\n", .{pw});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
+    try private_files.writeFile(io, path, text);
 }
 
 /// Read back a password this server generated earlier, so a restart does not mint a new one and
@@ -1464,6 +1468,7 @@ fn writeAdminPassword(io: std.Io, data_dir: []const u8, pw: []const u8) !void {
 fn readAdminPassword(io: std.Io, data_dir: []const u8, out: *[48]u8) ?[]const u8 {
     var pb: [700]u8 = undefined;
     const path = std.fmt.bufPrint(&pb, "{s}/admin-password.txt", .{data_dir}) catch return null;
+    private_files.restrictFile(io, path) catch return null;
     var buf: [512]u8 = undefined;
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(buf.len)) catch return null;
     defer std.heap.page_allocator.free(data);
@@ -1776,6 +1781,13 @@ fn preloadDesktopKey(gpa: std.mem.Allocator, io: std.Io, auth: *Auth, keys: *@im
     // process owns <data>, which holds auth.sqlite and admin-password.txt already.
     const path = std.fmt.allocPrint(gpa, "{s}/.desktop_key", .{data}) catch return;
     defer gpa.free(path);
+    private_files.restrictFile(io, path) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => {
+            log.warn("veil-desk: could not protect <data>/.desktop_key ({t})", .{e});
+            return;
+        },
+    };
     // reuse an existing valid key
     if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256))) |old| {
         defer gpa.free(old);
@@ -1801,7 +1813,7 @@ fn preloadDesktopKey(gpa: std.mem.Allocator, io: std.Io, auth: *Auth, keys: *@im
         log.warn("veil-desk: the new local API key could not be stored; <data>/.desktop_key left unchanged", .{});
         return;
     }
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = key }) catch return;
+    private_files.writeFile(io, path, key) catch return;
     log.info("veil-desk: preloaded an admin API key at <data>/.desktop_key (localhost)", .{});
 }
 
@@ -2332,7 +2344,7 @@ fn fnBodyIn(src: []const u8, name: []const u8) ?[]const u8 {
 fn gateOfFn(src: []const u8, name: []const u8, depth: u8) Gate {
     const body = fnBodyIn(src, name) orelse return .missing;
     if (std.mem.indexOf(u8, body, "requireAdmin") != null) return .admin;
-    if (std.mem.indexOf(u8, body, "requireUser") != null) return .user;
+    if (std.mem.indexOf(u8, body, "requireUser") != null or std.mem.indexOf(u8, body, "requireIdentity") != null) return .user;
     if (std.mem.indexOf(u8, body, "requireExt") != null) return .ext;
     if (depth == 0) {
         // one hop: a local helper taking (app, req, res) — sched.zig's `gate()` is the real case
@@ -2422,6 +2434,25 @@ test "the router: every admin path is admin-gated, and nothing else is open by a
     // The table is big; if this ever collapses, the loop above stopped parsing rather than passing.
     try std.testing.expect(checked >= 70);
     try std.testing.expect(gated >= 60);
+}
+
+test "both OAuth start routes reject an unauthenticated or invalid-session request before starting consent" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    var ta = try http.testApp(a, threaded.io(), "zig-oauth-start-gates-tmp");
+    defer ta.deinit();
+    inline for (.{ garrett_oauth.start, cf_oauth.start }) |start_handler| {
+        for ([_]bool{ false, true }) |invalid_session| {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("host", "127.0.0.1:8787");
+            if (invalid_session) web.header("cookie", http.COOKIE ++ "=not-a-valid-local-session");
+            try start_handler(&ta.app, web.req, web.res);
+            try web.expectStatus(401);
+            try std.testing.expect(std.mem.indexOf(u8, web.res.body, "authorize_url") == null);
+        }
+    }
 }
 
 test "the public list stays honest: every entry is a real, still-ungated route" {

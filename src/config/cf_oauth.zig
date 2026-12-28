@@ -20,6 +20,7 @@ const fakehttp = @import("../worker/fakehttp.zig"); // TEST ONLY: the stand-in t
 const httpz = @import("httpz");
 const http = @import("../gateway/http.zig");
 const key_vault = @import("key_vault.zig");
+const oauth_binding = @import("oauth_binding.zig");
 const cf_r2 = @import("cf_r2.zig");
 const App = http.App;
 const requireUser = http.requireUser;
@@ -48,6 +49,8 @@ pub const CF_PROVIDER = "cf-oauth";
 
 /// Refresh the access token when it is within this many seconds of expiring (or already expired).
 const REFRESH_SKEW_S: i64 = 120;
+const BIND_COOKIE = "cloudflare_oauth_browser";
+var credential_mtx: std.Io.Mutex = .init;
 
 // ---------------------------------------------------------------- pending-auth store (state -> PKCE + uid)
 
@@ -58,6 +61,7 @@ const Pending = struct {
     verifier_len: usize = 0,
     uid: u64 = 0,
     created_s: i64 = 0,
+    binding: oauth_binding.Binding = .{},
 };
 
 const MAX_PENDING = 16;
@@ -72,7 +76,7 @@ fn nowS(io: std.Io) i64 {
 }
 
 /// Claim a slot for a fresh flow (reuses the oldest expired slot when full). Copies state+verifier in.
-fn storePending(io: std.Io, state: []const u8, verifier: []const u8, uid: u64) void {
+fn storePending(io: std.Io, state: []const u8, verifier: []const u8, uid: u64, binding: oauth_binding.Binding) void {
     pending_mtx.lockUncancelable(io);
     defer pending_mtx.unlock(io);
     if (!pending_init) {
@@ -99,10 +103,17 @@ fn storePending(io: std.Io, state: []const u8, verifier: []const u8, uid: u64) v
     @memcpy(p.verifier[0..p.verifier_len], verifier[0..p.verifier_len]);
     p.uid = uid;
     p.created_s = now;
+    p.binding = binding;
 }
 
 /// Consume the slot matching `state` (single-use). Returns the verifier + uid, or null (unknown/expired).
 fn takePending(io: std.Io, state: []const u8, verifier_out: *[64]u8) ?struct { verifier_len: usize, uid: u64 } {
+    const p = pendingFor(io, state, true) orelse return null;
+    @memcpy(verifier_out[0..p.verifier_len], p.verifier[0..p.verifier_len]);
+    return .{ .verifier_len = p.verifier_len, .uid = p.uid };
+}
+
+fn pendingFor(io: std.Io, state: []const u8, consume: bool) ?Pending {
     pending_mtx.lockUncancelable(io);
     defer pending_mtx.unlock(io);
     if (!pending_init) return null;
@@ -114,14 +125,19 @@ fn takePending(io: std.Io, state: []const u8, verifier_out: *[64]u8) ?struct { v
             continue;
         }
         if (std.mem.eql(u8, p.state[0..p.state_len], state)) {
-            @memcpy(verifier_out[0..p.verifier_len], p.verifier[0..p.verifier_len]);
-            const vlen = p.verifier_len;
-            const uid = p.uid;
-            p.* = .{}; // single-use
-            return .{ .verifier_len = vlen, .uid = uid };
+            const got = p.*;
+            if (consume) p.* = .{};
+            return got;
         }
     }
     return null;
+}
+
+fn cancelPending(io: std.Io, uid: u64) void {
+    pending_mtx.lockUncancelable(io);
+    defer pending_mtx.unlock(io);
+    if (!pending_init) return;
+    for (&pending) |*p| if (p.uid == uid) { p.* = .{}; };
 }
 
 // ------------------------------------------------------------------------------------ PKCE + encoding
@@ -519,6 +535,8 @@ pub fn resolveToken(app: *App, uid: u64, alloc: std.mem.Allocator) ?Token {
                 return finishToken(alloc, b.key, b.account_id);
             }
             defer refreshing.store(false, .release);
+            credential_mtx.lockUncancelable(app.io);
+            defer credential_mtx.unlock(app.io);
             // Re-read after claiming: a refresh may have landed between our first read and the claim (putOAuth
             // drops the vault's cached entry, so this observes the fresh bundle, not a stale cache).
             b = app.vault.resolveOAuth(uid, CF_PROVIDER, sa) orelse return null;
@@ -894,7 +912,9 @@ pub fn models(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// open. 501 when the feature isn't configured (no client_id). The uid rides the state so the (unauthenticated)
 /// browser callback can be attributed back to this user.
 pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    const u = requireUser(app, req, res) orelse return;
+    const identity = http.requireIdentity(app, req, res) orelse return;
+    credential_mtx.lockUncancelable(app.io);
+    defer credential_mtx.unlock(app.io);
     if (app.cf_oauth_client_id.len == 0) {
         res.status = 501;
         try res.json(.{ .ok = false, .err = "Cloudflare OAuth is not configured on this server (set NL_CF_OAUTH_CLIENT_ID)" }, .{});
@@ -915,7 +935,8 @@ pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var sbuf: [48]u8 = undefined;
     const state_len = randToken(app.io, 24, &sbuf);
     const state = sbuf[0..state_len];
-    storePending(app.io, state, verifier, u.id);
+    const binding = (try oauth_binding.begin(app, req, res, identity, app.cf_oauth_redirect, BIND_COOKIE, state)) orelse return;
+    storePending(app.io, state, verifier, identity.user.id, binding);
 
     const gpa = app.gpa;
     var url: std.ArrayListUnmanaged(u8) = .empty;
@@ -941,10 +962,23 @@ pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// the state maps back to the pending flow + uid. Exchange the code, resolve the account, seal the bundle, and
 /// render a plain "you can close this tab" page. On any failure render a short error page (never 500 the user).
 pub fn callback(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    credential_mtx.lockUncancelable(app.io);
+    defer credential_mtx.unlock(app.io);
     const q = try req.query();
     const code = q.get("code") orelse "";
     const state = q.get("state") orelse "";
-    if (q.get("error")) |e| return page(res, false, try refusalDetail(res.arena, e, q.get("error_description") orelse ""));
+    const candidate = pendingFor(app.io, state, false) orelse return page(res, false, "unknown or expired login — start again from Agent Garrett");
+    switch (try oauth_binding.check(&candidate.binding, app, req, res, app.cf_oauth_redirect, BIND_COOKIE, state, code, q.get("error") orelse "", q.get("error_description") orelse "")) {
+        .allow => {},
+        .redirect => return,
+        .deny => return page(res, false, "Return to the browser or desktop app that started this sign-in and try again."),
+    }
+    try oauth_binding.clear(res, app.cf_oauth_redirect, BIND_COOKIE, state);
+    if (q.get("error")) |e| {
+        var unused: [64]u8 = undefined;
+        _ = takePending(app.io, state, &unused);
+        return page(res, false, try refusalDetail(res.arena, e, q.get("error_description") orelse ""));
+    }
     if (code.len == 0 or state.len == 0) return page(res, false, "missing code/state");
 
     var vbuf: [64]u8 = undefined;
@@ -1024,8 +1058,11 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 /// everything.
 pub fn logout(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = requireUser(app, req, res) orelse return;
+    credential_mtx.lockUncancelable(app.io);
+    defer credential_mtx.unlock(app.io);
+    cancelPending(app.io, u.id);
     cf_r2.revoke(app.io, u.id);
-    app.vault.del(u.id, CF_PROVIDER);
+    app.vault.del(u.id, CF_PROVIDER) catch return http.serverErr(res, "Could not confirm the saved Cloudflare sign-in was removed. Retry disconnecting.");
     deleteProfile(app, u.id);
     // Drop the cached model list too: within its TTL (and forever via the stale-fallback path) the
     // models route would otherwise keep answering connected:true with the departed account's list.
@@ -1175,12 +1212,188 @@ test "pending store round-trips state->verifier and is single-use" {
     pending_init = true;
     pending_mtx.unlock(io);
 
-    storePending(io, "STATE123", "VERIFIERXYZ", 7);
+    storePending(io, "STATE123", "VERIFIERXYZ", 7, .{});
     var vbuf: [64]u8 = undefined;
     const got = takePending(io, "STATE123", &vbuf) orelse return error.NotFound;
     try std.testing.expectEqual(@as(u64, 7), got.uid);
     try std.testing.expectEqualStrings("VERIFIERXYZ", vbuf[0..got.verifier_len]);
     try std.testing.expect(takePending(io, "STATE123", &vbuf) == null); // consumed
+}
+
+test "the Cloudflare callback returns to the initiating local alias and requires its browser cookie" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(a, io, "zig-cf-callback-binding-tmp");
+    defer ta.deinit();
+    ta.app.serve_port = 8787;
+    ta.app.cf_oauth_client_id = DEFAULT_CLIENT_ID;
+    ta.auth.register("cf-callback-owner@example.test", "correct horse battery") catch return error.SkipZigTest;
+    const probe = std.process.run(a, io, .{ .argv = &.{ "curl", "--version" }, .stdout_limit = .limited(16 << 10) }) catch return error.SkipZigTest;
+    defer a.free(probe.stdout);
+    defer a.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.SkipZigTest;
+    const session = try ta.auth.login("cf-callback-owner@example.test", "correct horse battery");
+    defer a.free(session);
+    const uid = ta.auth.whoami(session).?.id;
+    const cookie = try std.fmt.allocPrint(a, http.COOKIE ++ "={s}", .{session});
+    defer a.free(cookie);
+    var initiating = httpz.testing.init(.{});
+    defer initiating.deinit();
+    initiating.header("host", "127.0.0.1:8787");
+    initiating.header("cookie", cookie);
+    try start(&ta.app, initiating.req, initiating.res);
+    try initiating.expectStatus(200);
+    const json = try initiating.getJson();
+    const state = json.object.get("state").?.string;
+    const flow = pendingFor(io, state, false).?;
+    const accepted_cookie = try std.fmt.allocPrint(a, BIND_COOKIE ++ "_{s}={s}; {s}", .{ state, flow.binding.nonce, cookie });
+    defer a.free(accepted_cookie);
+    const routes = [_]fakehttp.Route{
+        .{ .method = "POST", .path = "/token", .reply = fakehttp.wire("{\"access_token\":\"callback-access\",\"refresh_token\":\"callback-refresh\",\"expires_in\":3600}") },
+        .{ .method = "GET", .path = "/accounts", .reply = fakehttp.wire("{\"success\":true,\"result\":[{\"id\":\"account-a\",\"name\":\"Owner account\"}]}") },
+        .{ .method = "GET", .path = "/user", .reply = fakehttp.wire("{\"success\":true,\"result\":{\"email\":\"owner@example.test\"}}") },
+    };
+    var server: fakehttp.Server = undefined;
+    try server.startRouted(io, &routes, fakehttp.wire("{}"));
+    defer server.stop();
+    var token_buf: [100]u8 = undefined;
+    var accounts_buf: [100]u8 = undefined;
+    ta.app.cf_oauth_token_url = try std.fmt.bufPrint(&token_buf, "http://127.0.0.1:{d}/token", .{server.port});
+    ta.app.cf_oauth_accounts_url = try std.fmt.bufPrint(&accounts_buf, "http://127.0.0.1:{d}/accounts", .{server.port});
+    var alias = httpz.testing.init(.{});
+    defer alias.deinit();
+    alias.req.address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } };
+    alias.header("host", "localhost:8787");
+    alias.query("state", state);
+    alias.query("code", "provider-code");
+    try callback(&ta.app, alias.req, alias.res);
+    try alias.expectStatus(303);
+    try alias.expectHeader("Location", try std.fmt.allocPrint(alias.arena, "http://127.0.0.1:8787/api/v1/oauth/cloudflare/callback?state={s}&code=provider-code", .{state}));
+    try std.testing.expect(pendingFor(io, state, false) != null);
+    var rejected = httpz.testing.init(.{});
+    defer rejected.deinit();
+    rejected.header("host", "127.0.0.1:8787");
+    rejected.query("state", state);
+    rejected.query("code", "provider-code");
+    try callback(&ta.app, rejected.req, rejected.res);
+    try rejected.expectStatus(400);
+    try std.testing.expectEqual(@as(u32, 0), server.conns.load(.acquire));
+    var accepted = httpz.testing.init(.{});
+    defer accepted.deinit();
+    accepted.header("host", "127.0.0.1:8787");
+    accepted.header("cookie", accepted_cookie);
+    accepted.query("state", state);
+    accepted.query("code", "provider-code");
+    try callback(&ta.app, accepted.req, accepted.res);
+    try accepted.expectStatus(200);
+    try std.testing.expect(pendingFor(io, state, false) == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const saved = ta.vault.resolveOAuth(uid, CF_PROVIDER, arena.allocator()) orelse return error.CallbackWasNotSaved;
+    try std.testing.expectEqualStrings("callback-access", saved.key);
+    try std.testing.expectEqualStrings("account-a", saved.account_id);
+    try std.testing.expectEqual(@as(usize, 1), server.countCalls("POST", "/token"));
+    storePending(io, "cancelled-state", "another-verifier", uid, flow.binding);
+    var leaving = httpz.testing.init(.{});
+    defer leaving.deinit();
+    leaving.header("cookie", cookie);
+    try logout(&ta.app, leaving.req, leaving.res);
+    try leaving.expectStatus(200);
+    try std.testing.expect(pendingFor(io, "cancelled-state", false) == null);
+    try std.testing.expect(ta.vault.resolveOAuth(uid, CF_PROVIDER, arena.allocator()) == null);
+}
+
+test "disconnect waits for an in-flight refresh and removes the token it produced" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(a, io, "zig-oauth-refresh-disconnect-tmp");
+    defer ta.deinit();
+    const curl_probe = std.process.run(a, io, .{ .argv = &.{ "curl", "--version" }, .stdout_limit = .limited(16 << 10) }) catch return error.SkipZigTest;
+    defer a.free(curl_probe.stdout);
+    defer a.free(curl_probe.stderr);
+    if (curl_probe.term != .exited or curl_probe.term.exited != 0) return error.SkipZigTest;
+    ta.auth.register("refresh-owner@example.test", "correct horse battery") catch return error.SkipZigTest;
+    const session = try ta.auth.login("refresh-owner@example.test", "correct horse battery");
+    defer a.free(session);
+    const uid = ta.auth.whoami(session).?.id;
+    const cookie = try std.fmt.allocPrint(a, http.COOKIE ++ "={s}", .{session});
+    defer a.free(cookie);
+    try ta.vault.putOAuth(uid, CF_PROVIDER, TEST_BEARER, TEST_REFRESH, nowS(io) - 1, "account", "");
+    var server: fakehttp.Server = undefined;
+    try server.start(io, fakehttp.wire("{\"access_token\":\"" ++ TEST_FRESH_ACCESS ++ "\",\"refresh_token\":\"" ++ TEST_FRESH_REFRESH ++ "\",\"expires_in\":3600}"));
+    defer server.stop();
+    var url_buf: [100]u8 = undefined;
+    ta.app.cf_oauth_token_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/token", .{server.port});
+
+    const Race = struct {
+        var held: std.atomic.Value(bool) = .init(false);
+        var release: std.atomic.Value(bool) = .init(false);
+        var started_logout: std.atomic.Value(bool) = .init(false);
+        var ended_logout: std.atomic.Value(bool) = .init(false);
+        var refreshed: std.atomic.Value(bool) = .init(false);
+        var logout_status: std.atomic.Value(u16) = .init(0);
+        fn hold() void {
+            held.store(true, .release);
+            while (!release.load(.acquire)) bu.sleepMs(5);
+        }
+        fn refresh(app: *App, user_id: u64) void {
+            if (resolveToken(app, user_id, std.testing.allocator)) |token| {
+                refreshed.store(std.mem.eql(u8, token.key, TEST_FRESH_ACCESS), .release);
+                std.testing.allocator.free(token.key);
+                std.testing.allocator.free(token.base_url);
+                if (token.account_id.len > 0) std.testing.allocator.free(token.account_id);
+            }
+        }
+        fn disconnect(app: *App, session_cookie: []const u8) void {
+            var web = httpz.testing.init(.{});
+            defer web.deinit();
+            web.header("cookie", session_cookie);
+            started_logout.store(true, .release);
+            logout(app, web.req, web.res) catch {};
+            logout_status.store(web.res.status, .release);
+            ended_logout.store(true, .release);
+        }
+    };
+    Race.held.store(false, .release);
+    Race.release.store(false, .release);
+    Race.started_logout.store(false, .release);
+    Race.ended_logout.store(false, .release);
+    Race.refreshed.store(false, .release);
+    Race.logout_status.store(0, .release);
+    test_before_curl = Race.hold;
+    defer test_before_curl = null;
+    const refresher = try std.Thread.spawn(.{}, Race.refresh, .{ &ta.app, uid });
+    var disconnecter: ?std.Thread = null;
+    defer {
+        Race.release.store(true, .release);
+        refresher.join();
+        if (disconnecter) |thread| thread.join();
+    }
+    var waited: u32 = 0;
+    while (!Race.held.load(.acquire) and waited < 5000) : (waited += 5) bu.sleepMs(5);
+    try std.testing.expect(Race.held.load(.acquire));
+    disconnecter = try std.Thread.spawn(.{}, Race.disconnect, .{ &ta.app, cookie });
+    waited = 0;
+    while (!Race.started_logout.load(.acquire) and waited < 5000) : (waited += 5) bu.sleepMs(5);
+    try std.testing.expect(Race.started_logout.load(.acquire));
+    bu.sleepMs(25);
+    try std.testing.expect(!Race.ended_logout.load(.acquire));
+    Race.release.store(true, .release);
+    waited = 0;
+    while ((!Race.ended_logout.load(.acquire) or !Race.refreshed.load(.acquire)) and waited < 10_000) : (waited += 5) bu.sleepMs(5);
+    try std.testing.expect(Race.ended_logout.load(.acquire));
+    try std.testing.expect(Race.refreshed.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 200), Race.logout_status.load(.acquire));
+    try std.testing.expect(ta.vault.resolveOAuth(uid, CF_PROVIDER, a) == null);
+    var scope_buf: [80]u8 = undefined;
+    const scope = try std.fmt.bufPrint(&scope_buf, "kv_{d}_" ++ CF_PROVIDER, .{uid});
+    const remaining = try ta.auth.nb.get(scope);
+    defer if (remaining) |value| a.free(value);
+    try std.testing.expect(remaining == null);
 }
 
 test "a server that moved off the redirect's port says why on the status, and refuses a login that could not finish" {

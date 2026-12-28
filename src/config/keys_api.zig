@@ -46,7 +46,7 @@ pub fn listKeys(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 pub fn delKey(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = requireUser(app, req, res) orelse return;
     const provider = req.param("provider") orelse return badReq(res, "no provider");
-    app.vault.del(u.id, provider);
+    app.vault.del(u.id, provider) catch return http.serverErr(res, "could not confirm the saved key was removed");
     try res.json(.{ .ok = true, .provider = provider, .deleted = true }, .{});
 }
 

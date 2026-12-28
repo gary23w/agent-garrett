@@ -89,15 +89,27 @@ pub const State = struct {
     created_at: i64 = 0,
 };
 
-pub const Phase = enum { off, installing, provisioning, starting, publishing, live, err };
+pub const Phase = enum { off, installing, provisioning, starting, publishing, live, stopping, err };
 
 /// The one live connector this process runs (a tunnel exposes the whole server, so there is one).
 const Live = struct {
     phase: Phase = .off,
     uid: u64 = 0,
     child: ?std.process.Child = null,
+    child_pid: ?u32 = null,
+    signal_handle: ?std.os.windows.HANDLE = null,
+    waiter_active: bool = false,
     started_at: i64 = 0,
     busy: bool = false,
+    // A start reserves its generation before its thread is launched. Off invalidates it immediately,
+    // while busy stays set until late provisioning has been reconciled; a replacement cannot race cleanup.
+    generation: u64 = 0,
+    worker_generation: u64 = 0,
+    stopping: bool = false,
+    stop_failed: bool = false,
+    delete_pending: bool = false,
+    closing: bool = false,
+    child_generation: u64 = 0,
     access: bool = false,
     /// Whether Cloudflare's resolver had published the hostname when the URL was shown (see awaitPublished).
     published: bool = false,
@@ -134,31 +146,32 @@ fn phaseName(p: Phase) []const u8 {
         .starting => "starting",
         .publishing => "publishing",
         .live => "live",
+        .stopping => "stopping",
         .err => "error",
     };
 }
 
-fn setPhase(io: std.Io, p: Phase) void {
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
-    live.phase = p;
-}
-
-fn setErr(io: std.Io, msg: []const u8) void {
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
+fn setErrLocked(msg: []const u8) void {
     live.phase = .err;
     const n = @min(msg.len, live.err.len);
     @memcpy(live.err[0..n], msg[0..n]);
     live.err_len = n;
 }
 
-fn setUrl(io: std.Io, url: []const u8) void {
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
+fn setUrlLocked(url: []const u8) void {
     const n = @min(url.len, live.url.len);
     @memcpy(live.url[0..n], url[0..n]);
     live.url_len = n;
+}
+
+fn localOrigin(buf: []u8, port: u16) ![]const u8 {
+    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{port});
+}
+
+fn ingressBody(a: std.mem.Allocator, hostname: []const u8, port: u16) ![]const u8 {
+    var origin_buf: [40]u8 = undefined;
+    const origin = try localOrigin(&origin_buf, port);
+    return std.fmt.allocPrint(a, "{{\"config\":{{\"ingress\":[{{\"hostname\":\"{s}\",\"service\":\"{s}\"}},{{\"service\":\"http_status:404\"}}]}}}}", .{ hostname, origin });
 }
 
 fn userDir(app: *App, uid: u64, buf: []u8) ?[]const u8 {
@@ -232,6 +245,41 @@ fn apiJson(app: *App, a: std.mem.Allocator, method: []const u8, url: []const u8,
     defer app.gpa.free(raw);
     return a.dupe(u8, raw) catch null;
 }
+
+const DeleteResult = enum { confirmed, unconfirmed };
+
+fn deleteReply(a: std.mem.Allocator, raw: []const u8) DeleteResult {
+    const at = std.mem.lastIndexOfScalar(u8, raw, '\n') orelse return .unconfirmed;
+    const code = raw[at + 1 ..];
+    if (code.len != 3) return .unconfirmed;
+    const status = std.fmt.parseInt(u16, code, 10) catch return .unconfirmed;
+    if (status == 404) return .confirmed;
+    const body = std.mem.trim(u8, raw[0..at], " \r\n\t");
+    if (status == 204 and body.len == 0) return .confirmed;
+    // An asynchronous acceptance or an HTTP error with a success-shaped body is not deletion proof.
+    if (status != 200) return .unconfirmed;
+    const result = std.json.parseFromSliceLeaky(Envelope, a, body, .{ .ignore_unknown_fields = true }) catch return .unconfirmed;
+    return if (result.success) .confirmed else .unconfirmed;
+}
+
+fn apiDelete(app: *App, a: std.mem.Allocator, url: []const u8, bearer: []const u8) DeleteResult {
+    // Preserve the existing pipe-only credential transport; only the public HTTP status is added to stdout.
+    const raw = cf_oauth.curl(.{
+        .gpa = app.gpa,
+        .io = app.io,
+        .scratch = app.data,
+        .body_prefix = ".cfoauth-body-",
+        .max_time_s = 30,
+        .stdout_limit = (1 << 20) + 4,
+        .extra = &.{ "--write-out", "\n%{http_code}" },
+    }, "DELETE", url, "", bearer, "application/json") orelse return .unconfirmed;
+    defer app.gpa.free(raw);
+    return deleteReply(a, raw);
+}
+
+const RemoteDelete = struct {
+    const request = apiDelete;
+};
 
 const Envelope = struct {
     success: bool = false,
@@ -346,7 +394,9 @@ fn sha256HexOfFile(io: std.Io, path: []const u8, out: *[64]u8) ?[]const u8 {
 
 /// The cloudflared to run: on PATH, or already fetched, or fetched now from Cloudflare's GitHub release
 /// (TLS via curl, hash recorded in the state and the log). Returns the path, or an error message.
-fn ensureBinary(app: *App, a: std.mem.Allocator, st: *State) union(enum) { path: []const u8, fail: []const u8 } {
+const BinaryResult = union(enum) { path: []const u8, fail: []const u8 };
+
+fn ensureBinary(app: *App, a: std.mem.Allocator, st: *State) BinaryResult {
     if (runs(app, &.{ "cloudflared", "--version" }, QUICK_S)) return .{ .path = "cloudflared" };
     var lb: [700]u8 = undefined;
     const local = localBinary(app, &lb) orelse return .{ .fail = "data dir path too long" };
@@ -400,8 +450,9 @@ const Tok = struct { key: []const u8, base_url: []const u8, account_id: []const 
 /// zones, and put Access in front when the account has a Zero Trust organization. Returns the tunnel token
 /// on success (caller seals it), or null with st.last_error set. Every step is idempotent against the ids
 /// already in `st`, so a second flip reuses what the first one made.
-fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: Tok, email: []const u8) ?[]const u8 {
+fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: Tok, email: []const u8, generation: ?u64) ?[]const u8 {
     _ = uid; // the state is already this user's; kept in the signature for symmetry with startChild
+    if (!provisionCurrent(app.io, generation)) return null;
     const root = app.cf_api_root;
     const acct = tok.account_id;
 
@@ -439,13 +490,15 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
         } else pick = 0;
         // A MOVE to another zone. The old hostname's DNS record and Access app live on the old zone, and nothing
         // would ever name them again: they come off the account before the zone id they are filed under goes.
-        retireHostname(app, a, st, tok);
+        if (!provisionCurrent(app.io, generation)) return null;
+        if (!retireHostname(app, a, st, tok)) return null;
         st.zone_id = z.result[pick.?].id;
         st.zone_name = z.result[pick.?].name;
         st.hostname = "";
     }
 
     // ---- 2. the tunnel itself
+    if (!provisionCurrent(app.io, generation)) return null;
     if (st.tunnel_id.len == 0) {
         var hb: [8]u8 = undefined;
         st.tunnel_name = std.fmt.allocPrint(a, "veil-{s}", .{hex4(app.io, &hb)}) catch return null;
@@ -469,6 +522,7 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     }
 
     // ---- 3. a hostname: the one asked for, else veil.<zone>, else veil-<hex>.<zone> when that is taken
+    if (!provisionCurrent(app.io, generation)) return null;
     if (st.hostname.len == 0) {
         const want = if (st.want_hostname.len > 0) st.want_hostname else (std.fmt.allocPrint(a, "veil.{s}", .{st.zone_name}) catch return null);
         const url = std.fmt.allocPrint(a, "{s}/zones/{s}/dns_records?name={s}", .{ root, st.zone_id, want }) catch return null;
@@ -489,7 +543,10 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
         // own record and its own Access app instead of borrowing the old name's.
         if (st.dns_record_id.len > 0 or st.access_app_id.len > 0) {
             const same = !taken and ours.len > 0 and std.mem.eql(u8, ours, st.dns_record_id);
-            if (!same) retireHostname(app, a, st, tok);
+            if (!same) {
+                if (!provisionCurrent(app.io, generation)) return null;
+                if (!retireHostname(app, a, st, tok)) return null;
+            }
         }
         if (taken) {
             var hb: [8]u8 = undefined;
@@ -501,9 +558,10 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     }
 
     // ---- 4. ingress: the hostname → this server, everything else → 404
+    if (!provisionCurrent(app.io, generation)) return null;
     {
         const url = std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}/configurations", .{ root, acct, st.tunnel_id }) catch return null;
-        const body = std.fmt.allocPrint(a, "{{\"config\":{{\"ingress\":[{{\"hostname\":\"{s}\",\"service\":\"http://127.0.0.1:{d}\"}},{{\"service\":\"http_status:404\"}}]}}}}", .{ st.hostname, server_port }) catch return null;
+        const body = ingressBody(a, st.hostname, server_port) catch return null;
         const raw = apiJson(app, a, "PUT", url, body, tok.key) orelse {
             st.last_error = "could not reach the Cloudflare API";
             return null;
@@ -516,6 +574,7 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     }
 
     // ---- 5. DNS: hostname → <tunnel>.cfargotunnel.com, proxied
+    if (!provisionCurrent(app.io, generation)) return null;
     if (st.dns_record_id.len == 0) {
         const url = std.fmt.allocPrint(a, "{s}/zones/{s}/dns_records", .{ root, st.zone_id }) catch return null;
         const body = std.fmt.allocPrint(a, "{{\"type\":\"CNAME\",\"name\":\"{s}\",\"content\":\"{s}.cfargotunnel.com\",\"proxied\":true,\"ttl\":1,\"comment\":\"veil tunnel\"}}", .{ st.hostname, st.tunnel_id }) catch return null;
@@ -540,11 +599,13 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     // ---- 6. Access in front: only the login's own email may pass. Best-effort — an account without a
     // Zero Trust organization simply reports "protected by your veil login" instead.
     if (st.access_app_id.len == 0 and email.len > 0) access: {
+        if (!provisionCurrent(app.io, generation)) return null;
         const ourl = std.fmt.allocPrint(a, "{s}/accounts/{s}/access/organizations", .{ root, acct }) catch break :access;
         const oraw = apiJson(app, a, "GET", ourl, "", tok.key) orelse break :access;
         const O = struct { success: bool = false, result: ?struct { auth_domain: []const u8 = "" } = null };
         const o = std.json.parseFromSliceLeaky(O, a, oraw, .{ .ignore_unknown_fields = true }) catch break :access;
         if (!o.success or o.result == null or o.result.?.auth_domain.len == 0) break :access;
+        if (!provisionCurrent(app.io, generation)) return null;
         // ZONE-level Access apps: the login carries zone-access.* (the account-level access.* ids are not
         // grantable to this client - probed live), and a named tunnel always has a zone.
         const aurl = std.fmt.allocPrint(a, "{s}/zones/{s}/access/apps", .{ root, st.zone_id }) catch break :access;
@@ -557,6 +618,7 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
             break :access;
         }
         st.access_app_id = ap.result.?.id;
+        if (!provisionCurrent(app.io, generation)) return null;
         const purl = std.fmt.allocPrint(a, "{s}/zones/{s}/access/apps/{s}/policies", .{ root, st.zone_id, st.access_app_id }) catch break :access;
         var eb: std.ArrayListUnmanaged(u8) = .empty;
         eb.appendSlice(a, "{\"name\":\"owner only\",\"decision\":\"allow\",\"precedence\":1,\"include\":[{\"email\":{\"email\":") catch break :access;
@@ -568,6 +630,7 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     }
 
     // ---- 7. the connector's token
+    if (!provisionCurrent(app.io, generation)) return null;
     const turl = std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}/token", .{ root, acct, st.tunnel_id }) catch return null;
     const traw = apiJson(app, a, "GET", turl, "", tok.key) orelse {
         st.last_error = "could not reach the Cloudflare API";
@@ -585,44 +648,62 @@ fn provisionNamed(app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: To
     return k.result;
 }
 
-/// Take the current hostname off the account: its Access application, then its DNS record, both filed under
-/// `st.zone_id`. Best-effort like `deprovision` - a refusal is logged with the API's words and never stops the
-/// caller - and the ids are forgotten either way, so provisioning makes both anew for whatever name comes next.
-fn retireHostname(app: *App, a: std.mem.Allocator, st: *State, tok: Tok) void {
-    const root = app.cf_api_root;
-    if (st.zone_id.len > 0) {
-        if (st.access_app_id.len > 0) {
-            if (std.fmt.allocPrint(a, "{s}/zones/{s}/access/apps/{s}", .{ root, st.zone_id, st.access_app_id })) |u| {
-                const msg = if (apiJson(app, a, "DELETE", u, "", tok.key)) |r| firstError(a, r) else "could not reach the Cloudflare API";
-                if (msg.len > 0) log.warn("the Access application {s} was not removed from the account ({s})", .{ st.access_app_id, msg });
-            } else |_| {}
-        }
-        if (st.dns_record_id.len > 0) {
-            if (std.fmt.allocPrint(a, "{s}/zones/{s}/dns_records/{s}", .{ root, st.zone_id, st.dns_record_id })) |u| {
-                const msg = if (apiJson(app, a, "DELETE", u, "", tok.key)) |r| firstError(a, r) else "could not reach the Cloudflare API";
-                if (msg.len > 0) log.warn("the DNS record {s} was not removed from the account ({s})", .{ st.dns_record_id, msg });
-            } else |_| {}
-        }
-    }
-    st.dns_record_id = "";
-    st.access_app_id = "";
-    st.access_policy_id = "";
+fn provisionCurrent(io: std.Io, generation: ?u64) bool {
+    return if (generation) |g| startupCurrent(io, g) else true;
 }
 
-/// Tear the account side down (delete). Best-effort, in dependency order; the state is cleared regardless.
-fn deprovision(app: *App, a: std.mem.Allocator, st: *State, tok: Tok) void {
-    retireHostname(app, a, st, tok);
+/// Take the current hostname off the account: its Access application, then its DNS record, both filed under
+/// `st.zone_id`. Only confirmed removals clear their ids; a partial failure keeps the remaining ids for retry.
+fn retireHostname(app: *App, a: std.mem.Allocator, st: *State, tok: Tok) bool {
+    return retireHostnameWith(RemoteDelete, app, a, st, tok);
+}
+
+fn retireHostnameWith(comptime Remote: type, app: *App, a: std.mem.Allocator, st: *State, tok: Tok) bool {
+    const root = app.cf_api_root;
+    if (st.zone_id.len == 0 and (st.access_app_id.len > 0 or st.dns_record_id.len > 0)) {
+        st.last_error = "the hostname's Cloudflare zone is missing; its saved resource ids were retained for review";
+        return false;
+    }
+    var confirmed = true;
+    if (st.access_app_id.len > 0) {
+        const url = std.fmt.allocPrint(a, "{s}/zones/{s}/access/apps/{s}", .{ root, st.zone_id, st.access_app_id }) catch return false;
+        if (Remote.request(app, a, url, tok.key) == .confirmed) {
+            st.access_app_id = "";
+            st.access_policy_id = "";
+        } else confirmed = false;
+    }
+    if (st.dns_record_id.len > 0) {
+        const url = std.fmt.allocPrint(a, "{s}/zones/{s}/dns_records/{s}", .{ root, st.zone_id, st.dns_record_id }) catch return false;
+        if (Remote.request(app, a, url, tok.key) == .confirmed) st.dns_record_id = "" else confirmed = false;
+    }
+    if (!confirmed) st.last_error = "Cloudflare did not confirm removal of every hostname resource; remaining ids and credentials were retained for retry";
+    return confirmed;
+}
+
+/// Tear the account side down in dependency order. Failed or unknown steps retain their ids and credentials.
+fn deprovision(app: *App, a: std.mem.Allocator, st: *State, tok: Tok) bool {
+    return deprovisionWith(RemoteDelete, app, a, st, tok);
+}
+
+fn deprovisionWith(comptime Remote: type, app: *App, a: std.mem.Allocator, st: *State, tok: Tok) bool {
+    if (!retireHostnameWith(Remote, app, a, st, tok)) return false;
     const root = app.cf_api_root;
     const acct = tok.account_id;
     if (st.tunnel_id.len > 0) {
-        if (std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}/connections", .{ root, acct, st.tunnel_id })) |u| {
-            _ = apiJson(app, a, "DELETE", u, "", tok.key);
-        } else |_| {}
-        if (std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}", .{ root, acct, st.tunnel_id })) |u| {
-            _ = apiJson(app, a, "DELETE", u, "", tok.key);
-        } else |_| {}
+        const connections = std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}/connections", .{ root, acct, st.tunnel_id }) catch return false;
+        if (Remote.request(app, a, connections, tok.key) != .confirmed) {
+            st.last_error = "Cloudflare did not confirm removal of the tunnel connections; ids and credentials were retained for retry";
+            return false;
+        }
+        const tunnel = std.fmt.allocPrint(a, "{s}/accounts/{s}/cfd_tunnel/{s}", .{ root, acct, st.tunnel_id }) catch return false;
+        if (Remote.request(app, a, tunnel, tok.key) != .confirmed) {
+            st.last_error = "Cloudflare did not confirm removal of the tunnel; ids and credentials were retained for retry";
+            return false;
+        }
+        st.tunnel_id = "";
+        st.tunnel_name = "";
     }
-    st.* = .{};
+    return true;
 }
 
 // ------------------------------------------------------------------------------------------ the child
@@ -674,41 +755,129 @@ fn publishedAtCloudflare(app: *App, a: std.mem.Allocator, host: []const u8) bool
 /// for trycloudflare.com's negative TTL: 1800 seconds. Measured on the dev machine: a probe 4 s after
 /// registration left the address unreachable for half an hour; the next address, published 9 s in and
 /// asked by nobody until then, resolved everywhere at once. So nothing asks until Cloudflare says yes.
-fn awaitPublished(app: *App, a: std.mem.Allocator, host: []const u8) bool {
+fn awaitPublished(app: *App, a: std.mem.Allocator, host: []const u8, generation: u64) bool {
     if (host.len == 0) return false;
     const t0 = nowS(app.io);
     while (nowS(app.io) - t0 < PUBLISH_BUDGET_S) {
-        if (exited.load(.monotonic)) return false;
+        if (!startupCurrent(app.io, generation) or exited.load(.monotonic)) return false;
         if (publishedAtCloudflare(app, a, host)) return true;
         bu.sleepMs(3000);
     }
     return false;
 }
 
-fn waiter(io: std.Io) void {
-    if (live.child) |*c| {
-        _ = c.wait(io) catch {};
-    }
+fn childMatchesLocked(generation: u64) bool {
+    return live.child_generation == generation and live.child != null;
+}
+
+fn releaseChildLocked(generation: u64) void {
+    if (!childMatchesLocked(generation)) return;
+    if (builtin.os.tag == .windows) if (live.signal_handle) |handle| std.os.windows.CloseHandle(handle);
+    live.signal_handle = null;
+    live.child = null;
+    live.child_pid = null;
+    live.waiter_active = false;
     exited.store(true, .monotonic);
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
-    if (live.phase == .live or live.phase == .starting or live.phase == .publishing) {
-        live.phase = .err;
-        const m = "cloudflared exited - see cf_tunnel.log in the user's data dir";
-        @memcpy(live.err[0..m.len], m);
-        live.err_len = m.len;
+    if (live.generation == generation and (live.phase == .live or live.phase == .starting or live.phase == .publishing)) {
+        setErrLocked("cloudflared exited - see cf_tunnel.log in the user's data dir");
+    }
+}
+
+const ProcessState = enum { alive, dead, unknown };
+
+fn waitHandle(handle: std.os.windows.HANDLE) ProcessState {
+    return switch (WindowsProcess.WaitForSingleObject(handle, 0)) {
+        0 => .dead,
+        0x102 => .alive,
+        else => .unknown,
+    };
+}
+
+// On POSIX, a nonblocking wait and the following signal share mu. An owned child cannot be
+// reaped between them, so the pid still names that child. No other code waits for this POSIX child.
+// On Windows, the duplicate handle stays pinned even after Child.wait closes its original handle.
+fn pollChildLocked(io: std.Io, generation: u64) ProcessState {
+    if (!childMatchesLocked(generation)) return .dead;
+    const child = &live.child.?;
+    if (builtin.os.tag == .windows) {
+        const handle = live.signal_handle orelse if (!live.waiter_active) child.id else null;
+        const state = waitHandle(handle orelse return .unknown);
+        if (state != .dead) return state;
+        if (live.waiter_active) return .alive; // the sole Windows reaper has not released its slot yet
+        if (child.id != null) _ = child.wait(io) catch return .unknown;
+        releaseChildLocked(generation);
+        return .dead;
+    } else {
+        // startChild ignores all three streams and does not request rusage. Native waitpid therefore
+        // owns the entire POSIX cleanup; calling Child.wait after this would be a second reap.
+        std.debug.assert(child.stdin == null and child.stdout == null and child.stderr == null and !child.request_resource_usage_statistics);
+        const pid = child.id orelse return .unknown;
+        var status: c_int = 0;
+        const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (result == 0) return .alive;
+        if (result == pid) {
+            child.id = null;
+            releaseChildLocked(generation);
+            return .dead;
+        }
+        // ECHILD or any other failure is not ownership evidence. In particular, never signal a
+        // potentially reused pid after losing the wait relationship.
+        return .unknown;
+    }
+}
+
+const ProcessSignals = struct {
+    fn send(child: *std.process.Child, handle: ?std.os.windows.HANDLE, watcher: bool, force: bool) void {
+        if (builtin.os.tag == .windows) {
+            const stable = handle orelse if (!watcher) child.id else null;
+            if (stable) |h| _ = WindowsProcess.TerminateProcess(h, 1);
+        } else {
+            _ = std.c.kill(child.id.?, if (force) .KILL else .TERM);
+        }
+    }
+};
+
+fn signalChildLocked(comptime Signals: type, generation: u64, force: bool) void {
+    if (!childMatchesLocked(generation)) return;
+    Signals.send(&live.child.?, live.signal_handle, live.waiter_active, force);
+}
+
+fn waiter(io: std.Io, generation: u64) void {
+    if (builtin.os.tag == .windows) {
+        mu.lockUncancelable(io);
+        const child = if (childMatchesLocked(generation)) &live.child.? else null;
+        mu.unlock(io);
+        if (child) |c| {
+            while (true) {
+                _ = c.wait(io) catch {
+                    bu.sleepMs(100);
+                    continue;
+                };
+                break;
+            }
+        }
+        mu.lockUncancelable(io);
+        defer mu.unlock(io);
+        releaseChildLocked(generation);
+    } else {
+        while (true) {
+            mu.lockUncancelable(io);
+            const state = pollChildLocked(io, generation);
+            mu.unlock(io);
+            if (state == .dead) return;
+            bu.sleepMs(100);
+        }
     }
 }
 
 /// Spawn the connector and watch its log until it registers (named: the LIVE_MARK line; quick: the
 /// trycloudflare address) or the budget runs out. Returns null on success, else the error.
-fn startChild(app: *App, a: std.mem.Allocator, uid: u64, st: *State, token: ?[]const u8) ?[]const u8 {
+fn startChild(app: *App, a: std.mem.Allocator, uid: u64, st: *State, token: ?[]const u8, generation: u64) ?[]const u8 {
     const io = app.io;
     var lb: [700]u8 = undefined;
     const logp = logPath(app, uid, &lb) orelse return "data dir path too long";
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logp, .data = "" }) catch {};
     var port_b: [40]u8 = undefined;
-    const origin = std.fmt.bufPrint(&port_b, "http://127.0.0.1:{d}", .{server_port}) catch return "oom";
+    const origin = localOrigin(&port_b, server_port) catch return "oom";
     const base = environ_ptr orelse return "the tunnel was not configured at boot (no environment)";
     var env = base.clone(app.gpa) catch return "oom";
     defer env.deinit();
@@ -716,7 +885,6 @@ fn startChild(app: *App, a: std.mem.Allocator, uid: u64, st: *State, token: ?[]c
     defer argv.deinit(app.gpa);
     var pb2: [700]u8 = undefined;
     const pidp = pidPath(app, uid, &pb2) orelse return "data dir path too long";
-    std.Io.Dir.cwd().deleteFile(io, pidp) catch {};
     argv.appendSlice(app.gpa, &.{ st.binary, "tunnel", "--no-autoupdate", "--logfile", logp, "--pidfile", pidp }) catch return "oom";
     if (token) |t| {
         // THE TOKEN RIDES THE ENVIRONMENT. `--token` on the argv would show it to every process on the
@@ -726,30 +894,46 @@ fn startChild(app: *App, a: std.mem.Allocator, uid: u64, st: *State, token: ?[]c
     } else {
         argv.appendSlice(app.gpa, &.{ "--url", origin }) catch return "oom";
     }
-    exited.store(false, .monotonic);
-    var child = std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-        .environ_map = &env,
-        .create_no_window = true,
-    }) catch return "could not start cloudflared";
     {
         mu.lockUncancelable(io);
         defer mu.unlock(io);
-        live.child = child;
+        // The last cancellation check and the actual spawn share Off's mutex. Once Off returns,
+        // this generation cannot create a connector, even if an install/provision call finished late.
+        if (!startupCurrentLocked(generation)) return "tunnel start cancelled";
+        if (live.child != null) return "the previous cloudflared connector has not stopped";
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logp, .data = "" }) catch {};
+        std.Io.Dir.cwd().deleteFile(io, pidp) catch {};
+        live.child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .environ_map = &env,
+            .create_no_window = true,
+        }) catch return "could not start cloudflared";
+        exited.store(false, .monotonic);
+        live.child_generation = generation;
+        live.child_pid = childPid(&live.child.?);
+        if (builtin.os.tag == .windows) {
+            live.signal_handle = duplicateChildHandle(&live.child.?) orelse return "could not pin the connector process handle";
+        }
         live.started_at = nowS(io);
         live.uid = uid;
         live.phase = .starting;
+        live.waiter_active = true;
+        const th = vthread.spawn("tunnel-wait", waiter, .{ io, generation }) catch {
+            live.waiter_active = false;
+            // The caller's bounded stop owns cleanup when no watcher was launched. Keep the stable
+            // process identity; neither a raw pid nor Child.kill may race a Windows watcher.
+            return "could not start the connector watcher thread";
+        };
+        th.detach();
     }
-    child = undefined;
-    const th = vthread.spawn("tunnel-wait", waiter, .{io}) catch null;
-    if (th) |t| t.detach();
 
     // watch the log
     const t0 = nowS(io);
     while (nowS(io) - t0 < START_BUDGET_S) {
+        if (!startupCurrent(io, generation)) return "tunnel start cancelled";
         if (exited.load(.monotonic)) break;
         if (std.Io.Dir.cwd().readFileAlloc(io, logp, a, .limited(LOG_CAP))) |text| {
             if (token != null) {
@@ -782,139 +966,322 @@ test "a quick tunnel hostname alone does not establish Cloudflare connectivity" 
     try std.testing.expect(connectionRegistered("INF Registered tunnel connection connIndex=0 protocol=http2\n"));
 }
 
-/// The connector's pid from its pidfile, or null.
-fn readPid(app: *App, uid: u64) ?u32 {
+const PidRecord = union(enum) { absent, unknown, pid: u32 };
+
+fn readPidRecord(app: *App, uid: u64) PidRecord {
     var pb: [700]u8 = undefined;
-    const pidp = pidPath(app, uid, &pb) orelse return null;
-    const raw = std.Io.Dir.cwd().readFileAlloc(app.io, pidp, app.gpa, .limited(64)) catch return null;
+    const pidp = pidPath(app, uid, &pb) orelse return .unknown;
+    const raw = std.Io.Dir.cwd().readFileAlloc(app.io, pidp, app.gpa, .limited(64)) catch |err| return if (err == error.FileNotFound) .absent else .unknown;
     defer app.gpa.free(raw);
-    return std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \r\n\t"), 10) catch null;
+    const pid = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \r\n\t"), 10) catch return .unknown;
+    return if (pid == 0) .unknown else .{ .pid = pid };
 }
 
-/// Is a process with this pid alive? tasklist on Windows, kill -0 elsewhere.
-fn pidAlive(app: *App, pid: u32) bool {
-    var b: [24]u8 = undefined;
-    const ps = std.fmt.bufPrint(&b, "{d}", .{pid}) catch return false;
+fn readPid(app: *App, uid: u64) ?u32 {
+    return switch (readPidRecord(app, uid)) {
+        .pid => |pid| pid,
+        else => null,
+    };
+}
+
+const WindowsProcess = struct {
+    extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) u32;
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) std.os.windows.HANDLE;
+    extern "kernel32" fn DuplicateHandle(source_process: std.os.windows.HANDLE, source: std.os.windows.HANDLE, target_process: std.os.windows.HANDLE, target: *std.os.windows.HANDLE, access: u32, inherit: i32, options: u32) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(handle: std.os.windows.HANDLE, timeout: u32) callconv(.winapi) u32;
+    extern "kernel32" fn TerminateProcess(handle: std.os.windows.HANDLE, code: u32) callconv(.winapi) i32;
+    extern "kernel32" fn OpenProcess(access: u32, inherit: i32, pid: u32) callconv(.winapi) ?std.os.windows.HANDLE;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+};
+
+fn childPid(child: *const std.process.Child) ?u32 {
+    const id = child.id orelse return null;
+    const pid: u32 = if (builtin.os.tag == .windows) WindowsProcess.GetProcessId(id) else @intCast(id);
+    return if (pid == 0) null else pid;
+}
+
+fn duplicateChildHandle(child: *const std.process.Child) ?std.os.windows.HANDLE {
+    const process = WindowsProcess.GetCurrentProcess();
+    var duplicate: std.os.windows.HANDLE = undefined;
+    if (WindowsProcess.DuplicateHandle(process, child.id orelse return null, process, &duplicate, 0, 0, 2) == 0) return null;
+    return duplicate;
+}
+
+// A legacy pidfile is not proof of ownership. It may be stale or name a reused pid; only positively
+// absent processes can be forgotten. Never send a destructive signal through this path.
+fn legacyPidState(pid: u32) ProcessState {
+    if (pid == 0) return .unknown;
     if (builtin.os.tag == .windows) {
-        var fb: [40]u8 = undefined;
-        const filt = std.fmt.bufPrint(&fb, "PID eq {d}", .{pid}) catch return false;
-        const r = std.process.run(app.gpa, app.io, .{ .argv = &.{ "tasklist", "/FI", filt, "/NH" }, .stdout_limit = .limited(8 << 10) }) catch return false;
-        defer app.gpa.free(r.stdout);
-        defer app.gpa.free(r.stderr);
-        return std.mem.indexOf(u8, r.stdout, "cloudflared") != null;
+        const handle = WindowsProcess.OpenProcess(0x00100000, 0, pid) orelse
+            return if (WindowsProcess.GetLastError() == 87) .dead else .unknown;
+        defer std.os.windows.CloseHandle(handle);
+        return waitHandle(handle);
+    } else {
+        const native_pid = std.math.cast(std.c.pid_t, pid) orelse return .unknown;
+        return switch (std.c.errno(std.c.kill(native_pid, @enumFromInt(0)))) {
+            .SUCCESS => .alive,
+            .SRCH => .dead,
+            else => .unknown,
+        };
     }
-    return runs(app, &.{ "kill", "-0", ps }, QUICK_S);
 }
 
-/// OFF MEANS OFF, VERIFIED. Zig's Windows kill issues NtTerminateProcess and ignores a refusal; observed live,
-/// "off" was reported while the connector kept serving the URL. So the stop kills by PID from the pidfile
-/// (taskkill /T /F, or kill -TERM then -KILL), keeps the in-process kill as well, and then POLLS until the
-/// process is gone. Returns the pid still alive, or null when the connector is verifiably dead.
+/// Stop only this generation's owned child and positively verify its exit. A pidfile from a previous
+/// process is never enough authority to kill a process. Unknown status preserves it and reports an error.
 fn killChild(app: *App, uid: u64) ?u32 {
+    return stopChildWith(struct {
+        const state = legacyPidState;
+    }, app, uid);
+}
+
+fn stopChildWith(comptime Legacy: type, app: *App, uid: u64) ?u32 {
     const io = app.io;
-    const pid = readPid(app, uid);
     mu.lockUncancelable(io);
-    if (live.child) |*c| c.kill(io);
+    const generation: ?u64 = if (live.child != null) live.child_generation else null;
+    const managed_pid = live.child_pid orelse 0;
     mu.unlock(io);
-    if (pid) |p| {
-        var b: [24]u8 = undefined;
-        const ps = std.fmt.bufPrint(&b, "{d}", .{p}) catch "0";
-        if (builtin.os.tag == .windows) {
-            _ = runs(app, &.{ "taskkill", "/PID", ps, "/T", "/F" }, QUICK_S);
-        } else {
-            _ = runs(app, &.{ "kill", "-TERM", ps }, QUICK_S);
-        }
-    }
-    var still: ?u32 = null;
-    if (pid) |p| {
+    if (generation) |g| {
         var tries: usize = 0;
-        while (tries < 50 and pidAlive(app, p)) : (tries += 1) {
-            if (tries == 20 and builtin.os.tag != .windows) {
-                var b: [24]u8 = undefined;
-                _ = runs(app, &.{ "kill", "-KILL", std.fmt.bufPrint(&b, "{d}", .{p}) catch "0" }, QUICK_S);
-            }
+        while (tries < 50) : (tries += 1) {
+            mu.lockUncancelable(io);
+            const state = pollChildLocked(io, g);
+            if (state == .alive and (tries == 0 or tries == 20)) signalChildLocked(ProcessSignals, g, tries >= 20);
+            mu.unlock(io);
+            if (state == .dead) break;
+            if (state == .unknown) return managed_pid;
             bu.sleepMs(100);
         }
-        if (pidAlive(app, p)) still = p;
+        mu.lockUncancelable(io);
+        const state = pollChildLocked(io, g);
+        mu.unlock(io);
+        if (state != .dead) return managed_pid;
+    } else switch (readPidRecord(app, uid)) {
+        .absent => {},
+        .unknown => return 0,
+        .pid => |saved| if (Legacy.state(saved) != .dead) return saved,
     }
-    var waited: usize = 0;
-    while (!exited.load(.monotonic) and live.child != null and waited < 30) : (waited += 1) bu.sleepMs(100);
     mu.lockUncancelable(io);
     defer mu.unlock(io);
-    live.child = null;
     live.url_len = 0;
-    if (still == null) {
-        var pb: [700]u8 = undefined;
-        if (pidPath(app, uid, &pb)) |pp| std.Io.Dir.cwd().deleteFile(io, pp) catch {};
-    }
-    return still;
+    var pb: [700]u8 = undefined;
+    if (pidPath(app, uid, &pb)) |pp| std.Io.Dir.cwd().deleteFile(io, pp) catch {};
+    return null;
 }
 
 // ------------------------------------------------------------------------------------------ on / off
+fn startupCurrentLocked(generation: u64) bool {
+    return live.busy and live.worker_generation == generation and live.generation == generation and !live.closing;
+}
+
+fn startupCurrent(io: std.Io, generation: u64) bool {
+    mu.lockUncancelable(io);
+    defer mu.unlock(io);
+    return startupCurrentLocked(generation);
+}
+
+fn reserveStartLocked(uid: u64) ?u64 {
+    if (live.busy or live.stopping or live.closing) return null;
+    live.generation +%= 1;
+    live.worker_generation = live.generation;
+    live.busy = true;
+    live.uid = uid;
+    live.delete_pending = false;
+    live.stop_failed = false;
+    live.phase = .installing;
+    live.err_len = 0;
+    live.url_len = 0;
+    live.published = false;
+    live.access = false;
+    return live.generation;
+}
+
+fn saveStartup(app: *App, uid: u64, generation: u64, st: State, phase: ?Phase) bool {
+    mu.lockUncancelable(app.io);
+    defer mu.unlock(app.io);
+    if (!startupCurrentLocked(generation)) return false;
+    writeState(app, uid, st);
+    if (phase) |p| live.phase = p;
+    if (st.last_error.len > 0) setErrLocked(st.last_error);
+    return true;
+}
+
+const ProductionStart = struct {
+    const token = cf_oauth.resolveToken;
+    const profile = cf_oauth.readProfile;
+    const provision = provisionNamed;
+    const start = startChild;
+    const published = awaitPublished;
+    const remove = deprovision;
+    const stop = killChild;
+
+    fn binary(app: *App, a: std.mem.Allocator, _: u64, st: *State) BinaryResult {
+        return ensureBinary(app, a, st);
+    }
+
+    fn saveToken(app: *App, uid: u64, credential: []const u8) void {
+        app.vault.put(uid, TOKEN_PROVIDER, credential, "") catch |e| log.warn("tunnel token could not be sealed into the vault ({t}); it is not persisted", .{e});
+    }
+
+    fn forgetToken(app: *App, uid: u64) bool {
+        app.vault.del(uid, TOKEN_PROVIDER) catch return false;
+        return true;
+    }
+};
+
+fn deleteTunnel(comptime Ops: type, app: *App, a: std.mem.Allocator, uid: u64, st: *State, tok: ?Tok) bool {
+    const previous = st.*;
+    const has_resources = st.tunnel_id.len > 0 or st.dns_record_id.len > 0 or st.access_app_id.len > 0;
+    var cleanup_tok = tok;
+    if (has_resources and cleanup_tok == null) {
+        // Off may cancel a reserved worker before it has resolved the account token at all.
+        if (Ops.token(app, uid, a)) |t| cleanup_tok = .{ .key = t.key, .base_url = t.base_url, .account_id = t.account_id };
+    }
+    if (has_resources) {
+        const t = cleanup_tok orelse {
+            st.want_on = false;
+            st.last_error = "the connector is stopped, but its Cloudflare resources could not be removed; reconnect to Cloudflare and retry Delete";
+            return false;
+        };
+        if (!Ops.remove(app, a, st, t)) {
+            st.want_on = false;
+            if (st.last_error.len == 0) st.last_error = "Cloudflare resource removal could not be confirmed; ids and credentials were retained for retry";
+            return false;
+        }
+    }
+    if (!Ops.forgetToken(app, uid)) {
+        st.* = previous;
+        st.want_on = false;
+        st.last_error = "the connector is stopped, but removal of its saved tunnel token could not be confirmed; retry Delete";
+        return false;
+    }
+    st.* = .{};
+    return true;
+}
+
+// A cancelled worker owns its partially provisioned state until it finishes. Off does not delete a stale
+// on-disk snapshot while an API reply is still adding ids, and a new On cannot reuse those ids mid-cleanup.
+fn finishStartup(comptime Ops: type, app: *App, a: std.mem.Allocator, uid: u64, generation: u64, st: *State, tok: ?Tok) void {
+    while (true) {
+        mu.lockUncancelable(app.io);
+        if (!live.busy or live.worker_generation != generation) {
+            mu.unlock(app.io);
+            return;
+        }
+        if (live.stopping) {
+            mu.unlock(app.io);
+            bu.sleepMs(10);
+            continue;
+        }
+        if (live.generation == generation) {
+            live.busy = false;
+            mu.unlock(app.io);
+            return;
+        }
+        const deleting = live.delete_pending and !live.stop_failed;
+        const closing = live.closing;
+        mu.unlock(app.io);
+        // No replacement can start while busy is held. A delete requested during a late API result uses
+        // this worker's complete ids; a normal Off keeps them for reuse rather than deleting an old tunnel.
+        const deleted = !deleting or deleteTunnel(Ops, app, a, uid, st, tok);
+        mu.lockUncancelable(app.io);
+        if (live.stopping or (!deleting and live.delete_pending and !live.stop_failed)) {
+            mu.unlock(app.io);
+            continue;
+        }
+        if (!closing) st.want_on = false;
+        if (!deleted) {
+            live.stop_failed = true;
+            setErrLocked(st.last_error);
+        } else st.last_error = if (live.stop_failed) live.err[0..live.err_len] else "";
+        writeState(app, uid, st.*);
+        live.busy = false;
+        live.delete_pending = false;
+        if (!live.stop_failed and live.child == null) {
+            live.phase = .off;
+            live.err_len = 0;
+        }
+        live.url_len = 0;
+        live.published = false;
+        live.access = false;
+        mu.unlock(app.io);
+        return;
+    }
+}
+
 /// Bring the tunnel up for `uid` (the owner). Every refusal is a sentence the status shows.
 pub fn turnOn(app: *App, uid: u64) void {
+    turnOnAt(app, uid, null);
+}
+
+fn turnOnAt(app: *App, uid: u64, expected: ?u64) void {
+    mu.lockUncancelable(app.io);
+    const generation = if (expected == null or live.generation == expected.?) reserveStartLocked(uid) else null;
+    mu.unlock(app.io);
+    runStartup(ProductionStart, app, uid, generation orelse return);
+}
+
+fn runStartup(comptime Ops: type, app: *App, uid: u64, generation: u64) void {
     const io = app.io;
-    {
-        mu.lockUncancelable(io);
-        defer mu.unlock(io);
-        if (live.busy) return;
-        live.busy = true;
-        live.err_len = 0;
-    }
-    defer {
-        mu.lockUncancelable(io);
-        live.busy = false;
-        mu.unlock(io);
-    }
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    mu.lockUncancelable(io);
     var st = readState(app, uid, a);
+    mu.unlock(io);
+    var saved_tok: ?Tok = null;
+    defer finishStartup(Ops, app, a, uid, generation, &st, saved_tok);
+    if (!startupCurrent(io, generation)) return;
     st.want_on = true;
     st.last_error = "";
 
     if (app.open_registration) {
         st.last_error = "open registration is on: anyone who found the URL could create an account. Close it (NL_OPEN_REGISTRATION=0) and flip the switch again";
-        writeState(app, uid, st);
-        setErr(io, st.last_error);
+        _ = saveStartup(app, uid, generation, st, .err);
         return;
     }
-    const tok = cf_oauth.resolveToken(app, uid, a) orelse {
+    const tok = Ops.token(app, uid, a) orelse {
         st.last_error = "not connected to Cloudflare - log in with Cloudflare first";
-        writeState(app, uid, st);
-        setErr(io, st.last_error);
+        _ = saveStartup(app, uid, generation, st, .err);
         return;
     };
-    const prof = cf_oauth.readProfile(app, uid, a) orelse cf_oauth.Profile{};
+    saved_tok = .{ .key = tok.key, .base_url = tok.base_url, .account_id = tok.account_id };
+    const prof = Ops.profile(app, uid, a) orelse cf_oauth.Profile{};
 
-    setPhase(io, .installing);
-    switch (ensureBinary(app, a, &st)) {
+    if (!saveStartup(app, uid, generation, st, .installing)) return;
+    switch (Ops.binary(app, a, uid, &st)) {
         .path => |p| st.binary = p,
         .fail => |m| {
             st.last_error = m;
-            writeState(app, uid, st);
-            setErr(io, m);
+            _ = saveStartup(app, uid, generation, st, .err);
             return;
         },
     }
-    writeState(app, uid, st);
+    if (!saveStartup(app, uid, generation, st, null)) return;
 
     // a connector left over from a previous server instance must not run beside the new one
-    if (readPid(app, uid)) |old| if (pidAlive(app, old)) {
-        _ = killChild(app, uid);
-    };
+    // Stop any current/previous connector, including one not yet able to write its pidfile.
+    if (Ops.stop(app, uid) != null) {
+        st.last_error = "the previous cloudflared connector could not be stopped";
+        _ = saveStartup(app, uid, generation, st, .err);
+        return;
+    }
 
-    setPhase(io, .provisioning);
+    if (!saveStartup(app, uid, generation, st, .provisioning)) return;
     var token: ?[]const u8 = null;
     if (st.use_domain) {
         st.mode = "named";
-        if (provisionNamed(app, a, uid, &st, .{ .key = tok.key, .base_url = tok.base_url, .account_id = tok.account_id }, prof.email)) |t| {
+        if (Ops.provision(app, a, uid, &st, saved_tok.?, prof.email, generation)) |t| {
             token = t;
-            app.vault.put(uid, TOKEN_PROVIDER, t, "") catch |e| log.warn("tunnel token could not be sealed into the vault ({t}); it is not persisted", .{e});
+            mu.lockUncancelable(io);
+            if (!startupCurrentLocked(generation)) {
+                mu.unlock(io);
+                return;
+            }
+            Ops.saveToken(app, uid, t);
+            mu.unlock(io);
         } else {
             if (st.last_error.len == 0) st.last_error = "provisioning the tunnel on your account failed";
-            writeState(app, uid, st);
-            setErr(io, st.last_error);
+            _ = saveStartup(app, uid, generation, st, .err);
             return;
         }
     } else {
@@ -923,71 +1290,119 @@ pub fn turnOn(app: *App, uid: u64) void {
         st.mode = "quick";
         st.url = "";
     }
-    writeState(app, uid, st);
+    if (!saveStartup(app, uid, generation, st, null)) return;
 
-    if (startChild(app, a, uid, &st, token)) |err| {
-        _ = killChild(app, uid);
+    if (Ops.start(app, a, uid, &st, token, generation)) |err| {
+        _ = Ops.stop(app, uid);
         st.last_error = err;
-        writeState(app, uid, st);
-        setErr(io, err);
+        _ = saveStartup(app, uid, generation, st, .err);
         return;
     }
-    writeState(app, uid, st);
     // HOLD THE ADDRESS BACK until Cloudflare's own resolver publishes it. The first DNS query from this
     // network decides whether the URL works for the next half hour (see awaitPublished) - so nothing, not
     // the status poll, not the owner's browser, gets to ask before Cloudflare answers.
-    setPhase(io, .publishing);
-    const published = awaitPublished(app, a, publicHost(&st));
+    if (!saveStartup(app, uid, generation, st, .publishing)) return;
+    const published = Ops.published(app, a, publicHost(&st), generation);
     if (exited.load(.monotonic)) {
         st.last_error = "cloudflared exited while the address was being published - see cf_tunnel.log in the user's data dir";
-        writeState(app, uid, st);
-        setErr(io, st.last_error);
+        _ = saveStartup(app, uid, generation, st, .err);
         return;
     }
     {
         mu.lockUncancelable(io);
         defer mu.unlock(io);
+        if (!startupCurrentLocked(generation) or exited.load(.monotonic)) return;
         live.phase = .live;
         live.published = published;
         live.access = accessGuarded(&st);
         const ml = @min(st.mode.len, live.mode.len);
         @memcpy(live.mode[0..ml], st.mode[0..ml]);
         live.mode_len = ml;
+        setUrlLocked(st.url);
     }
-    setUrl(io, st.url);
     log.info("Cloudflare tunnel: {s}  ({s}{s}{s})", .{ st.url, if (std.mem.eql(u8, st.mode, "quick")) "confidential address" else st.hostname, if (accessGuarded(&st)) ", Access: owner only" else ", veil login only", if (published) "" else "; NOT yet published by Cloudflare's resolver - give it a minute" });
 }
 
 /// Stop the connector; with `delete`, also remove the tunnel, its DNS record and its Access app from the
 /// account and forget the sealed token.
 pub fn turnOff(app: *App, uid: u64, delete: bool) void {
+    _ = stopTunnel(app, uid, delete);
+}
+
+const StopResult = struct { ok: bool = true, pending: bool = false, deleted: bool = false };
+
+fn stopTunnel(app: *App, uid: u64, delete: bool) StopResult {
     const io = app.io;
-    const still = killChild(app, uid);
     var arena = std.heap.ArenaAllocator.init(app.gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    mu.lockUncancelable(io);
+    live.generation +%= 1; // cancel even a worker whose thread has not started yet
+    live.delete_pending = live.delete_pending or delete;
+    if (live.stopping) {
+        mu.unlock(io);
+        return .{ .pending = true };
+    }
+    live.stopping = true; // no new start may overlap the kill, state write or remote delete
+    live.phase = .stopping;
+    const starting = live.busy;
     var st = readState(app, uid, a);
     st.want_on = false;
     st.last_error = "";
+    writeState(app, uid, st);
+    mu.unlock(io);
+    const still = killChild(app, uid);
+    mu.lockUncancelable(io);
+    live.stop_failed = still != null;
     if (still) |p| {
         // never say "off" over a connector that is still serving the URL
-        st.last_error = std.fmt.allocPrint(a, "could not stop cloudflared (pid {d}) - end that process yourself; the URL stays reachable until it is gone", .{p}) catch "could not stop cloudflared";
+        st.last_error = std.fmt.allocPrint(a, "could not confirm that cloudflared has stopped (recorded pid {d}); inspect the previous connector before retrying. An unowned process is never stopped automatically", .{p}) catch "could not confirm that cloudflared has stopped";
         writeState(app, uid, st);
-        setErr(io, st.last_error);
-        return;
+        setErrLocked(st.last_error);
+        live.delete_pending = false;
+        live.stopping = false;
+        mu.unlock(io);
+        return .{ .ok = false, .pending = starting };
     }
-    if (delete) {
-        if (cf_oauth.resolveToken(app, uid, a)) |tok| deprovision(app, a, &st, .{ .key = tok.key, .base_url = tok.base_url, .account_id = tok.account_id });
-        app.vault.del(uid, TOKEN_PROVIDER);
-        st = .{};
+    live.phase = .off;
+    live.err_len = 0;
+    live.url_len = 0;
+    live.published = false;
+    live.access = false;
+    if (starting) {
+        // Its in-memory state may still receive ids from an already submitted API request. The worker
+        // keeps busy until it has saved those ids or deleted them; Off never cleans an obsolete snapshot.
+        live.stopping = false;
+        mu.unlock(io);
+        return .{ .pending = true };
+    }
+    const deleting = live.delete_pending;
+    mu.unlock(io);
+    var delete_ok = true;
+    if (deleting) {
+        const tok = cf_oauth.resolveToken(app, uid, a);
+        delete_ok = deleteTunnel(ProductionStart, app, a, uid, &st, if (tok) |t| .{ .key = t.key, .base_url = t.base_url, .account_id = t.account_id } else null);
+    }
+    mu.lockUncancelable(io);
+    // A second Off may have added delete while the first one was stopping. Carry it out before
+    // releasing the operation, rather than letting it delete a later start's state.
+    if (!deleting and live.delete_pending) {
+        mu.unlock(io);
+        const tok = cf_oauth.resolveToken(app, uid, a);
+        delete_ok = deleteTunnel(ProductionStart, app, a, uid, &st, if (tok) |t| .{ .key = t.key, .base_url = t.base_url, .account_id = t.account_id } else null);
+        mu.lockUncancelable(io);
     }
     writeState(app, uid, st);
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
+    const deleted = live.delete_pending;
+    live.delete_pending = false;
+    live.stopping = false;
     live.phase = .off;
     live.err_len = 0;
     live.url_len = 0;
     live.access = false;
+    if (!delete_ok) setErrLocked(st.last_error);
+    mu.unlock(io);
+    return .{ .ok = delete_ok, .deleted = deleted and delete_ok };
 }
 
 /// The switch flip's own thread. Every wait on it - the connector's log (startChild), Cloudflare's resolver
@@ -997,8 +1412,8 @@ pub fn turnOff(app: *App, uid: u64, delete: bool) void {
 /// `unreachable` - undefined behaviour in the ReleaseFast build. Alerts are sticky, so one stray alert lands in
 /// the next park (desk/src/nap.zig has the 2026-09-02 desk freeze it caused). killChild also runs on an httpz
 /// worker (turnOff) and at shutdown, plain threads as well. kernel32 Sleep is non-alertable: no alert can end it.
-fn onThread(app: *App, uid: u64) void {
-    turnOn(app, uid);
+fn onThread(app: *App, uid: u64, generation: u64) void {
+    runStartup(ProductionStart, app, uid, generation);
 }
 
 // ------------------------------------------------------------------------------------------ boot
@@ -1016,7 +1431,7 @@ fn ownerUid(app: *App) ?u64 {
     return null;
 }
 
-fn bootThread(app: *App, forced: bool) void {
+fn bootThread(app: *App, forced: bool, generation: u64) void {
     bu.sleepMs(1500); // a plain thread: never io.sleep (see onThread)
     const uid = ownerUid(app) orelse {
         if (forced) log.warn("NL_TUNNEL is set but no admin login is connected to Cloudflare - log in with Cloudflare first, then flip the switch (or restart)", .{});
@@ -1027,27 +1442,37 @@ fn bootThread(app: *App, forced: bool) void {
     const st = readState(app, uid, arena.allocator());
     if (forced or st.want_on) {
         log.info("Cloudflare tunnel: bringing it up{s}", .{if (forced) " (NL_TUNNEL)" else " (the switch was left on)"});
-        turnOn(app, uid);
+        turnOnAt(app, uid, generation);
     }
 }
 
 /// At boot: restore a switch that was left on, or force it on for NL_TUNNEL / --tunnel. Asynchronous — the
 /// server must not wait on the Cloudflare API to start listening.
 pub fn bootAsync(app: *App, forced: bool) void {
-    const th = vthread.spawn("tunnel-boot", bootThread, .{ app, forced }) catch return;
+    mu.lockUncancelable(app.io);
+    const generation = live.generation;
+    mu.unlock(app.io);
+    const th = vthread.spawn("tunnel-boot", bootThread, .{ app, forced, generation }) catch return;
     th.detach();
 }
 
 /// Stop the connector when the server shuts down in order, so it does not outlive the server it proxies to.
 /// main calls it when the desk window closes (app mode) and when `listen` returns (server-only). The switch
 /// position is left alone: a tunnel that was on comes back at the next boot. A server that is KILLED runs none
-/// of this; its connector is reaped by the next turnOn through the pidfile, or, in app mode on Windows, dies with
-/// the kill-on-close job the whole process tree lives in (unless NL_NO_JOB_OBJECT is set).
+/// of this. A prior-run pidfile is retained for review while its process is present or cannot be verified;
+/// in app mode on Windows the connector normally dies with the process tree's kill-on-close job (unless
+/// NL_NO_JOB_OBJECT is set).
 pub fn shutdown(app: *App) void {
     mu.lockUncancelable(app.io);
+    live.generation +%= 1;
+    live.closing = true;
+    live.stopping = true;
     const uid = live.uid;
     mu.unlock(app.io);
     if (uid != 0) _ = killChild(app, uid);
+    mu.lockUncancelable(app.io);
+    live.stopping = false;
+    mu.unlock(app.io);
 }
 
 // ------------------------------------------------------------------------------------------ routes
@@ -1078,7 +1503,7 @@ pub fn tunnelStatus(app: *App, req: *httpz.Request, res: *httpz.Response) !void 
         err = a.dupe(u8, live.err[0..live.err_len]) catch "";
         access = live.access;
         since = live.started_at;
-        busy = live.busy;
+        busy = live.busy or live.stopping;
     }
     if (err.len == 0) err = st.last_error;
     if (!admin) {
@@ -1118,8 +1543,17 @@ pub fn tunnelSet(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        if (cf_oauth.resolveToken(app, u.id, a) == null) return badReq(res, "not connected to Cloudflare - log in with Cloudflare first");
         // the choice rides with the flip and is remembered: confidential (default) or one of the user's domains
+        // Validate the input before taking the switch lock; token refresh belongs to the cancellable worker.
+        if (body.hostname) |h| {
+            const t = std.mem.trim(u8, h, " \r\n\t");
+            if (t.len > 0 and !hostnameOk(t)) return badReq(res, "hostname must be lowercase letters, digits, dots and hyphens, like veil.example.com");
+        }
+        mu.lockUncancelable(app.io);
+        if (live.busy or live.stopping or live.closing) {
+            mu.unlock(app.io);
+            return badReq(res, "a switch flip is already in progress");
+        }
         var st = readState(app, u.id, a);
         var changed = false;
         if (body.use_domain) |ud| {
@@ -1128,41 +1562,42 @@ pub fn tunnelSet(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         }
         if (body.hostname) |h| {
             const t = std.mem.trim(u8, h, " \r\n\t");
-            if (t.len > 0 and !hostnameOk(t)) return badReq(res, "hostname must be lowercase letters, digits, dots and hyphens, like veil.example.com");
             if (!std.mem.eql(u8, t, st.want_hostname)) {
                 changed = true;
                 st.want_hostname = t;
                 st.hostname = ""; // re-derive the effective hostname from the new request
             }
         }
-        writeState(app, u.id, st);
-        {
-            mu.lockUncancelable(app.io);
-            defer mu.unlock(app.io);
-            if (live.busy) return badReq(res, "a switch flip is already in progress");
+        const generation: u64 = blk: {
             // ALREADY ON with the same choice: say so, do not restart it. A restart would mint a new address
             // and drop every open session for nothing - and the old URL was on display while it happened.
             const running = live.phase == .live or live.phase == .starting or live.phase == .publishing;
             if (running and !changed) {
-                try res.json(.{ .ok = true, .on = true, .state = phaseName(live.phase), .already = true }, .{});
+                const phase = live.phase;
+                mu.unlock(app.io);
+                try res.json(.{ .ok = true, .on = true, .state = phaseName(phase), .already = true }, .{});
                 return;
             }
-            live.phase = .installing;
-            live.err_len = 0;
-            live.url_len = 0; // nothing of the previous address may show while the next one is minted
-            live.published = false;
-            live.access = false; // nor its protection: turnOn says again once the new address is live
-        }
-        const th = vthread.spawn("tunnel-on", onThread, .{ app, u.id }) catch {
-            setErr(app.io, "could not start the tunnel worker thread");
+            st.want_on = true;
+            st.last_error = "";
+            writeState(app, u.id, st);
+            break :blk reserveStartLocked(u.id).?;
+        };
+        mu.unlock(app.io);
+        const th = vthread.spawn("tunnel-on", onThread, .{ app, u.id, generation }) catch {
+            st.last_error = "could not start the tunnel worker thread";
+            _ = saveStartup(app, u.id, generation, st, .err);
+            finishStartup(ProductionStart, app, a, u.id, generation, &st, null);
             return badReq(res, "could not start the tunnel worker thread");
         };
         th.detach();
         try res.json(.{ .ok = true, .on = true, .state = "installing" }, .{});
         return;
     }
-    turnOff(app, u.id, body.delete);
-    try res.json(.{ .ok = true, .on = false, .state = "off", .deleted = body.delete }, .{});
+    const stopped = stopTunnel(app, u.id, body.delete);
+    if (!stopped.ok) return badReq(res, "the tunnel stop or deletion could not be confirmed; check the tunnel status before retrying");
+    if (stopped.pending) res.status = 202;
+    try res.json(.{ .ok = true, .on = false, .state = if (stopped.pending) "stopping" else "off", .busy = stopped.pending, .deleted = stopped.deleted }, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,6 +1606,486 @@ pub fn tunnelSet(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 // address it does not guard, and - against a stand-in API (worker/fakehttp.zig) - a hostname change moves the
 // DNS record and the Access app with it.
 // ---------------------------------------------------------------------------
+
+test "tunnel origins use the actual chosen listener port for quick and named ingress" {
+    const previous_port = server_port;
+    const previous_environ = environ_ptr;
+    defer {
+        server_port = previous_port;
+        environ_ptr = previous_environ;
+    }
+    // App mode selected a free port because the requested 8787 belongs to another listener.
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    configure(&environ, 8794);
+    var origin_buf: [40]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8794", try localOrigin(&origin_buf, server_port));
+    const body = try ingressBody(std.testing.allocator, "veil.example.com", server_port);
+    defer std.testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const ingress = parsed.value.object.get("config").?.object.get("ingress").?.array.items;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8794", ingress[0].object.get("service").?.string);
+    try std.testing.expectEqualStrings("http_status:404", ingress[1].object.get("service").?.string);
+}
+
+fn syntheticChild() std.process.Child {
+    var child: std.process.Child = undefined;
+    child.id = if (builtin.os.tag == .windows) @ptrFromInt(424242) else 424242;
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = null;
+    child.request_resource_usage_statistics = false;
+    return child;
+}
+
+const SyntheticSignals = struct {
+    var calls = std.atomic.Value(usize).init(0);
+    var entered = std.atomic.Value(bool).init(false);
+    var proceed = std.atomic.Value(bool).init(true);
+    var reap_attempted = std.atomic.Value(bool).init(false);
+    var reaped = std.atomic.Value(bool).init(false);
+
+    fn send(_: *std.process.Child, _: ?std.os.windows.HANDLE, _: bool, _: bool) void {
+        _ = calls.fetchAdd(1, .monotonic);
+        entered.store(true, .release);
+        while (!proceed.load(.acquire)) bu.sleepMs(1);
+    }
+
+    fn signal(io: std.Io, generation: u64) void {
+        mu.lockUncancelable(io);
+        signalChildLocked(SyntheticSignals, generation, false);
+        mu.unlock(io);
+    }
+
+    fn reap(io: std.Io, generation: u64) void {
+        reap_attempted.store(true, .release);
+        mu.lockUncancelable(io);
+        releaseChildLocked(generation);
+        mu.unlock(io);
+        reaped.store(true, .release);
+    }
+};
+
+test "tunnel stale stops and waiters cannot touch a replacement with a reused process id" {
+    live = .{ .generation = 1, .child_generation = 1, .child = syntheticChild(), .child_pid = 424242 };
+    defer live = .{};
+    SyntheticSignals.calls.store(0, .monotonic);
+    SyntheticSignals.proceed.store(true, .release);
+    releaseChildLocked(1);
+    live.generation = 2;
+    live.child_generation = 2;
+    live.child = syntheticChild(); // same numeric pid, a different process generation
+    live.child_pid = 424242;
+    live.phase = .starting;
+    signalChildLocked(SyntheticSignals, 1, true);
+    releaseChildLocked(1);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticSignals.calls.load(.monotonic));
+    try std.testing.expect(childMatchesLocked(2));
+    try std.testing.expectEqual(Phase.starting, live.phase);
+}
+
+test "tunnel signaling and POSIX-style reaping serialize across concurrent stop and waiter" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    live = .{ .generation = 1, .child_generation = 1, .child = syntheticChild(), .child_pid = 424242 };
+    var stop_thread: ?std.Thread = null;
+    var wait_thread: ?std.Thread = null;
+    defer {
+        SyntheticSignals.proceed.store(true, .release);
+        if (stop_thread) |thread| thread.join();
+        if (wait_thread) |thread| thread.join();
+        live = .{};
+    }
+    SyntheticSignals.calls.store(0, .monotonic);
+    SyntheticSignals.entered.store(false, .release);
+    SyntheticSignals.proceed.store(false, .release);
+    SyntheticSignals.reap_attempted.store(false, .release);
+    SyntheticSignals.reaped.store(false, .release);
+    stop_thread = try vthread.spawn("tunnel-signal-test", SyntheticSignals.signal, .{ io, @as(u64, 1) });
+    var spins: usize = 0;
+    while (!SyntheticSignals.entered.load(.acquire) and spins < 5000) : (spins += 1) bu.sleepMs(1);
+    try std.testing.expect(SyntheticSignals.entered.load(.acquire));
+    wait_thread = try vthread.spawn("tunnel-reap-test", SyntheticSignals.reap, .{ io, @as(u64, 1) });
+    spins = 0;
+    while (!SyntheticSignals.reap_attempted.load(.acquire) and spins < 5000) : (spins += 1) bu.sleepMs(1);
+    try std.testing.expect(SyntheticSignals.reap_attempted.load(.acquire));
+    try std.testing.expect(!SyntheticSignals.reaped.load(.acquire));
+    SyntheticSignals.proceed.store(true, .release);
+    stop_thread.?.join();
+    stop_thread = null;
+    wait_thread.?.join();
+    wait_thread = null;
+    try std.testing.expectEqual(@as(usize, 1), SyntheticSignals.calls.load(.monotonic));
+    try std.testing.expect(SyntheticSignals.reaped.load(.acquire));
+    try std.testing.expect(live.child == null);
+}
+
+test "tunnel legacy pidfile probes preserve alive and unknown records without signaling" {
+    const Probe = struct {
+        var answer: ProcessState = .unknown;
+        fn state(_: u32) ProcessState {
+            return answer;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-cftun-legacy-probe-tmp");
+    defer ta.deinit();
+    live = .{};
+    defer live = .{};
+    writeState(&ta.app, 1, .{});
+    var path_buf: [700]u8 = undefined;
+    const path = pidPath(&ta.app, 1, &path_buf).?;
+    inline for (.{ ProcessState.alive, .unknown, .dead }) |answer| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "424242\n" });
+        Probe.answer = answer;
+        const unresolved = stopChildWith(Probe, &ta.app, 1);
+        if (answer == .dead) {
+            try std.testing.expect(unresolved == null and readPid(&ta.app, 1) == null);
+        } else {
+            try std.testing.expectEqual(@as(?u32, 424242), unresolved);
+            try std.testing.expectEqual(@as(?u32, 424242), readPid(&ta.app, 1));
+        }
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "unreadable-pid-record\n" });
+    try std.testing.expectEqual(@as(?u32, 0), stopChildWith(Probe, &ta.app, 1));
+    try std.testing.expect((try std.Io.Dir.cwd().statFile(io, path, .{})).size > 0);
+}
+
+test "tunnel Windows signaling handle remains bound after the child handle is reaped" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A disposable local exit, with no tunnel, network, user profile or descendant process.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "cmd.exe", "/D", "/C", "exit", "0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    defer if (child.id != null) child.kill(io); // this test has one owner and no watcher
+    const handle = duplicateChildHandle(&child) orelse return error.TestUnexpectedResult;
+    defer std.os.windows.CloseHandle(handle);
+    _ = try child.wait(io);
+    try std.testing.expect(child.id == null);
+    try std.testing.expectEqual(ProcessState.dead, waitHandle(handle));
+    _ = WindowsProcess.TerminateProcess(handle, 1);
+    try std.testing.expectEqual(ProcessState.dead, waitHandle(handle));
+}
+
+test "tunnel remote deletion requires HTTP status and API confirmation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(DeleteResult.confirmed, deleteReply(a, "{\"success\":true}\n200"));
+    try std.testing.expectEqual(DeleteResult.confirmed, deleteReply(a, "not found\n404"));
+    try std.testing.expectEqual(DeleteResult.confirmed, deleteReply(a, "\n204"));
+    inline for (.{ "{\"success\":true}\n403", "{\"success\":true}\n500", "{\"success\":true}\n202", "{\"success\":false}\n200", "invalid\n200", "\n000", "{\"success\":true}", "\n20" }) |raw| {
+        try std.testing.expectEqual(DeleteResult.unconfirmed, deleteReply(a, raw));
+    }
+}
+
+const SyntheticRemoteDelete = struct {
+    var replies: []const []const u8 = &.{};
+    var calls: usize = 0;
+    var forgotten: usize = 0;
+    var kinds: [8]enum { access, dns, connections, tunnel } = undefined;
+
+    fn reset(values: []const []const u8) void {
+        replies = values;
+        calls = 0;
+        forgotten = 0;
+    }
+
+    fn request(_: *App, a: std.mem.Allocator, url: []const u8, _: []const u8) DeleteResult {
+        if (calls >= replies.len or calls >= kinds.len) return .unconfirmed;
+        kinds[calls] = if (std.mem.indexOf(u8, url, "/access/apps/") != null) .access else if (std.mem.indexOf(u8, url, "/dns_records/") != null) .dns else if (std.mem.endsWith(u8, url, "/connections")) .connections else .tunnel;
+        const reply = replies[calls];
+        calls += 1;
+        return deleteReply(a, reply);
+    }
+
+    fn token(_: *App, _: u64, _: std.mem.Allocator) ?Tok {
+        return .{ .key = "synthetic-key", .base_url = "", .account_id = "acct" };
+    }
+
+    fn remove(app: *App, a: std.mem.Allocator, st: *State, tok: Tok) bool {
+        return deprovisionWith(SyntheticRemoteDelete, app, a, st, tok);
+    }
+
+    fn forgetToken(_: *App, _: u64) bool {
+        forgotten += 1;
+        return true;
+    }
+};
+
+test "tunnel remote Delete retains partial ids and credentials until a successful retry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app: App = undefined;
+    app.cf_api_root = "https://stand-in.invalid/client/v4"; // the synthetic transport reads no other App fields
+    var st: State = .{ .want_on = true, .zone_id = "zone", .access_app_id = "app", .access_policy_id = "policy", .dns_record_id = "dns", .tunnel_id = "tunnel" };
+    const tok: Tok = .{ .key = "synthetic-key", .base_url = "", .account_id = "acct" };
+    SyntheticRemoteDelete.reset(&.{ "{\"success\":false}\n403", "{\"success\":true}\n200" });
+    try std.testing.expect(!deleteTunnel(SyntheticRemoteDelete, &app, a, 1, &st, tok));
+    try std.testing.expect(!st.want_on and st.last_error.len > 0);
+    try std.testing.expectEqualStrings("app", st.access_app_id);
+    try std.testing.expectEqualStrings("policy", st.access_policy_id);
+    try std.testing.expectEqualStrings("", st.dns_record_id); // only the confirmed step is forgotten
+    try std.testing.expectEqualStrings("tunnel", st.tunnel_id);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticRemoteDelete.forgotten);
+    try std.testing.expectEqual(@as(usize, 2), SyntheticRemoteDelete.calls);
+    SyntheticRemoteDelete.reset(&.{ "absent\n404", "absent\n404", "absent\n404" });
+    try std.testing.expect(deleteTunnel(SyntheticRemoteDelete, &app, a, 1, &st, tok));
+    try std.testing.expectEqual(@as(usize, 3), SyntheticRemoteDelete.calls);
+    try std.testing.expect(SyntheticRemoteDelete.kinds[0] == .access);
+    try std.testing.expect(SyntheticRemoteDelete.kinds[1] == .connections);
+    try std.testing.expect(SyntheticRemoteDelete.kinds[2] == .tunnel);
+    try std.testing.expectEqual(@as(usize, 1), SyntheticRemoteDelete.forgotten);
+    try std.testing.expect(st.tunnel_id.len == 0 and st.access_app_id.len == 0 and !st.want_on);
+}
+
+test "tunnel remote Delete retains the tunnel and credentials on an ambiguous final reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app: App = undefined;
+    app.cf_api_root = "https://stand-in.invalid/client/v4";
+    var st: State = .{ .tunnel_id = "retained-tunnel" };
+    const tok: Tok = .{ .key = "synthetic-key", .base_url = "", .account_id = "acct" };
+    SyntheticRemoteDelete.reset(&.{ "{\"success\":true}\n200", "\n000" });
+    try std.testing.expect(!deleteTunnel(SyntheticRemoteDelete, &app, a, 1, &st, tok));
+    try std.testing.expectEqualStrings("retained-tunnel", st.tunnel_id);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticRemoteDelete.forgotten);
+    SyntheticRemoteDelete.reset(&.{ "{\"success\":true}\n200", "{\"success\":true}\n200" });
+    try std.testing.expect(deleteTunnel(SyntheticRemoteDelete, &app, a, 1, &st, tok));
+    try std.testing.expectEqual(@as(usize, 1), SyntheticRemoteDelete.forgotten);
+}
+
+// The real startup state machine with synthetic external steps: cancellation is injected while an
+// install, provisioning call or resolver request is in flight, then that step completes successfully.
+// Nothing downloads, contacts an API, starts a process, or binds a socket in these regressions.
+const SyntheticStart = struct {
+    const CancelAt = enum { none, queued, install, provision, publish };
+    var cancel_at: CancelAt = .queued;
+    var starts: usize = 0;
+    var saves: usize = 0;
+    var removals: usize = 0;
+    var forgets: usize = 0;
+    var forget_ok: bool = true;
+    var replacement_blocked: bool = false;
+    var removed_id: [80]u8 = undefined;
+    var removed_len: usize = 0;
+
+    fn reset(at: CancelAt) void {
+        cancel_at = at;
+        starts = 0;
+        saves = 0;
+        removals = 0;
+        forgets = 0;
+        forget_ok = true;
+        replacement_blocked = false;
+        removed_len = 0;
+    }
+
+    fn token(_: *App, _: u64, _: std.mem.Allocator) ?Tok {
+        return .{ .key = "synthetic-key", .base_url = "", .account_id = "synthetic-account" };
+    }
+
+    fn profile(_: *App, _: u64, _: std.mem.Allocator) ?cf_oauth.Profile {
+        return .{ .email = "owner@example.com" };
+    }
+
+    fn binary(app: *App, _: std.mem.Allocator, uid: u64, _: *State) BinaryResult {
+        if (cancel_at == .install) {
+            turnOff(app, uid, false);
+            replacement_blocked = reserveStartLocked(uid) == null;
+        }
+        return .{ .path = "synthetic-cloudflared" };
+    }
+
+    fn provision(app: *App, _: std.mem.Allocator, uid: u64, st: *State, _: Tok, _: []const u8, _: ?u64) ?[]const u8 {
+        if (cancel_at == .provision) {
+            turnOff(app, uid, true);
+            replacement_blocked = reserveStartLocked(uid) == null;
+        }
+        // The reply arrived after Delete read the previous state from disk.
+        st.tunnel_id = "late-created-tunnel";
+        st.dns_record_id = "late-created-record";
+        st.access_app_id = "late-created-access";
+        st.mode = "named";
+        st.url = "https://veil.example.com";
+        return "synthetic-tunnel-token";
+    }
+
+    fn start(_: *App, _: std.mem.Allocator, _: u64, st: *State, _: ?[]const u8, _: u64) ?[]const u8 {
+        starts += 1;
+        st.url = "https://synthetic.trycloudflare.com";
+        exited.store(false, .monotonic);
+        return null;
+    }
+
+    fn published(app: *App, _: std.mem.Allocator, _: []const u8, _: u64) bool {
+        if (cancel_at == .publish) {
+            turnOff(app, live.uid, false);
+            replacement_blocked = reserveStartLocked(live.uid) == null;
+        }
+        return true;
+    }
+
+    fn stop(_: *App, _: u64) ?u32 {
+        return null;
+    }
+
+    fn saveToken(_: *App, _: u64, _: []const u8) void {
+        saves += 1;
+    }
+
+    fn forgetToken(_: *App, _: u64) bool {
+        forgets += 1;
+        return forget_ok;
+    }
+
+    fn remove(_: *App, _: std.mem.Allocator, st: *State, _: Tok) bool {
+        removals += 1;
+        removed_len = @min(st.tunnel_id.len, removed_id.len);
+        @memcpy(removed_id[0..removed_len], st.tunnel_id[0..removed_len]);
+        st.* = .{};
+        return true;
+    }
+};
+
+test "tunnel cancellation fences queued workers and successful late install or publication" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-cftun-cancel-start-tmp");
+    defer ta.deinit();
+    defer live = .{};
+    inline for (.{ SyntheticStart.CancelAt.queued, .install, .publish }) |at| {
+        live = .{};
+        SyntheticStart.reset(at);
+        writeState(&ta.app, 1, .{});
+        const generation = reserveStartLocked(1).?;
+        if (at == .queued) {
+            turnOff(&ta.app, 1, false);
+            SyntheticStart.replacement_blocked = reserveStartLocked(1) == null;
+        }
+        runStartup(SyntheticStart, &ta.app, 1, generation);
+        try std.testing.expectEqual(@as(usize, if (at == .publish) 1 else 0), SyntheticStart.starts);
+        try std.testing.expectEqual(Phase.off, live.phase);
+        try std.testing.expect(!live.busy and live.url_len == 0 and !live.published);
+        try std.testing.expect(SyntheticStart.replacement_blocked);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try std.testing.expect(!readState(&ta.app, 1, arena.allocator()).want_on);
+        // An obsolete completion cannot release a replacement reservation or publish its old URL.
+        const replacement = reserveStartLocked(1).?;
+        var stale: State = .{ .want_on = true, .url = "https://obsolete.trycloudflare.com" };
+        try std.testing.expect(!saveStartup(&ta.app, 1, generation, stale, .live));
+        finishStartup(SyntheticStart, &ta.app, arena.allocator(), 1, generation, &stale, null);
+        try std.testing.expect(startupCurrent(io, replacement));
+        try std.testing.expectEqual(@as(usize, 0), SyntheticStart.removals);
+    }
+}
+
+test "tunnel Delete reconciles late provisioning before permitting a replacement" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-cftun-cancel-delete-tmp");
+    defer ta.deinit();
+    live = .{};
+    defer live = .{};
+    SyntheticStart.reset(.provision);
+    writeState(&ta.app, 1, .{ .use_domain = true, .tunnel_id = "previous-tunnel" });
+    const generation = reserveStartLocked(1).?;
+    runStartup(SyntheticStart, &ta.app, 1, generation);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticStart.starts);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticStart.saves);
+    try std.testing.expectEqual(@as(usize, 1), SyntheticStart.removals);
+    try std.testing.expectEqual(@as(usize, 1), SyntheticStart.forgets);
+    try std.testing.expectEqualStrings("late-created-tunnel", SyntheticStart.removed_id[0..SyntheticStart.removed_len]);
+    try std.testing.expectEqual(Phase.off, live.phase);
+    try std.testing.expect(!live.busy and !live.delete_pending);
+    try std.testing.expect(SyntheticStart.replacement_blocked);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const saved = readState(&ta.app, 1, arena.allocator());
+    try std.testing.expect(!saved.want_on and saved.tunnel_id.len == 0);
+    try std.testing.expect(reserveStartLocked(1) != null);
+}
+
+test "tunnel Delete cancels a queued worker and removes its previously provisioned resources" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-cftun-cancel-queued-delete-tmp");
+    defer ta.deinit();
+    live = .{};
+    defer live = .{};
+    SyntheticStart.reset(.queued);
+    writeState(&ta.app, 1, .{ .use_domain = true, .tunnel_id = "queued-previous-tunnel" });
+    const generation = reserveStartLocked(1).?;
+    const stopped = stopTunnel(&ta.app, 1, true);
+    try std.testing.expect(stopped.ok and stopped.pending and !stopped.deleted);
+    runStartup(SyntheticStart, &ta.app, 1, generation);
+    try std.testing.expectEqual(@as(usize, 0), SyntheticStart.starts);
+    try std.testing.expectEqual(@as(usize, 1), SyntheticStart.removals);
+    try std.testing.expectEqualStrings("queued-previous-tunnel", SyntheticStart.removed_id[0..SyntheticStart.removed_len]);
+    try std.testing.expectEqual(Phase.off, live.phase);
+    try std.testing.expect(!live.busy and !live.delete_pending);
+}
+
+test "tunnel startup and Off still complete normally without cancellation" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-cftun-normal-start-tmp");
+    defer ta.deinit();
+    live = .{};
+    defer live = .{};
+    SyntheticStart.reset(.none);
+    writeState(&ta.app, 1, .{});
+    const generation = reserveStartLocked(1).?;
+    runStartup(SyntheticStart, &ta.app, 1, generation);
+    try std.testing.expectEqual(@as(usize, 1), SyntheticStart.starts);
+    try std.testing.expectEqual(Phase.live, live.phase);
+    try std.testing.expect(!live.busy and live.published);
+    try std.testing.expectEqualStrings("https://synthetic.trycloudflare.com", live.url[0..live.url_len]);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expect(readState(&ta.app, 1, arena.allocator()).want_on);
+    const stopped = stopTunnel(&ta.app, 1, false);
+    try std.testing.expect(stopped.ok and !stopped.pending and !stopped.deleted);
+    try std.testing.expectEqual(Phase.off, live.phase);
+    try std.testing.expect(!readState(&ta.app, 1, arena.allocator()).want_on);
+}
+
+test "tunnel Delete retains the resource ids when saved-token removal is unconfirmed" {
+    const gpa = std.testing.allocator;
+    SyntheticStart.reset(.queued);
+    SyntheticStart.forget_ok = false;
+    var app: App = undefined; // synthetic remove/forget never access application state
+    var st: State = .{ .want_on = true, .tunnel_id = "retained-tunnel", .dns_record_id = "retained-record" };
+    try std.testing.expect(!deleteTunnel(SyntheticStart, &app, gpa, 1, &st, .{ .key = "k", .base_url = "", .account_id = "a" }));
+    try std.testing.expect(!st.want_on and st.last_error.len > 0);
+    try std.testing.expectEqualStrings("retained-tunnel", st.tunnel_id);
+    try std.testing.expectEqualStrings("retained-record", st.dns_record_id);
+}
 
 test "every tunnel route is gated: an anonymous caller gets 401 and nothing runs" {
     const gpa = std.testing.allocator;
@@ -1304,7 +2219,7 @@ test "a hostname change on the same zone retires the old DNS record and Access a
     defer arena.deinit();
     // What tunnelSet leaves when chat.example.com replaces veil.example.com: the hostname cleared, every id kept.
     var st: State = .{ .use_domain = true, .want_hostname = "chat.example.com", .mode = "named", .tunnel_id = "t1", .zone_id = "z1", .zone_name = "example.com", .dns_record_id = "rec-old", .access_app_id = "app-old", .access_policy_id = "pol-old" };
-    const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, .{ .key = "k", .base_url = "", .account_id = "acct" }, "owner@example.com");
+    const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, .{ .key = "k", .base_url = "", .account_id = "acct" }, "owner@example.com", null);
     srv.stop();
     running = false;
 
@@ -1355,7 +2270,7 @@ test "a move to another zone retires the old name on the OLD zone, and asking by
         defer if (running) srv.stop();
         ta.app.cf_api_root = try std.fmt.bufPrint(&rb, "http://127.0.0.1:{d}/client/v4", .{srv.port});
         var st: State = .{ .use_domain = true, .want_hostname = "veil.other.org", .mode = "named", .tunnel_id = "t1", .zone_id = "z1", .zone_name = "example.com", .hostname = "", .dns_record_id = "rec-old", .access_app_id = "app-old", .access_policy_id = "pol-old" };
-        const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, tok, "owner@example.com");
+        const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, tok, "owner@example.com", null);
         srv.stop();
         running = false;
 
@@ -1384,7 +2299,7 @@ test "a move to another zone retires the old name on the OLD zone, and asking by
         defer if (running) srv.stop();
         ta.app.cf_api_root = try std.fmt.bufPrint(&rb, "http://127.0.0.1:{d}/client/v4", .{srv.port});
         var st: State = .{ .use_domain = true, .want_hostname = "veil.example.com", .mode = "named", .tunnel_id = "t1", .zone_id = "z1", .zone_name = "example.com", .hostname = "", .dns_record_id = "rec-1", .access_app_id = "app-1", .access_policy_id = "pol-1" };
-        const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, tok, "owner@example.com");
+        const token = provisionNamed(&ta.app, arena.allocator(), 1, &st, tok, "owner@example.com", null);
         srv.stop();
         running = false;
 

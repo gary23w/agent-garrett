@@ -53,7 +53,7 @@ pub var test_mcp_url: if (builtin.is_test) ?[]const u8 else void = if (builtin.i
 /// DELETE disconnects this app; the account and its hosted agent are untouched.
 pub fn disconnect(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const u = http.requireUser(app, req, res) orelse return;
-    garrett_oauth.forget(app, u.id); // the browser sign-in, when there is one: revoked and dropped
+    garrett_oauth.forget(app, u.id) catch return http.serverErr(res, "Could not confirm the saved Garrett sign-in was removed. Retry disconnecting.");
     cf_garrett.saveManaged(app, u.id, "", 0) catch return badReq(res, "Could not save the local disconnect. Retry.");
     garrett_seal.kick(app, u.id, null);
     try res.json(.{ .ok = true, .removed = true, .disconnected = true, .cloud_agent_retained = true, .warning = "" }, .{});

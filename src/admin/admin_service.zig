@@ -156,7 +156,7 @@ pub fn adminListKeys(app: *App, req: *httpz.Request, res: *httpz.Response) !void
 pub fn adminDelKey(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const admin = requireAdmin(app, req, res) orelse return;
     const provider = req.param("provider") orelse return badReq(res, "no provider");
-    app.vault.del(chat_service.SERVER_KEY_UID, provider);
+    try app.vault.del(chat_service.SERVER_KEY_UID, provider);
     app.audit.record(admin.email, "clear_server_key", provider);
     try res.json(.{ .ok = true, .provider = provider, .deleted = true }, .{});
 }

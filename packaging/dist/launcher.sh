@@ -10,6 +10,7 @@ case "$NEURON_LOOPS_DATA" in
 esac
 if [ "$#" -eq 0 ] || [ "$1" = --desk ] || [ "$1" = --server-only ]; then
     (umask 077 && mkdir -p "$NEURON_LOOPS_DATA")
+    chmod 700 "$NEURON_LOOPS_DATA"
     cd "$NEURON_LOOPS_DATA/.."
 fi
 exec "$prefix/lib/agent-garrett/garrett" "$@"
