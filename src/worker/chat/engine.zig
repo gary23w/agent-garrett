@@ -11415,20 +11415,43 @@ fn persistPlan(app: *App, conv_dir: []const u8, plan: []const cplan.Task) void {
 }
 
 /// Commit a readable rendering of the plan as an assistant message — durable + visible in chat + in the model's
-/// own context so it knows its plan. Marks each task with its route and (on a resume) its status.
+/// own context so it knows its plan.
 fn emitPlanMessage(app: *App, conv_dir: []const u8, plan: []const cplan.Task) void {
     const gpa = app.gpa;
+    const m = planMessage(gpa, plan) orelse return;
+    defer gpa.free(m);
+    appendMsg(app, conv_dir, "assistant", m, "veil", nowSecs(app.io));
+    emitAssistant(app, conv_dir, m);
+}
+
+/// The plan as a person reads it: numbered steps in plain words. How a step is worked (its route) stays in
+/// plan.jsonl. A resumed plan names the steps still to do, under the numbers they had. gpa-owned.
+fn planMessage(gpa: std.mem.Allocator, plan: []const cplan.Task) ?[]u8 {
     var m: std.ArrayListUnmanaged(u8) = .empty;
     defer m.deinit(gpa);
-    m.appendSlice(gpa, "Here's my plan:\n") catch return;
+    m.appendSlice(gpa, "Here's my plan:\n") catch return null;
     for (plan, 0..) |t, i| {
-        const mark = if (std.mem.eql(u8, t.status, cplan.STATUS_DONE)) "[x] " else "[ ] ";
-        const line = std.fmt.allocPrint(gpa, "{d}. {s}({s}) {s}\n", .{ i + 1, mark, t.route, t.text }) catch return;
+        if (std.mem.eql(u8, t.status, cplan.STATUS_DONE)) continue;
+        const line = std.fmt.allocPrint(gpa, "{d}. {s}\n", .{ i + 1, t.text }) catch return null;
         defer gpa.free(line);
-        m.appendSlice(gpa, line) catch return;
+        m.appendSlice(gpa, line) catch return null;
     }
-    appendMsg(app, conv_dir, "assistant", m.items, "veil", nowSecs(app.io));
-    emitAssistant(app, conv_dir, m.items);
+    return m.toOwnedSlice(gpa) catch null;
+}
+
+test "the plan a person reads is the steps to do, numbered, with no checkbox and no route" {
+    const gpa = std.testing.allocator;
+    const plan = cplan.parsePlan(gpa,
+        \\{"task":"Read the bug report","route":"research","status":"done","swarm_id":""}
+        \\{"task":"Write the fix","route":"inline","status":"pending","swarm_id":""}
+        \\{"task":"Test it on three systems","route":"hive","status":"pending","swarm_id":""}
+    );
+    defer cplan.freeTasks(gpa, plan);
+    try std.testing.expectEqual(@as(usize, 3), plan.len);
+    const m = planMessage(gpa, plan).?;
+    defer gpa.free(m);
+    try std.testing.expectEqualStrings("Here's my plan:\n2. Write the fix\n3. Test it on three systems\n", m);
+    try std.testing.expect(std.mem.startsWith(u8, m, family.PLAN_HEAD_NOTE));
 }
 
 /// The instruction injected as the working turn for one subtask — the subtask text + a route-specific nudge +

@@ -705,6 +705,32 @@ const Emitter = struct {
     }
 };
 
+/// A numbered step of the app's own plan message as saved by 1.1.75 and earlier, "[ ] (inline) Write the fix": its
+/// words alone. Any other text comes back as it is.
+pub fn planStep(s: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, s, "[ ] ") and !std.mem.startsWith(u8, s, "[x] ")) return s;
+    const words = planWords(s[4..]);
+    return if (words.len < s.len - 4) words else s;
+}
+
+/// A step's words without the "(inline) ", "(research) " or "(hive) " those plans put in front of them.
+pub fn planWords(s: []const u8) []const u8 {
+    for ([_][]const u8{ "(inline) ", "(research) ", "(hive) " }) |route| {
+        if (std.mem.startsWith(u8, s, route)) return s[route.len..];
+    }
+    return s;
+}
+
+test "a saved plan's step is shown as its words; a person's own checkbox or bracket stays" {
+    try std.testing.expectEqualStrings("Write the fix", planStep("[ ] (inline) Write the fix"));
+    try std.testing.expectEqualStrings("Read the report", planStep("[x] (research) Read the report"));
+    try std.testing.expectEqualStrings("Test it", planStep("[ ] (hive) Test it"));
+    try std.testing.expectEqualStrings("Write the fix", planStep("Write the fix"));
+    try std.testing.expectEqualStrings("[ ] buy milk", planStep("[ ] buy milk"));
+    try std.testing.expectEqualStrings("[ ] (urgent) buy milk", planStep("[ ] (urgent) buy milk"));
+    try std.testing.expectEqualStrings("(inline) styles are fine", planStep("(inline) styles are fine"));
+}
+
 /// Parse one source line into display text + styled spans. Grammar (pragmatic GFM subset, matching what
 /// models actually emit): `code`/``code`` (verbatim — no math, no emphasis inside), **bold** __bold__,
 /// *italic* _italic_ (word-flanked; snake_case and `a * b` survive), ~~strike~~, [label](url), ![alt](url),

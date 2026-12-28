@@ -9457,7 +9457,9 @@ pub const Chat = struct {
     /// messages, parsing each candidate under the lock; the NEWEST one that yields >=2 rows wins — so a stray
     /// "[]const u8" that only HINTS a plan can't shadow a real plan further back. Publishes it and returns true
     /// so watchPlan skips the server board; returns false when no chat plan exists → the board is used instead.
-    fn publishPlanFromChat(self: *Chat) bool {
+    /// The app's own plan message is only an announcement: its board carries each step's live state, so that message
+    /// is read (`announced`) only when there is no board on this computer.
+    fn publishPlanFromChat(self: *Chat, announced: bool) bool {
         var rows: [store_mod.MAX_PLAN]store_mod.PlanRow = undefined;
         var count: usize = 0;
         {
@@ -9471,8 +9473,10 @@ pub const Chat = struct {
                 const m = &self.store.msgs[i];
                 if (m.role != .veil) continue;
                 const s = m.textStr();
-                if (!planHint(s)) continue; // cheap pre-filter before the line-by-line parse
-                const n = parsePlanInto(rows[0..], s);
+                const own = std.mem.startsWith(u8, s, PLAN_ANNOUNCED);
+                if (own and !announced) return false;
+                if (!own and !planHint(s)) continue; // cheap pre-filter before the line-by-line parse
+                const n = parsePlanInto(rows[0..], if (own) s[PLAN_ANNOUNCED.len - "plan:\n".len ..] else s);
                 if (n >= 2) {
                     count = n;
                     break;
@@ -9498,7 +9502,7 @@ pub const Chat = struct {
     fn watchPlan(self: *Chat, dd: []const u8) void {
         // MIRROR THE CHAT: if the veil wrote a plan in its message, show THAT (the server board is often stale
         // or absent for chat turns). Only when no chat plan exists do we fall through to the plan.jsonl board.
-        if (self.publishPlanFromChat()) return;
+        if (self.publishPlanFromChat(false)) return;
         var cb: [64]u8 = undefined;
         const conv = self.convScope(&cb);
         if (conv.len == 0 or conv.len > self.plan_conv.len) {
@@ -9519,7 +9523,8 @@ pub const Chat = struct {
         var pb: [700]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "{s}/{s}/_chat/convs/{s}/plan.jsonl", .{ dd, uid, conv }) catch return;
         const size: u64 = if (Io.Dir.cwd().statFile(self.io, path, .{})) |st| st.size else |_| {
-            // no board (a fresh conv, or plan.jsonl deleted) → clear the checklist
+            // no board (a fresh conv, or plan.jsonl deleted) → the plan as announced, else clear the checklist
+            if (self.publishPlanFromChat(true)) return;
             if (self.plan_size != 0) {
                 self.publishPlan(0);
                 self.plan_size = 0;
@@ -9537,16 +9542,13 @@ pub const Chat = struct {
             if (n >= self.plan_scratch.len) break;
             const t = std.mem.trim(u8, line, " \r\t");
             if (t.len == 0 or t[0] != '{') continue;
-            const T = struct { task: []const u8 = "", route: []const u8 = "inline", status: []const u8 = "pending" };
+            const T = struct { task: []const u8 = "", status: []const u8 = "pending" };
             const parsed = std.json.parseFromSlice(T, self.gpa, t, .{ .ignore_unknown_fields = true }) catch continue; // skip a torn/bad line
             defer parsed.deinit();
             var row = store_mod.PlanRow{};
             const tl = @min(parsed.value.task.len, row.text.len);
             @memcpy(row.text[0..tl], parsed.value.task[0..tl]);
             row.text_len = @intCast(tl);
-            const rl = @min(parsed.value.route.len, row.route.len);
-            @memcpy(row.route[0..rl], parsed.value.route[0..rl]);
-            row.route_len = @intCast(rl);
             row.status = if (std.mem.eql(u8, parsed.value.status, "done")) .done else if (std.mem.eql(u8, parsed.value.status, "active")) .active else .pending;
             self.plan_scratch[n] = row;
             n += 1;
@@ -13524,9 +13526,26 @@ fn parsePlanItem(line: []const u8) ?PlanItem {
             }
         }
         s = std.mem.trimStart(u8, s, " \t");
+        if (checkbox) s = mdutil.planWords(s);
     }
     if (s.len == 0) return null;
     return .{ .text = s, .done = done, .checkbox = checkbox };
+}
+
+/// How the app's own plan message opens (the server's engine.zig planMessage).
+const PLAN_ANNOUNCED = "Here's my plan:\n";
+
+test "the app's own plan message fills the checklist with its words, in the form it has now and the one it had" {
+    var rows: [store_mod.MAX_PLAN]store_mod.PlanRow = undefined;
+    const at = PLAN_ANNOUNCED.len - "plan:\n".len;
+    for ([_][]const u8{
+        PLAN_ANNOUNCED ++ "1. Read the report\n2. Write the fix\n",
+        PLAN_ANNOUNCED ++ "1. [ ] (research) Read the report\n2. [ ] (inline) Write the fix\n",
+    }) |s| {
+        try std.testing.expectEqual(@as(usize, 2), parsePlanInto(rows[0..], s[at..]));
+        try std.testing.expectEqualStrings("Read the report", rows[0].textStr());
+        try std.testing.expectEqualStrings("Write the fix", rows[1].textStr());
+    }
 }
 
 /// Parse the LAST "Plan" block in `txt` (a "Plan:" header + list items, or a bare run of checkbox items) into
@@ -13553,7 +13572,6 @@ fn parsePlanInto(dst: []store_mod.PlanRow, txt: []const u8) usize {
                 var row = store_mod.PlanRow{};
                 const cl = mdutil.cleanInline(row.text[0..], item.text);
                 row.text_len = @intCast(@min(cl, row.text.len));
-                row.route_len = 0; // a chat plan carries no route tag
                 row.status = if (item.done) .done else .pending;
                 dst[n] = row;
                 n += 1;

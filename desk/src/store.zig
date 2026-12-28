@@ -712,15 +712,10 @@ pub const PlanStatus = enum(u8) { pending, active, done };
 pub const PlanRow = struct {
     text: [160]u8 = [_]u8{0} ** 160,
     text_len: u8 = 0,
-    route: [12]u8 = [_]u8{0} ** 12, // "hive" | "research" | "inline"
-    route_len: u8 = 0,
     status: PlanStatus = .pending,
 
     pub fn textStr(p: *const PlanRow) []const u8 {
         return p.text[0..p.text_len];
-    }
-    pub fn routeStr(p: *const PlanRow) []const u8 {
-        return p.route[0..p.route_len];
     }
 };
 pub const MAX_PLAN = 32; // == the server plan-board's MAX_TASKS cap

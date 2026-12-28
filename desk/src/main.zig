@@ -6702,7 +6702,7 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
                 depth = @min(spaces / 2, 3);
             }
             const dpx: f32 = @floatFromInt(depth * 16);
-            var src = if (is_bullet) tl[2..] else tl[ord_len..];
+            var src = if (is_bullet) tl[2..] else md.planStep(tl[ord_len..]);
             // task-list checkbox: "- [ ] " / "- [x] "
             var task: u8 = 0; // 0 = none, 1 = open, 2 = done
             if (is_bullet and src.len >= 3 and src[0] == '[' and src[2] == ']' and (src.len == 3 or src[3] == ' ')) {
@@ -7038,7 +7038,7 @@ fn inlineSrc(tl: []const u8) []const u8 {
     }
     var k: usize = 0;
     while (k < tl.len and k < 3 and tl[k] >= '0' and tl[k] <= '9') k += 1;
-    if (k > 0 and k + 1 < tl.len and (tl[k] == '.' or tl[k] == ')') and tl[k + 1] == ' ') return tl[k + 2 ..];
+    if (k > 0 and k + 1 < tl.len and (tl[k] == '.' or tl[k] == ')') and tl[k + 1] == ' ') return md.planStep(tl[k + 2 ..]);
     return tl;
 }
 
@@ -7050,6 +7050,7 @@ test "the words of a prose line are read without its heading, quote or list mark
     try std.testing.expectEqualStrings("done already", inlineSrc("- [x] done already"));
     try std.testing.expectEqualStrings("first step", inlineSrc("1. first step"));
     try std.testing.expectEqualStrings("tenth step", inlineSrc("10) tenth step"));
+    try std.testing.expectEqualStrings("Write the fix", inlineSrc("1. [ ] (inline) Write the fix"));
     try std.testing.expectEqualStrings("plain words", inlineSrc("plain words"));
     try std.testing.expectEqualStrings("3.5 is a number, not a list", inlineSrc("3.5 is a number, not a list"));
     try std.testing.expectEqualStrings("", inlineSrc(""));
@@ -9535,7 +9536,7 @@ fn drawChatRight(store: *Store, r: t.Rect, casts: []const store_mod.CastRow, tai
     var yy: f32 = r.y + 40;
 
     // ---- PLAN CHECKLIST: the ACTIVE conv's server plan-board, so plan progress is visible throughout the chat
-    // (not just in the plan message that scrolls away). Done/active/pending per subtask + a mini route tag. ----
+    // (not just in the plan message that scrolls away). Done/active/pending per subtask. ----
     if (plan.len > 0) {
         var done_n: usize = 0;
         for (plan) |*p| {
@@ -9552,11 +9553,7 @@ fn drawChatRight(store: *Store, r: t.Rect, casts: []const store_mod.CastRow, tai
                 .pending => t.comment,
             };
             t.statusDot(@intFromFloat(r.x + 16), @intFromFloat(yy + 8), pc);
-            const route = t.z("{s}", .{p.routeStr()});
-            const rc = if (std.mem.eql(u8, p.routeStr(), "hive")) t.blue else if (std.mem.eql(u8, p.routeStr(), "research")) t.magenta else t.fg_dim;
-            const rw: f32 = @floatFromInt(t.measureMono(route, 10));
-            t.textMono(route, @intFromFloat(r.x + r.width - rw - 10), @intFromFloat(yy + 3), 10, rc);
-            t.textClip(p.textStr(), @intFromFloat(r.x + 26), @intFromFloat(yy + 1), 12, if (p.status == .done) t.fg_dim else t.fg, @intFromFloat(r.width - 26 - rw - 20));
+            t.textClip(p.textStr(), @intFromFloat(r.x + 26), @intFromFloat(yy + 1), 12, if (p.status == .done) t.fg_dim else t.fg, @intFromFloat(r.width - 26 - 10));
             yy += 17;
         }
         if (plan.len > shown) {
