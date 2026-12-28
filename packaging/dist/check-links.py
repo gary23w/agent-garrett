@@ -23,8 +23,8 @@ for line in ((here / "checksums.txt").read_text() + (here / "script-checksums.tx
 
 verification = {
     "agent-garrett-linux.asc": "526d046a6a3aeaa0b941f50b76fa3112274544527edeb7a701f6b1054ad435c3",
-    "SHA256SUMS-packages-v1.1.74.txt": "cb300f56bcdcd1db28d5ca063225cf9095e1cc9ad6b5b4a0d7fba6648d2390d3",
-    "SHA256SUMS-packages-v1.1.74.txt.asc": "1930d2200395caaa7b64e8cfa4da6e291d6d566607a10e1fe40d3b8569a2065c",
+    "SHA256SUMS-packages-v1.1.75.txt": "6bd04c592350104bc779ea7915f10017b6803c548dcb113dcb55920889549a6e",
+    "SHA256SUMS-packages-v1.1.75.txt.asc": "9e04e2cd31b70a27e928a616e8f3aee4095d35fc8b5788c34bc411da246a9360",
 }
 for name, digest in verification.items():
     if assets.get(name) != "sha256:" + digest:

@@ -1,9 +1,9 @@
 cask "agent-garrett-desktop" do
-  version "1.1.74"
-  sha256 arm:          "6142ee2b4c27b8c373043c37b74a11492314c4455a6f8a9c8fb76edb796d7625",
-         intel:        "6142ee2b4c27b8c373043c37b74a11492314c4455a6f8a9c8fb76edb796d7625",
-         arm64_linux:  "c6240c3b4df67f14160817c883f914410d26b5cf5dd6460f02b947c934929089",
-         x86_64_linux: "39bc6d081f8e9a2884fc8ccc2427ca16169b4c6fd8e058f3ba0c0bae8e742c31"
+  version "1.1.75"
+  sha256 arm:          "479a8bf03c790d8684a684fe67030152ef7a28d16279fe2664364289a0dc372b",
+         intel:        "479a8bf03c790d8684a684fe67030152ef7a28d16279fe2664364289a0dc372b",
+         arm64_linux:  "b921c02408e669fc4a51309062b505e2d036391c19424cac8486bd9e19aabe44",
+         x86_64_linux: "d34a0fdedd667d8c9be4f9c388b6bb23794e018f5d8e381cebf43fc1351e250f"
 
   on_macos do
     url "https://github.com/gary23w/agent-garrett/releases/download/v#{version}/Agent-Garrett-#{version}-universal-macos.zip"
