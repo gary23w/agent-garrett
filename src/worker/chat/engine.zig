@@ -49,6 +49,7 @@ const toolperf = @import("toolperf.zig"); // per-machine tool latency/reliabilit
 const deploy_service = @import("../deploy/service.zig");
 const chat_service = @import("service.zig"); // private mode: which chats stay off the hosted models
 const HostClock = @import("host_clock").Snapshot;
+const dataset = @import("../dataset.zig"); // a user's own recording of their chats, off until they start it
 const sched = @import("../sched.zig"); // mutual import (sched spawns turns here); Zig resolves it lazily
 const garrett_account = @import("../../config/garrett_account.zig"); // what a spent allowance tells the user
 const metrics = @import("../metrics.zig"); // per-turn LLM usage lines behind the desk Dashboard
@@ -3165,6 +3166,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     defer turn_app = null;
     turn_uid = uid;
     defer turn_uid = 0;
+    // Whose turn this is, for the recording its user may have on (dataset.zig): theirs only, and only on this thread.
+    const recorded = dataset.enter(app.data, uid, if (std.mem.startsWith(u8, conv, "scheduled_")) .task else .chat);
+    defer dataset.leave(recorded);
     // The coding model's real window when the Workers AI catalog states one - see workingBudgetBytes. Through the Agent
     // Garrett relay the label names no model, so the service states the window, and the account's output cap with it.
     const relay_limits: garrett_model.Limits = if (garrett_model.isRelay(trio.coding.base_url)) garrett_model.relayLimits(app, trio.coding.key, trio.coding.model) else .{};
@@ -12120,7 +12124,7 @@ fn messageSubchatTool(app: *App, uid: u64, ctx: *tools.ToolCtx, conv: []const u8
     const bdir = std.fmt.allocPrint(gpa, "{s}{s}", .{ root, bid }) catch return emptyRes();
     defer gpa.free(bdir);
     std.Io.Dir.cwd().access(app.io, bdir, .{}) catch return orchErr(gpa, "message_subchat: there is no such sub-chat; open_subchat opens one");
-    if (chat_service.keptPrivate(app, uid, bid)) return orchErr(gpa, "message_subchat: that sub-chat was made in private mode, so it cannot run on Agent Garrett's hosted models; nothing was sent. The user can switch to private mode to continue it");
+    if (chat_service.keptPrivate(app, uid, bid)) return orchErr(gpa, "message_subchat: that sub-chat was made in local mode, so it cannot run on Agent Garrett's hosted models; nothing was sent. The user can switch to local mode to continue it");
     // a dir with no first message is no conversation yet (POST /control makes one): nothing there to steer or ask, and
     // the record would name no epoch
     var teb: [family.EPOCH_LEN]u8 = undefined;
@@ -14202,7 +14206,12 @@ fn runRouted(app: *App, ctx: *tools.ToolCtx, conv_dir: []const u8, ctrl_cursor: 
     return switch (toolRoute(tool_client, name)) {
         // the account's Sentinel answer knows only computers enrolled with the service: the one run here is added
         .server => sentinel_local.withLocal(app, ctx.caps == .full, name, args, tools.execute(ctx, name, args)),
-        .client => delegateTool(app, conv_dir, id, name, args, ctrl_cursor, no_ack_streak),
+        .client => blk: {
+            const t0 = std.Io.Timestamp.now(app.io, .real);
+            const out = delegateTool(app, conv_dir, id, name, args, ctrl_cursor, no_ack_streak);
+            tools.recordRun(ctx, t0, name, args, out);
+            break :blk out;
+        },
         .cloudflare => cfClientTool(app, ctx, conv_dir, ctrl_cursor, name, args, no_ack_streak),
     };
 }

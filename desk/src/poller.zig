@@ -246,6 +246,7 @@ pub const Poller = struct {
                 .sentinel_local_set => self.doLocalSentinelSet(c.idStr(), c.textStr()),
                 .sentinel_local_decide => self.doLocalSentinelDecide(c.idStr(), c.textStr()),
                 .sentinel_cases_decide => self.doSentinelCasesDecide(c.idStr(), c.textStr()),
+                .sentinel_clear => self.doSentinelClear(std.mem.eql(u8, c.idStr(), "account"), c.textStr()),
                 .garrett_remove => self.doGarrett(null),
                 // a "live ↗" on a Cloudflare deploy chip: the URL rides Command.text, the browser opens it
                 .open_url => if (std.mem.startsWith(u8, c.textStr(), "https://") or std.mem.eql(u8, c.textStr(), updater.STORE_UPDATES)) self.openUrl(c.textStr()),
@@ -1211,10 +1212,10 @@ pub const Poller = struct {
             return;
         };
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
-        var ub: [2048]u8 = undefined;
-        const url = valueForKey(resp.body, "url", &ub);
+        var ub: [8192]u8 = undefined;
+        const url = billingLinkOf(resp.body, &ub);
         var eb: [320]u8 = undefined;
-        if (resp.status != 200 or !garrett_account.billingUrl(url)) {
+        if (resp.status != 200 or url.len == 0) {
             const why = valueForKey(resp.body, "err", &eb);
             self.store.pushNotif(title, if (why.len > 0) why else "the billing page could not be opened", 2);
             return;
@@ -1320,7 +1321,7 @@ pub const Poller = struct {
 
     /// Switch the mode. The server does it at once and remembers it; only its owner may, at that computer.
     fn doMode(self: *Poller, private: bool) void {
-        const title = if (private) "Private mode" else "Agent Garrett";
+        const title = if (private) "Local mode" else "Agent Garrett";
         var tbuf: [128]u8 = undefined;
         const resp = netcli.garrettMode(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), if (private) "{\"private\":true}" else "{\"private\":false}") orelse {
             self.store.pushNotif(title, "the local server is not answering yet - try again in a moment", 2);
@@ -1356,20 +1357,25 @@ pub const Poller = struct {
         self.store.routing = got;
     }
 
-    /// `what` is "style" or a role, `value` the style or the model picked for it.
+    /// `what` is "style" or a role, `value` the style or the model picked for it; or one of routingBody's others.
     fn doRouting(self: *Poller, what: []const u8, value: []const u8) void {
-        var bb: [160]u8 = undefined;
+        defer { // the window shows its own version until here
+            self.store.lock();
+            self.store.routing_done +%= 1;
+            self.store.unlock();
+        }
+        var bb: [400]u8 = undefined;
         const body = routingBody(&bb, what, value) orelse return;
         var tbuf: [128]u8 = undefined;
         const resp = netcli.garrettRouting(self.io, self.gpa, self.port(), self.tokenSnap(&tbuf), body) orelse {
-            self.store.pushNotif("Model routing", "the local server is not answering yet - try again in a moment", 2);
+            self.store.pushNotif("Model stack", "the local server is not answering yet - try again in a moment", 2);
             return;
         };
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
         if (resp.status == 200) return self.keepRouting(inference.Routing.parse(self.gpa, resp.body));
         var eb: [240]u8 = undefined;
         const why = valueForKey(resp.body, "err", &eb);
-        self.store.pushNotif("Model routing", if (why.len > 0) why else "the change was refused", 2);
+        self.store.pushNotif("Model stack", if (why.len > 0) why else "the change was refused", 2);
     }
 
     /// The account's requests by day. Cleared with the account (refreshAccount), so one sign-in never shows another's.
@@ -1643,6 +1649,7 @@ pub const Poller = struct {
 
     /// Start or stop training-set capture. The server owns the recording (it is the process every
     /// chat turn runs in); this just flips it and re-polls so the panel reflects the truth at once.
+    /// Starting is the owner's own press of the button under what is recorded, which is their consent.
     fn doDataset(self: *Poller, start: bool, label: []const u8) void {
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
@@ -1660,7 +1667,7 @@ pub const Poller = struct {
                 esc[n] = if (ch < 0x20) ' ' else ch;
                 n += 1;
             }
-            const b = std.fmt.bufPrint(&body, "{{\"label\":\"{s}\"}}", .{esc[0..n]}) catch "{}";
+            const b = std.fmt.bufPrint(&body, "{{\"consent\":true,\"label\":\"{s}\"}}", .{esc[0..n]}) catch "{\"consent\":true}";
             break :blk netcli.datasetStart(self.io, self.gpa, self.port(), tok, b);
         } orelse {
             self.store.pushNotif("Dataset", "server unreachable - is it running?", 2);
@@ -1677,14 +1684,17 @@ pub const Poller = struct {
             return;
         }
         if (resp.status < 200 or resp.status >= 300) {
-            self.store.pushNotif("Dataset", "the server rejected the request", 2);
+            var eb: [240]u8 = undefined;
+            const why = valueForKey(resp.body, "err", &eb);
+            self.store.pushNotif("Dataset", if (why.len > 0) why else "the server rejected the request", 2);
             return;
         }
         if (start) {
-            self.store.pushNotif("Building dataset", "every chat turn, tool call and reply is being captured for training", 1);
+            self.store.pushNotif("Recording a dataset", "Your chats and tasks are recorded until you stop.", 1);
         } else {
-            self.store.pushNotif("Dataset closed", "the set is finalized and ready to train on", 1);
+            self.store.pushNotif("Recording stopped", "The set is complete. Open its folder in Settings > Data.", 1);
         }
+        self.refreshDataset();
     }
 
     /// Poll GET /api/v1/dataset and publish the capture snapshot the Settings panel renders.
@@ -1694,8 +1704,9 @@ pub const Poller = struct {
         const resp = netcli.datasetStatus(self.io, self.gpa, self.port(), tok) orelse return;
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
         if (resp.status != 200) return; // transient — keep the last-known state
-        var idb: [40]u8 = undefined;
-        const id = valueForKey(resp.body, "id", &idb);
+        var fb: [64]u8 = undefined;
+        const folder = valueForKey(resp.body, "folder", &fb);
+        const for_s = intForKey(resp.body, "for_s") orelse 0;
         const recording = std.mem.indexOf(u8, resp.body, "\"recording\":true") != null;
         const calls = intForKey(resp.body, "calls") orelse 0;
         const examples = intForKey(resp.body, "examples") orelse 0;
@@ -1714,9 +1725,8 @@ pub const Poller = struct {
         const s = self.store;
         s.ds_seen = true;
         s.ds_recording = recording;
-        const n = @min(id.len, s.ds_id.len);
-        @memcpy(s.ds_id[0..n], id[0..n]);
-        s.ds_id_len = @intCast(n);
+        s.ds_folder.set(folder);
+        s.ds_for_s = @intCast(for_s);
         s.ds_calls = calls;
         s.ds_examples = examples;
         s.ds_tools = tool_runs;
@@ -2167,6 +2177,20 @@ pub const Poller = struct {
         self.refreshSentinelCases();
     }
 
+    /// Clear a list of cases up to the time in `what`, or bring the cleared ones back ("show"). Those are old news, so
+    /// the next reading says nothing about them.
+    fn doSentinelClear(self: *Poller, account: bool, what: []const u8) void {
+        var bb: [64]u8 = undefined;
+        const body = sentinelClearBody(&bb, what) orelse return;
+        var tbuf: [128]u8 = undefined;
+        const tok = self.tokenSnap(&tbuf);
+        const resp = netcli.sentinelClear(self.io, self.gpa, self.port(), tok, account, body);
+        const seen = if (account) &self.sc_seen else &self.sl_seen;
+        if (std.mem.eql(u8, what, "show")) seen.ready = false;
+        self.sentinelSaid(resp);
+        if (account) self.refreshSentinelCases() else self.refreshLocalSentinel();
+    }
+
     /// One tick of the family view: poll when NL_FAMILY_VIEW is on, a chat drew this frame (family_watch, lowered here
     /// every tick), the server is up, and FAMILY_EVERY_S has passed. With the flag off this reads two bools and stops.
     fn familyTick(self: *Poller, online: bool, now_s: i64) void {
@@ -2338,6 +2362,13 @@ fn sentinelWord(buf: []u8, key: []const u8, action: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{{\"key\":\"{s}\",\"action\":\"{s}\"}}", .{ key, act }) catch null;
 }
 
+/// The body of a clear: up to a time in seconds, or "show" for the way back. Null for anything else.
+fn sentinelClearBody(buf: []u8, what: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, what, "show")) return "{\"show\":true}";
+    const at = std.fmt.parseInt(i64, what, 10) catch return null;
+    return std.fmt.bufPrint(buf, "{{\"up_to\":{d}}}", .{at}) catch null;
+}
+
 /// Which of the sentinel's cases the owner was told about. Three things are worth a notice: a program was frozen
 /// and waits for an answer, one was ended by the sentinel or the model, and one was caught at the highest level but
 /// only reported. A case below that level that was only reported is listed in Settings and says nothing.
@@ -2345,7 +2376,8 @@ const SentinelSeen = struct {
     const Stage = enum { waiting, ended, hostile };
     const Mark = struct { key: [32]u8, at: i64, stage: ?Stage };
     const News = struct { n: usize = 0, name: garrett_account.Text(48) = .{} };
-    const KEEP = 64;
+    /// More than a reading can hold: with fewer, a long list would push out its own marks and be told again and again.
+    const KEEP = garrett_account.LocalSentinel.ROWS * 2;
     /// A program that is started and ended again and again is one notice an hour, not one each time.
     const AGAIN_S: i64 = 3600;
 
@@ -2698,15 +2730,60 @@ fn famNoteTitle(buf: []u8, note: FamSeen.Note) []const u8 {
 }
 
 /// The POST body of one routing change, or null for a value that is not a plain word: nothing here is escaped.
+///
+/// A saved stack is used or removed by its name. To save one, `value` holds a line each: its name, the name it had (empty
+/// for a new one), and the model of every role.
 fn routingBody(buf: []u8, what: []const u8, value: []const u8) ?[]const u8 {
-    if (!std.mem.eql(u8, what, "style") and std.meta.stringToEnum(inference.Role, what) == null) return null;
     if (value.len == 0) return null;
-    for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return null;
+    if (std.mem.eql(u8, what, "stack") or std.mem.eql(u8, what, "remove")) {
+        return if (stackName(value)) std.fmt.bufPrint(buf, "{{\"{s}\":\"{s}\"}}", .{ what, value }) catch null else null;
+    }
+    const save = std.mem.eql(u8, what, "save");
+    if (save or std.mem.eql(u8, what, "roles")) {
+        var lines = std.mem.splitScalar(u8, value, '\n');
+        var w = std.Io.Writer.fixed(buf);
+        w.writeByte('{') catch return null;
+        if (save) {
+            const name = lines.first();
+            const was = lines.next() orelse return null;
+            if (name.len == 0 or !stackName(name) or !stackName(was)) return null;
+            w.print("\"save\":\"{s}\",\"was\":\"{s}\",", .{ name, was }) catch return null;
+        }
+        for (inference.ROLES, 0..) |role, i| {
+            const label = lines.next() orelse return null;
+            if (!plainLabel(label)) return null;
+            w.print("{s}\"{s}\":\"{s}\"", .{ if (i > 0) "," else "", @tagName(role), label }) catch return null;
+        }
+        w.writeAll("}") catch return null;
+        return w.buffered();
+    }
+    if (!std.mem.eql(u8, what, "style") and std.meta.stringToEnum(inference.Role, what) == null) return null;
+    if (!plainLabel(value)) return null;
     return std.fmt.bufPrint(buf, "{{\"{s}\":\"{s}\"}}", .{ what, value }) catch null;
 }
 
+fn plainLabel(v: []const u8) bool {
+    for (v) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    return v.len > 0;
+}
+
+/// A name that can stand in JSON as it is; the server has the rest of the rules.
+fn stackName(v: []const u8) bool {
+    for (v) |c| if (c < 0x20 or c > 0x7e or c == '"' or c == '\\') return false;
+    return true;
+}
+
 test "a routing change names one style or one role, and nothing that would need escaping" {
-    var b: [160]u8 = undefined;
+    var b: [400]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"stack\":\"Night work\"}", routingBody(&b, "stack", "Night work").?);
+    try std.testing.expectEqualStrings("{\"save\":\"Night work\",\"was\":\"\",\"coding\":\"a-1\",\"thinking\":\"b-2\",\"prompting\":\"c\"}", routingBody(&b, "save", "Night work\n\na-1\nb-2\nc").?);
+    try std.testing.expectEqualStrings("{\"coding\":\"a-1\",\"thinking\":\"b-2\",\"prompting\":\"c\"}", routingBody(&b, "roles", "a-1\nb-2\nc").?);
+    try std.testing.expect(routingBody(&b, "roles", "a-1\nb-2") == null);
+    const long = "m" ** 48; // the longest names and labels fit
+    try std.testing.expect(routingBody(&b, "save", "n" ** 24 ++ "\n" ++ "w" ** 24 ++ "\n" ++ long ++ "\n" ++ long ++ "\n" ++ long) != null);
+    for ([_][2][]const u8{ .{ "stack", "a\"b" }, .{ "save", "a\n\nm\nm" }, .{ "save", "\n\nm\nm\nm" }, .{ "save", "a\n\nm\nm\n" }, .{ "save", "a\nb\\\nm\nm\nm" } }) |bad| {
+        try std.testing.expect(routingBody(&b, bad[0], bad[1]) == null);
+    }
     try std.testing.expectEqualStrings("{\"style\":\"economy\"}", routingBody(&b, "style", "economy").?);
     try std.testing.expectEqualStrings("{\"prompting\":\"cyber-router-2\"}", routingBody(&b, "prompting", "cyber-router-2").?);
     for ([_][2][]const u8{ .{ "api_key", "x" }, .{ "coding", "" }, .{ "coding", "a\",\"style\":\"x" }, .{ "style", "a b" } }) |bad| {
@@ -2731,6 +2808,28 @@ fn valueForKey(json: []const u8, key: []const u8, buf: []u8) []const u8 {
         n += 1;
     }
     return buf[0..n];
+}
+
+/// The billing page in the server's answer, or empty when there is none that may be opened. A checkout address only works
+/// whole, with everything after its '#': one that does not fit is refused, never opened short.
+fn billingLinkOf(body: []const u8, buf: []u8) []const u8 {
+    const url = valueForKey(body, "url", buf);
+    return if (url.len < buf.len and garrett_account.billingUrl(url)) url else "";
+}
+
+test "a checkout address reaches the browser whole, or not at all" {
+    const url = "https://checkout.stripe.com/c/pay/cs_live_" ++ "a1B2" ** 20 ++ "#fidkdWxOYHwnPyd1blpxYHZxWjA0" ++ "SDd%2FJ2FgY2RwaXEnKSdkdWxOYHwn" ** 40 ++ "%3D%3D";
+    var b: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(url, billingLinkOf("{\"ok\":true,\"url\":\"" ++ url ++ "\",\"hosted\":true,\"reason\":\"\"}", &b));
+    var escaped: [8192]u8 = undefined; // the same with its slashes escaped, as JSON may
+    const n = std.mem.replacementSize(u8, url, "/", "\\/");
+    _ = std.mem.replace(u8, url, "/", "\\/", &escaped);
+    var body: [9000]u8 = undefined;
+    try std.testing.expectEqualStrings(url, billingLinkOf(try std.fmt.bufPrint(&body, "{{\"url\":\"{s}\"}}", .{escaped[0..n]}), &b));
+    var small: [600]u8 = undefined;
+    try std.testing.expectEqualStrings("", billingLinkOf("{\"url\":\"" ++ url ++ "\"}", &small));
+    try std.testing.expectEqualStrings("", billingLinkOf("{\"url\":\"https://example.com/\"}", &b));
+    try std.testing.expectEqualStrings("", billingLinkOf("{\"ok\":false,\"err\":\"no\"}", &b));
 }
 
 /// The integer value of a top-level `"key":123` in a flat, server-controlled JSON object.
@@ -3585,6 +3684,37 @@ test "the cases of the account's computers: asked for rarely, told once, and tol
     var b: [96]u8 = undefined;
     try std.testing.expectEqualStrings("{\"key\":\"" ++ k ++ "\",\"action\":\"trust\"}", sentinelWord(&b, k, "trust").?);
     try std.testing.expect(sentinelWord(&b, k, "resolve") == null and sentinelWord(&b, "short", "stop") == null);
+    try std.testing.expectEqualStrings("{\"up_to\":1790000000}", sentinelClearBody(&b, "1790000000").?);
+    try std.testing.expectEqualStrings("{\"show\":true}", sentinelClearBody(&b, "show").?);
+    try std.testing.expect(sentinelClearBody(&b, "") == null and sentinelClearBody(&b, "1}") == null);
+}
+
+test "a full list of cases is told once, and cases brought back after a clear are not news" {
+    const L = garrett_account.LocalSentinel;
+    const got = try std.testing.allocator.create(L);
+    defer std.testing.allocator.destroy(got);
+    got.* = .{ .read = true };
+    const seen = try std.testing.allocator.create(SentinelSeen);
+    defer std.testing.allocator.destroy(seen);
+    seen.* = .{};
+    _ = seen.update(got); // nothing yet when the window opened
+    got.n = L.ROWS;
+    for (&got.rows, 0..) |*r, i| {
+        var kb: [32]u8 = undefined;
+        r.* = .{ .at = @intCast(1000 + i) };
+        r.key.set(std.fmt.bufPrint(&kb, "{x:0>32}", .{i}) catch unreachable);
+        r.level.set("hostile");
+    }
+    try std.testing.expectEqual(@as(usize, L.ROWS), seen.update(got).get(.hostile).n);
+    for (0..3) |_| try std.testing.expectEqual(@as(usize, 0), seen.update(got).get(.hostile).n);
+    const other = try std.testing.allocator.create(SentinelSeen); // a window that never saw them, opened on a cleared list
+    defer std.testing.allocator.destroy(other);
+    other.* = .{};
+    got.n = 0;
+    _ = other.update(got);
+    other.ready = false; // what "show" does
+    got.n = L.ROWS;
+    try std.testing.expectEqual(@as(usize, 0), other.update(got).get(.hostile).n);
 }
 
 test "the family poll: one GET of the on-screen family, published, one notice per finish that speaks no user text, a 404 clears it" {

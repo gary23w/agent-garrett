@@ -12,7 +12,7 @@
 //! how it CALLS tools (tool_calls + the tool's own args/result/ok/ms), and how it BUILDS (every
 //! write_file / edit_file / run_* execution, with what came back).
 //!
-//! WHAT A SET LOOKS LIKE ({data}/sets/<id>/, NL_SETS_DIR overrides the root):
+//! WHAT A SET LOOKS LIKE ({data}/u{uid}/sets/<id>/):
 //!   meta.json            what this set is: label, when, counts, and every (model, provider) seen
 //!   README.md            the format, written INTO the set so it travels with the data
 //!   sft.jsonl            TRAINING-READY. One JSON object per line, OpenAI messages format:
@@ -27,11 +27,13 @@
 //!                        format from later.
 //!   tools.jsonl          every tool EXECUTION: name, verbatim args, the result the model saw, ok, ms.
 //!
-//! ON/OFF IS A FILE, DELIBERATELY. `<root>/RECORDING` holds the active set id. Swarm minds are
-//! separate PROCESSES (the supervisor injects NL_SETS_DIR), and a marker file is the one switch every
-//! process can read with no IPC and no restart — flip it in the server and the next call a worker
-//! makes is already being captured. Each process re-stats it at most every RECHECK_S, so the
-//! per-call cost of "am I recording?" is an atomic load.
+//! WHOSE, AND WHO SAYS SO. A recording belongs to ONE user of this server: they start it, only their chats and tasks
+//! (and the tools those run) go into it, and it is kept in their own folder on this computer. It is off until they start
+//! it. A turn binds its thread to its user (enter/leave); on a thread nobody bound, nothing is recorded, so a request
+//! outside a turn (a one-off question, another user's work, a swarm's own process) can never land in anyone's set.
+//!
+//! `{data}/u{uid}/sets/RECORDING` holds the active set id, so a recording goes on after a restart until its owner stops
+//! it. The server-wide marker of versions before 1.1.57 ({data}/sets/RECORDING) is never read.
 //!
 //! FAIL-QUIET, ALWAYS. Every path here is best-effort: a full disk or a permission error must never
 //! break the turn the user is having. Every write is `catch {}` and every reader treats absence as
@@ -41,8 +43,6 @@ const std = @import("std");
 
 /// The marker file's name inside the sets root; its contents are the active set id.
 pub const MARKER = "RECORDING";
-/// How long a process may trust its cached view of the marker before re-stat'ing it.
-const RECHECK_S: i64 = 2;
 /// A single captured record is capped so one pathological 8MB tool result cannot make a set
 /// unreadable line-by-line. The cap is per FIELD (see clip) — the record itself is never truncated
 /// mid-JSON, which would poison the whole file for a line-oriented reader.
@@ -50,24 +50,42 @@ const FIELD_CAP: usize = 256 * 1024;
 
 const log = std.log.scoped(.dataset);
 
-const St = struct {
-    mutex: std.Io.Mutex = .init,
-    io: std.Io = undefined,
-    gpa: std.mem.Allocator = undefined,
-    configured: bool = false,
-    /// Fast path for the hooks: a relaxed load decides whether to do any work at all.
+/// One user's recording: where their sets are, and the one being written now. Made on their first turn (or their first
+/// look at the setting) and kept while the server runs, so a turn may hold on to it.
+const Rec = struct {
+    root: []const u8, // {data}/u{uid}/sets
+    /// What the hooks check first: false costs a call nothing more than this load.
     armed: std.atomic.Value(bool) = .init(false),
-    root: [512]u8 = @splat(0),
-    root_len: u16 = 0,
     id: [64]u8 = @splat(0),
     id_len: u8 = 0,
-    last_check_s: i64 = 0,
-    // live counters for the status row (this process's view; meta.json is recomputed on stop)
+    label: [LABEL_MAX]u8 = @splat(0),
+    label_len: u8 = 0,
+    started_s: i64 = 0,
     calls: u64 = 0,
     examples: u64 = 0,
     tools: u64 = 0,
+
+    fn idStr(r: *const Rec) []const u8 {
+        return r.id[0..r.id_len];
+    }
+    fn labelStr(r: *const Rec) []const u8 {
+        return r.label[0..r.label_len];
+    }
+};
+const LABEL_MAX = 80;
+
+const St = struct {
+    mutex: std.Io.Mutex = .init, // over every Rec and every file written
+    io: std.Io = undefined,
+    gpa: std.mem.Allocator = undefined,
+    ready: bool = false,
+    recs: std.ArrayListUnmanaged(*Rec) = .empty, // page_allocator's, never freed
 };
 var st: St = .{};
+
+/// Whose work this thread is doing, and which surface it serves. Null: nobody's, so nothing is recorded.
+threadlocal var bound: ?*Rec = null;
+threadlocal var bound_source: Source = .other;
 
 fn lock() void {
     st.mutex.lockUncancelable(st.io);
@@ -80,106 +98,112 @@ fn nowS() i64 {
     return @intCast(std.Io.Timestamp.now(st.io, .real).toSeconds());
 }
 
-/// Legacy recorder tests only. No production entry point may arm this shared recorder,
-/// even if an earlier install left a marker or an inherited NL_SETS_DIR.
-fn configure(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, data: []const u8) void {
-    if (!@import("builtin").is_test) @compileError("Dataset capture requires per-session consent");
-    st.io = io;
-    lock();
-    defer unlock();
+/// Once, when the server starts. A process that never calls it (a swarm worker, the command line) records nothing.
+pub fn init(gpa: std.mem.Allocator, io: std.Io) void {
     st.gpa = gpa;
-    st.configured = true;
+    st.io = io;
+    st.ready = true;
+}
+
+/// `uid`'s recording, made (and read back from their folder) the first time. Caller holds the lock.
+fn recOf(data: []const u8, uid: u64) ?*Rec {
+    if (data.len == 0 or uid == 0) return null;
     var buf: [512]u8 = undefined;
-    const root: []const u8 = blk: {
-        if (environ.get("NL_SETS_DIR")) |d| {
-            const t = std.mem.trim(u8, d, " \r\n\t");
-            if (t.len > 0 and t.len <= buf.len) break :blk t;
-        }
-        // No env override and no data root (a worker process the supervisor did not point at a set):
-        // stay UNCONFIGURED rather than deriving "/sets" and writing into the filesystem root.
-        if (data.len == 0) {
-            st.configured = false;
-            return;
-        }
-        break :blk std.fmt.bufPrint(&buf, "{s}/sets", .{data}) catch return;
+    const root = std.fmt.bufPrint(&buf, "{s}/u{d}/sets", .{ data, uid }) catch return null;
+    for (st.recs.items) |r| if (std.mem.eql(u8, r.root, root)) return r;
+    const pa = std.heap.page_allocator;
+    const r = pa.create(Rec) catch return null;
+    r.* = .{ .root = pa.dupe(u8, root) catch {
+        pa.destroy(r);
+        return null;
+    } };
+    st.recs.append(pa, r) catch {
+        pa.free(r.root);
+        pa.destroy(r);
+        return null;
     };
-    st.root_len = @intCast(@min(root.len, st.root.len));
-    @memcpy(st.root[0..st.root_len], root[0..st.root_len]);
-    st.last_check_s = 0; // force a marker read on the first check
-    refreshLocked();
+    resumeLocked(r);
+    return r;
 }
 
-/// The sets root — the supervisor passes this to workers as NL_SETS_DIR. Empty before configure().
-pub fn setsDir() []const u8 {
-    if (!st.configured) return "";
-    lock();
-    defer unlock();
-    return st.root[0..st.root_len];
-}
-
-/// Re-read the marker when the cached view is stale. Caller holds the lock.
-fn refreshLocked() void {
-    const now = nowS();
-    if (now - st.last_check_s < RECHECK_S) return;
-    st.last_check_s = now;
-    st.id_len = 0;
+/// Go on with the recording its marker names, if there is one.
+fn resumeLocked(r: *Rec) void {
     var pbuf: [600]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{st.root[0..st.root_len]}) catch {
-        st.armed.store(false, .release);
-        return;
-    };
-    const f = std.Io.Dir.cwd().openFile(st.io, p, .{}) catch {
-        st.armed.store(false, .release);
-        return;
-    };
-    defer f.close(st.io);
+    const p = std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{r.root}) catch return;
     var idbuf: [80]u8 = undefined;
-    const n = f.readPositionalAll(st.io, &idbuf, 0) catch 0;
-    const id = std.mem.trim(u8, idbuf[0..n], " \r\n\t");
-    // a set id is a path segment we build ourselves — refuse anything that could escape the root
-    if (id.len == 0 or id.len > st.id.len or std.mem.indexOfAny(u8, id, "/\\.\"") != null) {
-        st.armed.store(false, .release);
-        return;
-    }
-    @memcpy(st.id[0..id.len], id);
-    st.id_len = @intCast(id.len);
-    st.armed.store(true, .release);
+    const id = std.mem.trim(u8, std.Io.Dir.cwd().readFile(st.io, p, &idbuf) catch return, " \r\n\t");
+    // a set id is a path segment we build ourselves: refuse anything that could leave the folder
+    if (id.len == 0 or id.len > r.id.len or std.mem.indexOfAny(u8, id, "/\\.\":") != null) return;
+    var mbuf: [700]u8 = undefined;
+    const mp = std.fmt.bufPrint(&mbuf, "{s}/{s}/meta.json", .{ r.root, id }) catch return;
+    var fbuf: [2048]u8 = undefined;
+    const raw = std.Io.Dir.cwd().readFile(st.io, mp, &fbuf) catch return; // its folder is gone: nothing to go on with
+    const Meta = struct { label: []const u8 = "", started_s: i64 = 0, calls: u64 = 0, examples: u64 = 0, tool_runs: u64 = 0 };
+    const m = std.json.parseFromSlice(Meta, std.heap.page_allocator, raw, .{ .ignore_unknown_fields = true }) catch return;
+    defer m.deinit();
+    r.calls = m.value.calls;
+    r.examples = m.value.examples;
+    r.tools = m.value.tool_runs;
+    r.started_s = m.value.started_s;
+    setLabel(r, m.value.label);
+    @memcpy(r.id[0..id.len], id);
+    r.id_len = @intCast(id.len);
+    r.armed.store(true, .release);
 }
 
-/// The active set id, or empty. Cheap: an atomic load, then a stat at most every RECHECK_S.
-fn activeId(buf: []u8) []const u8 {
-    if (!st.configured) return "";
+fn setLabel(r: *Rec, label: []const u8) void {
+    var n = @min(label.len, r.label.len);
+    while (n > 0 and n < label.len and (label[n] & 0xC0) == 0x80) n -= 1; // never half a character
+    @memcpy(r.label[0..n], label[0..n]);
+    r.label_len = @intCast(n);
+}
+
+/// What a thread was bound to before `enter`, for `leave` to put back (a turn can run inside another on one thread).
+pub const Bound = struct { rec: ?*Rec, source: Source };
+
+/// From here to `leave`, what this thread asks a model and what its tools do is `uid`'s.
+pub fn enter(data: []const u8, uid: u64, source: Source) Bound {
+    const before: Bound = .{ .rec = bound, .source = bound_source };
+    bound = null;
+    bound_source = source;
+    if (!st.ready) return before;
     lock();
     defer unlock();
-    refreshLocked();
-    if (st.id_len == 0 or st.id_len > buf.len) return "";
-    @memcpy(buf[0..st.id_len], st.id[0..st.id_len]);
-    return buf[0..st.id_len];
+    bound = recOf(data, uid);
+    return before;
+}
+
+pub fn leave(before: Bound) void {
+    bound = before.rec;
+    bound_source = before.source;
 }
 
 pub const Status = struct {
-    configured: bool,
-    recording: bool,
-    id: []const u8, // fixed storage; valid until the next start/stop
-    root: []const u8,
-    calls: u64,
-    examples: u64,
-    tools: u64,
+    recording: bool = false,
+    id: []const u8 = "",
+    label: []const u8 = "",
+    /// How long it has been recording, in seconds.
+    for_s: i64 = 0,
+    calls: u64 = 0,
+    examples: u64 = 0,
+    tools: u64 = 0,
 };
 
-pub fn status() Status {
-    if (!st.configured) return .{ .configured = false, .recording = false, .id = "", .root = "", .calls = 0, .examples = 0, .tools = 0 };
+/// `uid`'s recording as it stands. The strings are `arena`'s.
+pub fn status(data: []const u8, uid: u64, arena: std.mem.Allocator) Status {
+    if (!st.ready) return .{};
     lock();
     defer unlock();
-    refreshLocked();
+    const r = recOf(data, uid) orelse return .{};
+    if (r.id_len == 0) return .{};
     return .{
-        .configured = true,
-        .recording = st.id_len > 0,
-        .id = st.id[0..st.id_len],
-        .root = st.root[0..st.root_len],
-        .calls = st.calls,
-        .examples = st.examples,
-        .tools = st.tools,
+        .recording = true,
+        .id = arena.dupe(u8, r.idStr()) catch "",
+        .label = arena.dupe(u8, r.labelStr()) catch "",
+        .for_s = @max(0, nowS() - r.started_s),
+        .calls = r.calls,
+        .examples = r.examples,
+        .tools = r.tools,
     };
 }
 
@@ -207,119 +231,76 @@ fn mintId(buf: []u8) []const u8 {
     }) catch "set-unnamed";
 }
 
-/// Begin recording. Creates the set directory, writes meta.json + README.md, then raises the marker
-/// (last, so no process can see a set id whose directory is not there yet). Returns the set id.
-fn start(label: []const u8) ![]const u8 {
-    if (!st.configured) return error.NotConfigured;
+/// Begin a set for `uid`: only on their own word. Makes its folder, writes meta.json and README.md, then the marker (last,
+/// so it never names a set that is not there).
+pub fn start(data: []const u8, uid: u64, label: []const u8) !void {
+    if (!st.ready) return error.NotReady;
     lock();
     defer unlock();
-    refreshLocked();
-    if (st.id_len > 0) return error.AlreadyRecording;
+    const r = recOf(data, uid) orelse return error.CreateFailed;
+    if (r.id_len > 0) return error.AlreadyRecording;
 
     var idbuf: [64]u8 = undefined;
     const id = mintId(&idbuf);
-    const root = st.root[0..st.root_len];
-    _ = std.Io.Dir.cwd().createDirPathStatus(st.io, root, .default_dir) catch {};
-    var dbuf: [640]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ root, id }) catch return error.PathTooLong;
-    _ = std.Io.Dir.cwd().createDirPathStatus(st.io, dir, .default_dir) catch return error.CreateFailed;
+    const cwd = std.Io.Dir.cwd();
     var mbuf: [700]u8 = undefined;
-    const mdir = std.fmt.bufPrint(&mbuf, "{s}/by-model", .{dir}) catch return error.PathTooLong;
-    _ = std.Io.Dir.cwd().createDirPathStatus(st.io, mdir, .default_dir) catch {};
+    const mdir = std.fmt.bufPrint(&mbuf, "{s}/{s}/by-model", .{ r.root, id }) catch return error.PathTooLong;
+    _ = cwd.createDirPathStatus(st.io, mdir, .default_dir) catch return error.CreateFailed;
 
-    writeMeta(dir, id, label, nowS(), 0, false);
-    writeReadme(dir, id, label);
+    r.calls = 0;
+    r.examples = 0;
+    r.tools = 0;
+    r.started_s = nowS();
+    setLabel(r, label);
+    @memcpy(r.id[0..id.len], id);
+    r.id_len = @intCast(id.len);
+    errdefer r.id_len = 0;
+    writeMeta(r, 0);
+    writeReadme(r);
 
-    st.calls = 0;
-    st.examples = 0;
-    st.tools = 0;
-
-    // the marker LAST: its presence is what turns every process on
     var pbuf: [700]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{root}) catch return error.PathTooLong;
-    std.Io.Dir.cwd().writeFile(st.io, .{ .sub_path = p, .data = id }) catch return error.CreateFailed;
-
-    @memcpy(st.id[0..id.len], id);
-    st.id_len = @intCast(id.len);
-    st.armed.store(true, .release);
-    st.last_check_s = nowS();
-    log.info("recording dataset {s} -> {s}", .{ id, dir });
-    return st.id[0..st.id_len];
+    const p = std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{r.root}) catch return error.PathTooLong;
+    cwd.writeFile(st.io, .{ .sub_path = p, .data = id }) catch return error.CreateFailed;
+    r.armed.store(true, .release);
+    log.info("recording dataset {s} for user {d}", .{ id, uid });
 }
 
-/// Stop recording and finalize the set: drop the marker first (so no further call is captured mid
-/// finalize), then rewrite meta.json with the observed counts.
-fn stop() !void {
-    if (!st.configured) return error.NotConfigured;
+/// End `uid`'s set. The marker goes first: if it cannot be removed the recording would come back with the next start, so
+/// that is said, and nothing more is captured now either way.
+pub fn stop(data: []const u8, uid: u64) !void {
+    if (!st.ready) return error.NotReady;
     lock();
     defer unlock();
-    refreshLocked();
-    if (st.id_len == 0) return error.NotRecording;
-    const root = st.root[0..st.root_len];
+    const r = recOf(data, uid) orelse return error.NotRecording;
+    if (r.id_len == 0) return error.NotRecording;
+    r.armed.store(false, .release);
+    writeMeta(r, nowS());
+    log.info("dataset {s} closed ({d} examples, {d} calls, {d} tool runs)", .{ r.idStr(), r.examples, r.calls, r.tools });
+    r.id_len = 0;
     var pbuf: [700]u8 = undefined;
-    if (std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{root})) |p| {
-        std.Io.Dir.cwd().deleteFile(st.io, p) catch {};
-    } else |_| {}
-    st.armed.store(false, .release);
-
-    var dbuf: [640]u8 = undefined;
-    if (std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ root, st.id[0..st.id_len] })) |dir| {
-        const started = readMetaStarted(dir);
-        writeMeta(dir, st.id[0..st.id_len], readMetaLabel(dir), started, nowS(), true);
-        log.info("dataset {s} finalized ({d} examples, {d} calls, {d} tool runs)", .{ st.id[0..st.id_len], st.examples, st.calls, st.tools });
-    } else |_| {}
-    st.id_len = 0;
-    st.last_check_s = nowS();
+    const p = std.fmt.bufPrint(&pbuf, "{s}/" ++ MARKER, .{r.root}) catch return error.PathTooLong;
+    std.Io.Dir.cwd().deleteFile(st.io, p) catch |e| if (e != error.FileNotFound) return error.MarkerStays;
 }
 
-fn writeMeta(dir: []const u8, id: []const u8, label: []const u8, started_s: i64, ended_s: i64, closed: bool) void {
+/// What the set says about itself, kept current with every record so the counts are right whenever the server ends.
+/// `ended_s` 0: still being written. Caller holds the lock.
+fn writeMeta(r: *const Rec, ended_s: i64) void {
     const gpa = st.gpa;
     var j: std.ArrayListUnmanaged(u8) = .empty;
     defer j.deinit(gpa);
     j.appendSlice(gpa, "{\"v\":1,\"id\":") catch return;
-    jstr(&j, id) catch return;
+    jstr(&j, r.idStr()) catch return;
     j.appendSlice(gpa, ",\"label\":") catch return;
-    jstr(&j, label) catch return;
-    j.print(gpa, ",\"started_s\":{d},\"ended_s\":{d},\"closed\":{s}", .{ started_s, ended_s, if (closed) "true" else "false" }) catch return;
-    j.print(gpa, ",\"calls\":{d},\"examples\":{d},\"tool_runs\":{d}", .{ st.calls, st.examples, st.tools }) catch return;
+    jstr(&j, r.labelStr()) catch return;
+    j.print(gpa, ",\"started_s\":{d},\"ended_s\":{d},\"closed\":{s}", .{ r.started_s, ended_s, if (ended_s > 0) "true" else "false" }) catch return;
+    j.print(gpa, ",\"calls\":{d},\"examples\":{d},\"tool_runs\":{d}", .{ r.calls, r.examples, r.tools }) catch return;
     j.appendSlice(gpa, ",\"format\":\"openai-messages-sft\",\"files\":{\"training\":\"sft.jsonl\",\"raw\":\"raw.jsonl\",\"tools\":\"tools.jsonl\",\"by_model\":\"by-model/\"}}\n") catch return;
     var pbuf: [700]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/meta.json", .{dir}) catch return;
+    const p = std.fmt.bufPrint(&pbuf, "{s}/{s}/meta.json", .{ r.root, r.idStr() }) catch return;
     std.Io.Dir.cwd().writeFile(st.io, .{ .sub_path = p, .data = j.items }) catch {};
 }
 
-/// One field out of the set's own meta.json (start time / label survive a restart).
-fn readMetaStarted(dir: []const u8) i64 {
-    var pbuf: [700]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/meta.json", .{dir}) catch return 0;
-    var buf: [2048]u8 = undefined;
-    const f = std.Io.Dir.cwd().openFile(st.io, p, .{}) catch return 0;
-    defer f.close(st.io);
-    const n = f.readPositionalAll(st.io, &buf, 0) catch return 0;
-    const P = struct { started_s: i64 = 0 };
-    const parsed = std.json.parseFromSlice(P, std.heap.page_allocator, buf[0..n], .{ .ignore_unknown_fields = true }) catch return 0;
-    defer parsed.deinit();
-    return parsed.value.started_s;
-}
-
-var label_scratch: [128]u8 = @splat(0);
-fn readMetaLabel(dir: []const u8) []const u8 {
-    var pbuf: [700]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/meta.json", .{dir}) catch return "";
-    var buf: [2048]u8 = undefined;
-    const f = std.Io.Dir.cwd().openFile(st.io, p, .{}) catch return "";
-    defer f.close(st.io);
-    const n = f.readPositionalAll(st.io, &buf, 0) catch return "";
-    const P = struct { label: []const u8 = "" };
-    const parsed = std.json.parseFromSlice(P, std.heap.page_allocator, buf[0..n], .{ .ignore_unknown_fields = true }) catch return "";
-    defer parsed.deinit();
-    const l = parsed.value.label;
-    const k = @min(l.len, label_scratch.len);
-    @memcpy(label_scratch[0..k], l[0..k]);
-    return label_scratch[0..k];
-}
-
-fn writeReadme(dir: []const u8, id: []const u8, label: []const u8) void {
+fn writeReadme(r: *const Rec) void {
     const gpa = st.gpa;
     const body = std.fmt.allocPrint(gpa,
         \\# veil dataset `{s}`
@@ -345,7 +326,7 @@ fn writeReadme(dir: []const u8, id: []const u8, label: []const u8) void {
         \\- `messages` — the full prompt trajectory, including prior `role:"tool"` results.
         \\- `tools` — the tool schemas that were on the belt for this call (train tool selection, not just prose).
         \\- `model`, `provider`, `base_url` — who produced the completion and where it came from.
-        \\- `source` — `chat`, `swarm`, or `task`: which surface generated it.
+        \\- `source` — `chat` or `task`: which surface generated it.
         \\- `role_label` — the engine's own name for the call (`chat`, `plan`, `loop`, `compact`, …), so a
         \\  trainer can keep the agentic step and the summarizer apart.
         \\- `finish_reason` — `tool_calls`, `stop`, `length`, or `incomplete`. Read this before training; see below.
@@ -373,31 +354,22 @@ fn writeReadme(dir: []const u8, id: []const u8, label: []const u8) void {
         \\**Decontaminate against your eval before training.** These are real turns, so anything you also
         \\use as a held-out drill will be in here. Match on the normalised user turn, not just byte equality.
         \\
-    , .{ id, if (label.len > 0) label else "(no label)" }) catch return;
+    , .{ r.idStr(), if (r.label_len > 0) r.labelStr() else "(no label)" }) catch return;
     defer gpa.free(body);
     var pbuf: [700]u8 = undefined;
-    const p = std.fmt.bufPrint(&pbuf, "{s}/README.md", .{dir}) catch return;
+    const p = std.fmt.bufPrint(&pbuf, "{s}/{s}/README.md", .{ r.root, r.idStr() }) catch return;
     std.Io.Dir.cwd().writeFile(st.io, .{ .sub_path = p, .data = body }) catch {};
 }
 
 // ---- the capture hooks --------------------------------------------------------------------------
 
 /// Which surface produced a record. The engine knows; the dataset should not have to guess.
-pub const Source = enum { chat, swarm, task, other };
+pub const Source = enum { chat, task, other };
 
-/// The surface THIS PROCESS serves: the server sets `.chat` at boot, a spawned swarm worker sets
-/// `.swarm`. Process-wide because it is a property of the binary's role, not of any one call — and
-/// it is the field that answers "where did this response come from" at training time.
-var proc_source: Source = .other;
-
-pub fn setSource(s: Source) void {
-    proc_source = s;
-}
-
-/// The fast gate every hook checks first: an atomic load, no lock, no syscall. False means the
-/// capture path costs a single relaxed read per LLM call and per tool run.
+/// The fast gate every hook checks first: a thread's own pointer and an atomic load, no lock, no syscall.
 pub fn armed() bool {
-    return st.armed.load(.acquire);
+    const r = bound orelse return false;
+    return r.armed.load(.acquire);
 }
 
 /// One completed LLM call, as the engine saw it.
@@ -430,19 +402,20 @@ pub const Call = struct {
 /// Record one LLM call. No-op unless recording. Never throws — a capture failure must not disturb
 /// the turn that produced it.
 pub fn recordCall(c_in: Call) void {
-    if (!st.armed.load(.acquire)) return;
-    var idbuf: [64]u8 = undefined;
-    const id = activeId(&idbuf);
-    if (id.len == 0) return;
+    if (!armed()) return;
+    const r = bound.?;
     const gpa = st.gpa;
     var c = c_in;
-    // The transport does not know which SURFACE it is serving — the process does. An explicit
-    // source on the call still wins; `.other` means "ask the process", which is how a chat record
-    // gets tagged `chat` and a swarm mind's gets `swarm`.
-    if (c.source == .other) c.source = proc_source;
+    // The transport does not know which SURFACE it is serving; the turn that bound this thread does.
+    if (c.source == .other) c.source = bound_source;
 
+    // One writer at a time, to the end of the record: two chats of one user append to the same files. The set can have
+    // been stopped, or another started, since the check above.
+    lock();
+    defer unlock();
+    if (r.id_len == 0) return;
     var dbuf: [700]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ setsDirRaw(), id }) catch return;
+    const dir = std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ r.root, r.idStr() }) catch return;
 
     // ---- raw.jsonl: everything, request body spliced verbatim ----
     var raw: std.ArrayListUnmanaged(u8) = .empty;
@@ -531,10 +504,9 @@ pub fn recordCall(c_in: Call) void {
         }
     }
 
-    lock();
-    defer unlock();
-    st.calls += 1;
-    if (made_example) st.examples += 1;
+    r.calls += 1;
+    if (made_example) r.examples += 1;
+    writeMeta(r, 0);
 }
 
 /// One tool execution, as the dispatcher saw it: what the model asked for, and what came back.
@@ -552,15 +524,16 @@ pub const ToolRun = struct {
 };
 
 pub fn recordTool(t_in: ToolRun) void {
-    if (!st.armed.load(.acquire)) return;
-    var idbuf: [64]u8 = undefined;
-    const id = activeId(&idbuf);
-    if (id.len == 0) return;
+    if (!armed()) return;
+    const r = bound.?;
     const gpa = st.gpa;
     var t = t_in;
-    if (t.source == .other) t.source = proc_source;
+    if (t.source == .other) t.source = bound_source;
+    lock();
+    defer unlock();
+    if (r.id_len == 0) return;
     var dbuf: [700]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ setsDirRaw(), id }) catch return;
+    const dir = std.fmt.bufPrint(&dbuf, "{s}/{s}", .{ r.root, r.idStr() }) catch return;
 
     var j: std.ArrayListUnmanaged(u8) = .empty;
     defer j.deinit(gpa);
@@ -581,18 +554,18 @@ pub fn recordTool(t_in: ToolRun) void {
     j.appendSlice(gpa, "}\n") catch return;
     appendTo(dir, "tools.jsonl", j.items);
 
-    lock();
-    defer unlock();
-    st.tools += 1;
+    r.tools += 1;
+    writeMeta(r, 0);
 }
 
-/// Every captured set as a JSON ARRAY BODY (no brackets), newest first — each element is that set's
+/// Every set of `uid` as a JSON ARRAY BODY (no brackets), newest first — each element is that set's
 /// own meta.json, spliced verbatim. The meta file IS the record, so a listing cannot drift from what
 /// the set says about itself. Best-effort: an unreadable set is skipped, never a failed listing.
-pub fn listInto(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) void {
-    if (!st.configured) return;
-    const root = setsDirRaw();
-    if (root.len == 0) return;
+pub fn listInto(data: []const u8, uid: u64, arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) void {
+    if (!st.ready) return;
+    lock();
+    defer unlock();
+    const root = (recOf(data, uid) orelse return).root;
     var d = std.Io.Dir.cwd().openDir(st.io, root, .{ .iterate = true }) catch return;
     defer d.close(st.io);
     // ids are minted sortable (set-YYYYMMDD-HHMMSS-NNN), so collecting then reversing gives newest first
@@ -623,12 +596,6 @@ pub fn listInto(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) void
 
 // ---- helpers ------------------------------------------------------------------------------------
 
-/// The root WITHOUT taking the lock — callers here already hold it or are on the fast path. Safe:
-/// the root is written once at configure and never mutated after.
-fn setsDirRaw() []const u8 {
-    return st.root[0..st.root_len];
-}
-
 /// Opening of the system block holding the user's durable credential store. Everything from here to
 /// the end of that JSON string is dropped: the block's own header calls its contents "keys, logins,
 /// preferences", so there is nothing in it worth training on and a great deal worth leaking.
@@ -636,7 +603,7 @@ const MEM_MARKER = "YOUR MEMORY (durable facts";
 
 /// Credential prefixes masked wherever they appear. Deliberately few — a prefix that also occurs in
 /// ordinary prose would blank real training signal, so only unambiguous ones are listed.
-const TOKEN_PREFIXES = [_][]const u8{ "hf_", "sk-", "ghp_", "gho_", "github_pat_", "vcp_", "xoxb-", "xoxp-", "AKIA", "AIza" };
+const TOKEN_PREFIXES = [_][]const u8{ "hf_", "sk-", "ghp_", "gho_", "github_pat_", "vcp_", "xoxb-", "xoxp-", "AKIA", "AIza", "nlk_", "gta_" };
 
 fn isTokenChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
@@ -860,7 +827,7 @@ pub fn hostOf(url: []const u8) []const u8 {
     return s;
 }
 
-var slug_buf: [96]u8 = @splat(0);
+threadlocal var slug_buf: [96]u8 = @splat(0);
 /// A model id as a safe file-name segment: everything outside [A-Za-z0-9._-] becomes '_'. Empty
 /// reads as "unknown" so a shard always has a name.
 pub fn slug(model: []const u8) []const u8 {
@@ -949,23 +916,22 @@ test "a set records a full turn: sft example carries messages, tools, reasoning 
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
 
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.put("NL_SETS_DIR", root ++ "/sets");
-    configure(gpa, io, &env, root);
-    defer {
-        stop() catch {};
-        st.configured = false;
-        st.armed.store(false, .release);
-    }
+    init(gpa, io);
+    defer st.ready = false;
+    const before = enter(root, 7, .chat);
+    defer leave(before);
+    defer stop(root, 7) catch {};
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
 
     // nothing is captured before start()
     recordCall(.{ .model = "m", .content = "ignored", .request_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}" });
-    try std.testing.expect(!status().recording);
+    try std.testing.expect(!status(root, 7, ids.allocator()).recording);
 
-    const id = try start("unit test");
+    try start(root, 7, "unit test");
+    const id = status(root, 7, ids.allocator()).id;
     try std.testing.expect(std.mem.startsWith(u8, id, "set-"));
-    try std.testing.expect(status().recording);
+    try std.testing.expect(status(root, 7, ids.allocator()).recording);
 
     recordCall(.{
         .source = .chat,
@@ -988,7 +954,7 @@ test "a set records a full turn: sft example carries messages, tools, reasoning 
     recordTool(.{ .source = .chat, .name = "write_file", .args_json = "{\"path\":\"a.txt\",\"content\":\"hi\"}", .result = "wrote a.txt", .ok = true, .ms = 3 });
 
     var pbuf: [256]u8 = undefined;
-    const sft_path = try std.fmt.bufPrint(&pbuf, "{s}/sets/{s}/sft.jsonl", .{ root, id });
+    const sft_path = try std.fmt.bufPrint(&pbuf, "{s}/u7/sets/{s}/sft.jsonl", .{ root, id });
     const sft = try std.Io.Dir.cwd().readFileAlloc(io, sft_path, gpa, .limited(1 << 20));
     defer gpa.free(sft);
 
@@ -1017,14 +983,14 @@ test "a set records a full turn: sft example carries messages, tools, reasoning 
 
     // the per-model shard holds the same example
     var sbuf: [256]u8 = undefined;
-    const shard_path = try std.fmt.bufPrint(&sbuf, "{s}/sets/{s}/by-model/example-12b.jsonl", .{ root, id });
+    const shard_path = try std.fmt.bufPrint(&sbuf, "{s}/u7/sets/{s}/by-model/example-12b.jsonl", .{ root, id });
     const shard = try std.Io.Dir.cwd().readFileAlloc(io, shard_path, gpa, .limited(1 << 20));
     defer gpa.free(shard);
     try std.testing.expectEqualStrings(std.mem.trim(u8, sft, " \r\n"), std.mem.trim(u8, shard, " \r\n"));
 
     // raw.jsonl keeps the verbatim request + the timing/token facts sft drops
     var rbuf: [256]u8 = undefined;
-    const raw_path = try std.fmt.bufPrint(&rbuf, "{s}/sets/{s}/raw.jsonl", .{ root, id });
+    const raw_path = try std.fmt.bufPrint(&rbuf, "{s}/u7/sets/{s}/raw.jsonl", .{ root, id });
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, raw_path, gpa, .limited(1 << 20));
     defer gpa.free(raw);
     const rp = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, raw, " \r\n"), .{});
@@ -1036,7 +1002,7 @@ test "a set records a full turn: sft example carries messages, tools, reasoning 
 
     // tools.jsonl carries the execution with its arguments as real JSON, not a string
     var tbuf: [256]u8 = undefined;
-    const tool_path = try std.fmt.bufPrint(&tbuf, "{s}/sets/{s}/tools.jsonl", .{ root, id });
+    const tool_path = try std.fmt.bufPrint(&tbuf, "{s}/u7/sets/{s}/tools.jsonl", .{ root, id });
     const tools_txt = try std.Io.Dir.cwd().readFileAlloc(io, tool_path, gpa, .limited(1 << 20));
     defer gpa.free(tools_txt);
     const tp = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, tools_txt, " \r\n"), .{});
@@ -1045,7 +1011,7 @@ test "a set records a full turn: sft example carries messages, tools, reasoning 
     try std.testing.expectEqualStrings("a.txt", tp.value.object.get("args").?.object.get("path").?.string);
     try std.testing.expectEqualStrings("wrote a.txt", tp.value.object.get("result").?.string);
 
-    const s = status();
+    const s = status(root, 7, ids.allocator());
     try std.testing.expectEqual(@as(u64, 1), s.calls);
     try std.testing.expectEqual(@as(u64, 1), s.examples);
     try std.testing.expectEqual(@as(u64, 1), s.tools);
@@ -1064,18 +1030,15 @@ test "every record is ONE physical line even when the request body is pretty-pri
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.put("NL_SETS_DIR", root ++ "/sets");
-    configure(gpa, io, &env, root);
-    defer {
-        stop() catch {};
-        st.configured = false;
-        st.armed.store(false, .release);
-    }
-    setSource(.chat);
-    defer setSource(.other);
-    const id = try start("oneline");
+    init(gpa, io);
+    defer st.ready = false;
+    const before = enter(root, 7, .chat);
+    defer leave(before);
+    defer stop(root, 7) catch {};
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
+    try start(root, 7, "oneline");
+    const id = status(root, 7, ids.allocator()).id;
 
     // a body shaped like the real one: newlines BETWEEN tokens, and a newline INSIDE a string that
     // is already escaped (the system prompt) — the first must fold, the second must survive intact
@@ -1092,7 +1055,7 @@ test "every record is ONE physical line even when the request body is pretty-pri
     });
 
     var pbuf: [256]u8 = undefined;
-    const sft_path = try std.fmt.bufPrint(&pbuf, "{s}/sets/{s}/sft.jsonl", .{ root, id });
+    const sft_path = try std.fmt.bufPrint(&pbuf, "{s}/u7/sets/{s}/sft.jsonl", .{ root, id });
     const sft = try std.Io.Dir.cwd().readFileAlloc(io, sft_path, gpa, .limited(1 << 20));
     defer gpa.free(sft);
     // exactly one line: one trailing newline, none inside
@@ -1105,12 +1068,12 @@ test "every record is ONE physical line even when the request body is pretty-pri
     // the ESCAPED newline inside the system prompt is content, not layout — it must survive
     try std.testing.expectEqualStrings("line one\nline two", msgs[0].object.get("content").?.string);
     try std.testing.expectEqual(@as(usize, 2), p.value.object.get("tools").?.array.items.len);
-    // and the process source tagged the record without the caller passing one
+    // and the turn's own surface tagged the record without the caller passing one
     try std.testing.expectEqualStrings("chat", p.value.object.get("source").?.string);
 
     // raw.jsonl holds the same guarantee
     var rbuf: [256]u8 = undefined;
-    const raw_path = try std.fmt.bufPrint(&rbuf, "{s}/sets/{s}/raw.jsonl", .{ root, id });
+    const raw_path = try std.fmt.bufPrint(&rbuf, "{s}/u7/sets/{s}/raw.jsonl", .{ root, id });
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, raw_path, gpa, .limited(1 << 20));
     defer gpa.free(raw);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\n"));
@@ -1133,16 +1096,15 @@ test "a tool arg carrying literal control bytes still writes one valid JSON line
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.put("NL_SETS_DIR", root ++ "/sets");
-    configure(gpa, io, &env, root);
-    defer {
-        stop() catch {};
-        st.configured = false;
-        st.armed.store(false, .release);
-    }
-    const id = try start("ctlbytes");
+    init(gpa, io);
+    defer st.ready = false;
+    const before = enter(root, 7, .chat);
+    defer leave(before);
+    defer stop(root, 7) catch {};
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
+    try start(root, 7, "ctlbytes");
+    const id = status(root, 7, ids.allocator()).id;
 
     // literal 0x0a / 0x09 / 0x01 INSIDE the argument string (not the two-char JSON escapes), and a
     // newline BETWEEN tokens, which is layout and must still fold to a space
@@ -1153,7 +1115,7 @@ test "a tool arg carrying literal control bytes still writes one valid JSON line
     });
 
     var pbuf: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/sets/{s}/tools.jsonl", .{ root, id });
+    const path = try std.fmt.bufPrint(&pbuf, "{s}/u7/sets/{s}/tools.jsonl", .{ root, id });
     const rec = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(rec);
     const line = std.mem.trim(u8, rec, " \r\n");
@@ -1184,19 +1146,17 @@ test "a pre-rendered prompt call is kept in raw but never faked into an sft exam
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.put("NL_SETS_DIR", root ++ "/sets");
-    configure(gpa, io, &env, root);
-    defer {
-        stop() catch {};
-        st.configured = false;
-        st.armed.store(false, .release);
-    }
-    const id = try start("");
+    init(gpa, io);
+    defer st.ready = false;
+    const before = enter(root, 7, .chat);
+    defer leave(before);
+    defer stop(root, 7) catch {};
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
+    try start(root, 7, "");
+    const id = status(root, 7, ids.allocator()).id;
 
     recordCall(.{
-        .source = .swarm,
         .role_label = "chat",
         .model = "example-12b",
         .request_body = "{\"model\":\"example-12b\",\"prompt\":\"<bos>hi\",\"raw\":true}",
@@ -1205,17 +1165,17 @@ test "a pre-rendered prompt call is kept in raw but never faked into an sft exam
     });
 
     var pbuf: [256]u8 = undefined;
-    const raw_path = try std.fmt.bufPrint(&pbuf, "{s}/sets/{s}/raw.jsonl", .{ root, id });
+    const raw_path = try std.fmt.bufPrint(&pbuf, "{s}/u7/sets/{s}/raw.jsonl", .{ root, id });
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, raw_path, gpa, .limited(1 << 20));
     defer gpa.free(raw);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"prompt\"") != null);
 
     // no sft.jsonl at all: there was no message structure to learn from
     var sbuf: [256]u8 = undefined;
-    const sft_path = try std.fmt.bufPrint(&sbuf, "{s}/sets/{s}/sft.jsonl", .{ root, id });
+    const sft_path = try std.fmt.bufPrint(&sbuf, "{s}/u7/sets/{s}/sft.jsonl", .{ root, id });
     try std.testing.expect(std.Io.Dir.cwd().statFile(io, sft_path, .{}) == error.FileNotFound);
-    try std.testing.expectEqual(@as(u64, 0), status().examples);
-    try std.testing.expectEqual(@as(u64, 1), status().calls);
+    try std.testing.expectEqual(@as(u64, 0), status(root, 7, ids.allocator()).examples);
+    try std.testing.expectEqual(@as(u64, 1), status(root, 7, ids.allocator()).calls);
 }
 
 test "the marker is the switch: stop finalizes and no further call is captured" {
@@ -1227,32 +1187,32 @@ test "the marker is the switch: stop finalizes and no further call is captured" 
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir) catch {};
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try env.put("NL_SETS_DIR", root ++ "/sets");
-    configure(gpa, io, &env, root);
-    defer {
-        st.configured = false;
-        st.armed.store(false, .release);
-    }
+    init(gpa, io);
+    defer st.ready = false;
+    const before = enter(root, 7, .chat);
+    defer leave(before);
+    defer stop(root, 7) catch {};
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
 
-    const id = try start("marker");
+    try start(root, 7, "marker");
+    const id = status(root, 7, ids.allocator()).id;
     // a second start while one runs is refused — two writers into one set id would interleave
-    try std.testing.expectError(error.AlreadyRecording, start("again"));
+    try std.testing.expectError(error.AlreadyRecording, start(root, 7, "again"));
     var mbuf: [256]u8 = undefined;
-    const marker = try std.fmt.bufPrint(&mbuf, "{s}/sets/" ++ MARKER, .{root});
+    const marker = try std.fmt.bufPrint(&mbuf, "{s}/u7/sets/" ++ MARKER, .{root});
     const held = try std.Io.Dir.cwd().readFileAlloc(io, marker, gpa, .limited(256));
     defer gpa.free(held);
     try std.testing.expectEqualStrings(id, std.mem.trim(u8, held, " \r\n"));
 
-    try stop();
-    try std.testing.expect(!status().recording);
+    try stop(root, 7);
+    try std.testing.expect(!status(root, 7, ids.allocator()).recording);
     try std.testing.expect(std.Io.Dir.cwd().statFile(io, marker, .{}) == error.FileNotFound);
-    try std.testing.expectError(error.NotRecording, stop());
+    try std.testing.expectError(error.NotRecording, stop(root, 7));
 
     // meta.json is closed out with the counts
     var pbuf: [256]u8 = undefined;
-    const meta_path = try std.fmt.bufPrint(&pbuf, "{s}/sets/{s}/meta.json", .{ root, id });
+    const meta_path = try std.fmt.bufPrint(&pbuf, "{s}/u7/sets/{s}/meta.json", .{ root, id });
     const meta = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(1 << 16));
     defer gpa.free(meta);
     const mp = try std.json.parseFromSlice(std.json.Value, gpa, meta, .{});
@@ -1264,8 +1224,65 @@ test "the marker is the switch: stop finalizes and no further call is captured" 
     // and with the marker gone, a call after stop writes nothing
     recordCall(.{ .model = "m", .content = "after", .request_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}" });
     var sbuf: [256]u8 = undefined;
-    const sft_path = try std.fmt.bufPrint(&sbuf, "{s}/sets/{s}/sft.jsonl", .{ root, id });
+    const sft_path = try std.fmt.bufPrint(&sbuf, "{s}/u7/sets/{s}/sft.jsonl", .{ root, id });
     try std.testing.expect(std.Io.Dir.cwd().statFile(io, sft_path, .{}) == error.FileNotFound);
+}
+
+test "a recording holds only its owner's work, and goes on after a restart until they stop it" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-dataset-owner-tmp";
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    // what a version before 1.1.57 could have left behind: a marker for the whole server
+    _ = try cwd.createDirPathStatus(io, root ++ "/sets/set-old", .default_dir);
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/sets/" ++ MARKER, .data = "set-old" });
+    init(gpa, io);
+    defer st.ready = false;
+    var ids = std.heap.ArenaAllocator.init(gpa);
+    defer ids.deinit();
+    const a = ids.allocator();
+    const said = Call{ .model = "m", .content = "hello", .request_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}" };
+
+    try std.testing.expect(!armed());
+    recordCall(said); // on a thread nobody bound
+    const ann = enter(root, 1, .chat);
+    try std.testing.expect(!armed()); // off until its owner starts it, whatever an earlier version left
+    try start(root, 1, "ann's");
+    try std.testing.expect(armed()); // from here on, also in the turn that was already running
+    recordCall(said);
+    {
+        const bob = enter(root, 2, .task); // another user's turn, run on the same thread
+        defer leave(bob);
+        try std.testing.expect(!armed());
+        recordCall(said);
+        recordTool(.{ .name = "write_file", .result = "wrote" });
+        try std.testing.expect(!status(root, 2, a).recording);
+        try std.testing.expectError(error.NotRecording, stop(root, 2)); // nor can they end hers
+    }
+    try std.testing.expect(armed()); // hers again
+    recordTool(.{ .name = "read_file", .result = "text" });
+    leave(ann);
+    try std.testing.expect(!armed());
+    try std.testing.expectEqual(@as(u64, 1), status(root, 1, a).calls);
+    try std.testing.expect(cwd.statFile(io, root ++ "/u2/sets", .{}) == error.FileNotFound);
+
+    st.recs.clearRetainingCapacity(); // the server starts again
+    const back = status(root, 1, a);
+    try std.testing.expect(back.recording and back.calls == 1 and back.examples == 1 and back.tools == 1);
+    try std.testing.expectEqualStrings("ann's", back.label);
+    try stop(root, 1);
+    st.recs.clearRetainingCapacity();
+    try std.testing.expect(!status(root, 1, a).recording);
+    var sets: std.ArrayListUnmanaged(u8) = .empty;
+    listInto(root, 1, a, &sets);
+    try std.testing.expect(std.mem.indexOf(u8, sets.items, "\"closed\":true") != null and std.mem.indexOf(u8, sets.items, "\"calls\":1") != null);
+    sets.clearRetainingCapacity();
+    listInto(root, 2, a, &sets);
+    try std.testing.expectEqual(@as(usize, 0), sets.items.len); // no one sees another's
 }
 
 test "redact strips the memory block, keys and emails before anything is written" {

@@ -34,6 +34,13 @@ pub const Role = enum {
     thinking,
     prompting,
 
+    pub fn name(r: Role) [:0]const u8 {
+        return switch (r) {
+            .coding => "Coding",
+            .thinking => "Thinking",
+            .prompting => "Prompting",
+        };
+    }
     pub fn title(r: Role) [:0]const u8 {
         return switch (r) {
             .coding => "CODING",
@@ -54,6 +61,9 @@ pub const ROLES = std.enums.values(Role);
 
 pub const Label = Text(48);
 
+/// The model that answers while a chosen one is not offered (src/config/garrett_routing.zig).
+pub const GENERAL = "cyber-general-1";
+
 /// One model per role, in Role's order.
 pub const Table = struct {
     by: [3]Label = [_]Label{.{}} ** 3,
@@ -66,6 +76,18 @@ pub const Table = struct {
     }
     pub fn get(t: *const Table, r: Role) []const u8 {
         return t.by[@intFromEnum(r)].str();
+    }
+    pub fn set(t: *Table, r: Role, label: []const u8) void {
+        t.by[@intFromEnum(r)].set(label);
+    }
+    pub fn eql(t: *const Table, other: *const Table) bool {
+        for (ROLES) |r| if (!std.mem.eql(u8, t.get(r), other.get(r))) return false;
+        return true;
+    }
+    /// The model every role is on, or empty when they differ.
+    pub fn same(t: *const Table) []const u8 {
+        for (ROLES) |r| if (!std.mem.eql(u8, t.get(r), t.by[0].str())) return "";
+        return t.by[0].str();
     }
     /// Whether `r` is the first role on its model.
     fn first(t: *const Table, r: Role) bool {
@@ -117,11 +139,21 @@ pub const Routing = struct {
     in_use: Table = .{},
     styles: [4]Style = [_]Style{.{}} ** 4,
     n_styles: usize = 0,
+    /// The saved stack in use, or empty.
+    stack: Name = .{},
+    stacks: [STACKS]Style = [_]Style{.{}} ** STACKS,
+    n_stacks: usize = 0,
     list: [8]Model = [_]Model{.{}} ** 8,
     n_models: usize = 0,
 
-    pub const Style = struct { name: Text(16) = .{}, table: Table = .{} };
+    /// What the server keeps for one user (src/config/garrett_routing.zig STACKS_MAX, NAME_MAX).
+    pub const STACKS = 12;
+    pub const STACK_NAME = 24;
+    pub const Name = Text(STACK_NAME);
+    pub const Style = struct { name: Name = .{}, table: Table = .{} };
     pub const Model = struct { id: Label = .{}, available: bool = false, note: Text(120) = .{} };
+
+    const Named = struct { name: []const u8 = "", coding: []const u8 = "", thinking: []const u8 = "", prompting: []const u8 = "" };
 
     pub fn parse(gpa: std.mem.Allocator, body: []const u8) Routing {
         const Wire = struct {
@@ -132,7 +164,9 @@ pub const Routing = struct {
             thinking: []const u8 = "",
             prompting: []const u8 = "",
             in_use: Table.Wire = .{},
-            styles: []const struct { name: []const u8 = "", coding: []const u8 = "", thinking: []const u8 = "", prompting: []const u8 = "" } = &.{},
+            styles: []const Named = &.{},
+            stack: []const u8 = "",
+            stacks: []const Named = &.{},
             models: []const struct { id: []const u8 = "", available: bool = false, note: []const u8 = "" } = &.{},
         };
         const p = read(Wire, gpa, body) orelse return .{};
@@ -148,6 +182,12 @@ pub const Routing = struct {
             r.styles[r.n_styles].table = .of(.{ .coding = s.coding, .thinking = s.thinking, .prompting = s.prompting });
             r.n_styles += 1;
         }
+        r.stack.set(w.stack);
+        for (w.stacks[0..@min(w.stacks.len, r.stacks.len)]) |s| {
+            r.stacks[r.n_stacks].name.set(s.name);
+            r.stacks[r.n_stacks].table = .of(.{ .coding = s.coding, .thinking = s.thinking, .prompting = s.prompting });
+            r.n_stacks += 1;
+        }
         for (w.models[0..@min(w.models.len, r.list.len)]) |m| {
             r.list[r.n_models].id.set(m.id);
             r.list[r.n_models].available = m.available;
@@ -159,15 +199,105 @@ pub const Routing = struct {
     pub fn all(r: *const Routing) []const Model {
         return r.list[0..r.n_models];
     }
+    /// The owner's own stacks, oldest first.
+    pub fn saved(r: *const Routing) []const Style {
+        return r.stacks[0..r.n_stacks];
+    }
+    /// The table in use has no name: a role was changed by hand and that was not saved.
+    pub fn unnamed(r: *const Routing) bool {
+        if (r.stack.len > 0) return false;
+        for (r.styles[0..r.n_styles]) |*s| if (std.mem.eql(u8, s.name.str(), r.style.str())) return false;
+        return true;
+    }
+    /// The stacks as the lists show them: the ready-made ones, then the owner's, so a new one never moves the others.
+    pub fn count(r: *const Routing) usize {
+        return r.n_styles + r.n_stacks;
+    }
+    pub fn at(r: *const Routing, i: usize) *const Style {
+        return if (i < r.n_styles) &r.styles[i] else &r.stacks[i - r.n_styles];
+    }
+    /// Which of them is in use, or null for a mix without a name.
+    pub fn current(r: *const Routing) ?usize {
+        const own = r.stack.len > 0;
+        for (0..r.count()) |i| {
+            if ((i >= r.n_styles) == own and std.mem.eql(u8, r.at(i).name.str(), if (own) r.stack.str() else r.style.str())) return i;
+        }
+        return null;
+    }
+
+    // A change made here the way the server makes it (garrett_routing.zig), so the window can show it before the answer.
+
+    pub fn use(r: *Routing, i: usize) void {
+        const picked = r.at(i).*;
+        r.stack = if (i < r.n_styles) .{} else picked.name;
+        r.run(&picked.table);
+    }
+    /// Run on `table`. The owner's stack in use is changed with it.
+    pub fn setTable(r: *Routing, table: *const Table) void {
+        if (r.stack.len > 0) if (r.find(r.stack.str())) |i| {
+            r.stacks[i].table = table.*;
+        };
+        r.run(table);
+    }
+    fn run(r: *Routing, table: *const Table) void {
+        r.chosen = table.*;
+        r.in_use = r.chosen;
+        for (ROLES) |role| if (!r.offered(r.chosen.get(role))) r.in_use.set(role, GENERAL);
+        r.style.set("custom");
+        for (r.styles[0..r.n_styles]) |*s| if (s.table.eql(&r.chosen)) {
+            r.style.set(s.name.str());
+            break;
+        };
+    }
+    /// Keep what is in use as the owner's stack `name`, in place of `was` when that is one. False when there is no room.
+    pub fn put(r: *Routing, name: []const u8, was: []const u8) bool {
+        const i = r.find(if (was.len > 0) was else name) orelse if (r.n_stacks < STACKS) r.n_stacks else return false;
+        r.n_stacks = @max(r.n_stacks, i + 1);
+        r.stack.set(name);
+        r.stacks[i] = .{ .name = r.stack, .table = r.chosen };
+        return true;
+    }
+    pub fn remove(r: *Routing, name: []const u8) void {
+        const i = r.find(name) orelse return;
+        std.mem.copyForwards(Style, r.stacks[i .. r.n_stacks - 1], r.stacks[i + 1 .. r.n_stacks]);
+        r.n_stacks -= 1;
+        if (r.find(r.stack.str()) == null) r.stack = .{};
+    }
+    fn find(r: *const Routing, name: []const u8) ?usize {
+        for (r.saved(), 0..) |*s, i| if (std.ascii.eqlIgnoreCase(s.name.str(), name)) return i;
+        return null;
+    }
+    /// "My stack", or "My stack 2" and so on when that is taken.
+    pub fn freeName(r: *const Routing, buf: *[STACK_NAME]u8) []const u8 {
+        for (1..STACKS + 2) |n| {
+            const name = if (n == 1) "My stack" else std.fmt.bufPrint(buf, "My stack {d}", .{n}) catch break;
+            if (r.find(name) == null) return name;
+        }
+        return "My stack";
+    }
+
+    /// Why the owner's stack cannot be saved under `name`, or null when it can. `was` is the stack being changed. The
+    /// server decides (garrett_routing.zig Name); this says it while they type.
+    pub fn nameProblem(r: *const Routing, name: []const u8, was: []const u8) ?[:0]const u8 {
+        const n = std.mem.trim(u8, name, " ");
+        if (n.len == 0) return "Give it a name.";
+        for (n) |c| if (c < 0x20 or c > 0x7e or c == '"' or c == '\\' or c == '\'') return "Use plain letters, digits and signs, without quotes.";
+        if (n[0] == '-') return "A name cannot start with a dash.";
+        if (std.ascii.eqlIgnoreCase(n, "custom")) return "That name is used by the app.";
+        for (r.styles[0..r.n_styles]) |*s| if (std.ascii.eqlIgnoreCase(s.name.str(), n)) return "That is the name of a ready-made stack.";
+        if (was.len > 0 and std.ascii.eqlIgnoreCase(n, was)) return null;
+        for (r.saved()) |*s| if (std.ascii.eqlIgnoreCase(s.name.str(), n)) return "You already have a stack with that name.";
+        return if (was.len == 0 and r.n_stacks == STACKS) "You have as many stacks as there can be. Delete one first." else null;
+    }
     /// Whether this account is offered every model of `table`. With no answer from the service nothing is ruled out.
     pub fn offers(r: *const Routing, table: *const Table) bool {
-        if (!r.known) return true;
-        for (ROLES) |role| {
-            for (r.all()) |*m| {
-                if (m.available and std.mem.eql(u8, m.id.str(), table.get(role))) break;
-            } else return false;
-        }
+        for (ROLES) |role| if (!r.offered(table.get(role))) return false;
         return true;
+    }
+    pub fn offered(r: *const Routing, label: []const u8) bool {
+        if (!r.known) return true;
+        for (r.all()) |*m| if (m.available and std.mem.eql(u8, m.id.str(), label)) return true;
+        return false;
     }
 };
 
@@ -366,6 +496,35 @@ test "the routing table says which model answers for which role" {
     try tt.expect(!Routing.parse(tt.allocator, "{\"ok\":false,\"err\":\"not found\"}").read);
 }
 
+test "the owner's stacks are read with the ready-made ones, and a name says why it cannot be used" {
+    const gpa = std.testing.allocator;
+    const r = Routing.parse(gpa,
+        \\{"ok":true,"known":true,"style":"economy","coding":"b","thinking":"b","prompting":"b","stack":"Night work",
+        \\ "styles":[{"name":"general","coding":"a","thinking":"a","prompting":"a"},{"name":"economy","coding":"b","thinking":"b","prompting":"b"}],
+        \\ "stacks":[{"name":"Night work","coding":"b","thinking":"b","prompting":"b"},{"name":"Day","coding":"a","thinking":"b","prompting":"b"}],
+        \\ "models":[{"id":"a","available":true},{"id":"b","available":true}]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), r.saved().len);
+    try std.testing.expectEqualStrings("Night work", r.stack.str());
+    try std.testing.expectEqualStrings("a", r.saved()[1].table.get(.coding));
+    try std.testing.expect(!r.unnamed());
+    var by_hand = r;
+    by_hand.stack.set("");
+    try std.testing.expect(!by_hand.unnamed()); // still the table of a ready-made one
+    by_hand.style.set("custom");
+    try std.testing.expect(by_hand.unnamed());
+
+    try std.testing.expect(r.nameProblem("Evening", "") == null);
+    try std.testing.expect(r.nameProblem("night work", "Night work") == null); // the same one, cased another way
+    for ([_][2][]const u8{ .{ "  ", "" }, .{ "Economy", "" }, .{ "custom", "" }, .{ "day", "" }, .{ "Day", "Night work" }, .{ "a\"b", "" }, .{ "caf\xc3\xa9", "" }, .{ "--all", "" } }) |bad| {
+        try std.testing.expect(r.nameProblem(bad[0], bad[1]) != null);
+    }
+    var full = r;
+    full.n_stacks = Routing.STACKS;
+    for (full.stacks[2..], 2..) |*s, i| s.name.set(&.{ 's', '0' + @as(u8, @intCast(i)) });
+    try std.testing.expect(full.nameProblem("Evening", "") != null and full.nameProblem("Evening", "Day") == null);
+}
+
 test "usage keeps the newest days and the tallest one sets the scale" {
     var body: std.Io.Writer.Allocating = .init(tt.allocator);
     defer body.deinit();
@@ -416,4 +575,56 @@ test "a source found here becomes the chat's provider" {
         try tt.expectEqualStrings(p.key, catalog.providers[s.chat_byok].key);
         try tt.expectEqualStrings("", s.chatBase());
     }
+}
+
+test "a stack picked, changed, named and deleted shows as the server will answer" {
+    const body =
+        \\{"ok":true,"known":true,"style":"general","stack":"","coding":"cyber-general-1","thinking":"cyber-general-1","prompting":"cyber-general-1",
+        \\"in_use":{"coding":"cyber-general-1","thinking":"cyber-general-1","prompting":"cyber-general-1"},
+        \\"styles":[{"name":"general","coding":"cyber-general-1","thinking":"cyber-general-1","prompting":"cyber-general-1"},
+        \\{"name":"balanced","coding":"cyber-general-1","thinking":"cyber-router-2","prompting":"cyber-router-2"}],
+        \\"stacks":[{"name":"My stack","coding":"cyber-router-2","thinking":"cyber-router-2","prompting":"cyber-router-2"}],
+        \\"models":[{"id":"cyber-general-1","available":true},{"id":"cyber-router-2","available":true},{"id":"cyber-advanced-2","available":false}]}
+    ;
+    var r = Routing.parse(tt.allocator, body);
+    try tt.expectEqual(@as(usize, 3), r.count());
+    try tt.expectEqual(@as(?usize, 0), r.current());
+    r.use(2);
+    try tt.expectEqual(@as(?usize, 2), r.current());
+    try tt.expectEqualStrings("cyber-router-2", r.in_use.get(.coding));
+    r.use(1);
+    try tt.expectEqual(@as(?usize, 1), r.current());
+    try tt.expectEqualStrings("", r.stack.str());
+
+    // a ready-made stack changed by hand is a mix without a name, and one again when it matches
+    var table = r.chosen;
+    table.set(.coding, "cyber-advanced-2");
+    r.setTable(&table);
+    try tt.expect(r.unnamed() and r.current() == null);
+    try tt.expectEqualStrings("cyber-general-1", r.in_use.get(.coding)); // not offered: it runs on the general model
+    try tt.expectEqualStrings("cyber-general-1", r.styles[1].table.get(.coding));
+    table.set(.coding, "cyber-general-1");
+    r.setTable(&table);
+    try tt.expectEqual(@as(?usize, 1), r.current());
+
+    // saved under a free name, then changed as it stands, renamed and deleted
+    var b: [Routing.STACK_NAME]u8 = undefined;
+    const name = r.freeName(&b);
+    try tt.expectEqualStrings("My stack 2", name);
+    try tt.expect(r.put(name, ""));
+    try tt.expectEqual(@as(?usize, 3), r.current()); // the owner's stack, though a ready-made one is the same
+    table.set(.prompting, "cyber-general-1");
+    r.setTable(&table);
+    try tt.expectEqual(@as(?usize, 3), r.current());
+    try tt.expectEqualStrings("cyber-general-1", r.stacks[1].table.get(.prompting));
+    try tt.expect(r.put("Night work", "My stack 2"));
+    try tt.expectEqual(@as(usize, 2), r.n_stacks);
+    try tt.expectEqualStrings("Night work", r.at(3).name.str());
+    r.remove("Night work");
+    try tt.expect(r.stack.len == 0 and r.n_stacks == 1);
+    try tt.expectEqualStrings("cyber-router-2", (Table{ .by = r.stacks[0].table.by }).same());
+    try tt.expectEqualStrings("", r.chosen.same());
+
+    while (r.put(r.freeName(&b), "")) {}
+    try tt.expectEqual(@as(usize, Routing.STACKS), r.n_stacks);
 }

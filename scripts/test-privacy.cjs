@@ -83,7 +83,7 @@ async function main() {
   assert.equal((await run(args, 'x'.repeat(8200) + '\n')).code, 2);
   assert.equal((await run(['private', '--model', 'synthetic:cloud', '--port', args[4]])).code, 2);
   for (const verb of ['cast', 'deploy', 'chat']) {
-    for (const flag of ['--offline', '--private', '--temporary']) {
+    for (const flag of ['--offline', '--private', '--local', '--temporary']) {
       const rejected = await run([verb, 'fictional', flag]);
       assert.equal(rejected.code, 2);
       assert.match(rejected.output, /No request was submitted/);

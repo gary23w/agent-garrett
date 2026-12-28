@@ -26,7 +26,7 @@ const SpinLock = struct {
 const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, sentinel_clear, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -1373,6 +1373,7 @@ pub const Store = struct {
     sentinel_watch: bool = false, // Settings raises it every frame it draws that sentinel; the poller reads and lowers it each tick
     mode: inference.Mode = .{}, // hosted or private, as last read (poller.refreshMode)
     routing: inference.Routing = .{}, // the hosted models by role, as last read (poller.refreshRouting)
+    routing_done: u32 = 0, // how many changes to it the poller has finished with, made or refused (main.changeRouting)
     history: inference.History = .{}, // hosted requests by day, for the account in garrett_acct (poller.refreshUsage)
     sources: inference.Sources = .{}, // what could serve a model here; looked for when asked (poller.refreshSources)
     sources_busy: bool = false, // a search was asked for and has not ended
@@ -1404,8 +1405,8 @@ pub const Store = struct {
     // --- training-set capture (poller writes from GET /api/v1/dataset; Settings reads) ---
     ds_seen: bool = false,
     ds_recording: bool = false,
-    ds_id: [40]u8 = undefined,
-    ds_id_len: u8 = 0,
+    ds_folder: garrett_account.Text(64) = .{}, // where the sets are, inside the data folder
+    ds_for_s: i64 = 0, // how long it has been recording
     ds_calls: u64 = 0,
     ds_examples: u64 = 0,
     ds_tools: u64 = 0,

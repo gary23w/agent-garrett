@@ -190,7 +190,7 @@ const Jobs = struct {
                     }
                 }
             }
-        } else text = "private mode";
+        } else text = "local mode";
         self.mu.lockUncancelable(self.ctx.io);
         defer self.mu.unlock(self.ctx.io);
         self.meter_len = @min(text.len, self.meter.len);

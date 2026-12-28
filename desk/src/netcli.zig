@@ -399,6 +399,12 @@ pub fn sentinelCases(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u
     return httpReq(io, gpa, if (word != null) "POST" else "GET", port, "/api/v1/garrett/sentinel/cases", token, word, 70);
 }
 
+/// POST .../clear: clear a list of cases up to a time, or show the cleared ones again. `account`: the account's computers.
+pub fn sentinelClear(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, account: bool, body: []const u8) ?Resp {
+    log.trace("netcli.sentinelClear port={d} account={}", .{ port, account });
+    return httpReq(io, gpa, "POST", port, if (account) "/api/v1/garrett/sentinel/cases/clear" else "/api/v1/garrett/sentinel/local/clear", token, body, 70);
+}
+
 /// POST /api/v1/garrett/sentinel/install: a one-hour install command, with the owner's consent.
 pub fn garrettSentinelInstall(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, body: []const u8) ?Resp {
     log.trace("netcli.garrettSentinelInstall port={d}", .{port});

@@ -605,7 +605,7 @@ pub fn usage(ctx: *Ctx, args: []const []const u8) u8 {
     return 0;
 }
 
-fn help(text: []const u8) u8 {
+pub fn help(text: []const u8) u8 {
     out("{s}", .{text});
     return 2;
 }
@@ -742,6 +742,7 @@ fn plans(ctx: *Ctx, a: std.mem.Allocator) u8 {
 // ------------------------------------------------------------------------------ route
 
 const Roles = struct { coding: []const u8 = "", thinking: []const u8 = "", prompting: []const u8 = "" };
+const Stack = struct { name: []const u8 = "", coding: []const u8 = "", thinking: []const u8 = "", prompting: []const u8 = "" };
 const Label = struct { id: []const u8 = "", available: bool = false, note: []const u8 = "" };
 const Routing = struct {
     hosted: bool = false,
@@ -752,27 +753,80 @@ const Routing = struct {
     thinking: []const u8 = "",
     prompting: []const u8 = "",
     in_use: Roles = .{},
+    stack: []const u8 = "",
+    stacks: []const Stack = &.{},
+    styles: []const Stack = &.{},
     models: []const Label = &.{},
 };
 
-/// `garrett route`, `garrett route <style>`, `garrett route --prompting <model> ...`.
+/// What a `garrett route` line asks the server for: the body of its POST. The words before the first option are a name,
+/// so one with spaces needs no quotes.
+const Change = struct {
+    style: []const u8 = "",
+    stack: []const u8 = "",
+    save: []const u8 = "",
+    remove: []const u8 = "",
+    coding: []const u8 = "",
+    thinking: []const u8 = "",
+    prompting: []const u8 = "",
+};
+
+fn routeName(buf: []u8, words: []const []const u8) ?struct { name: []const u8, used: usize } {
+    var w = std.Io.Writer.fixed(buf);
+    var n: usize = 0;
+    while (n < words.len and words[n].len > 0 and words[n][0] != '-') : (n += 1) {
+        w.print("{s}{s}", .{ if (n > 0) " " else "", words[n] }) catch return null;
+    }
+    return .{ .name = w.buffered(), .used = n };
+}
+
+test "a route name may have spaces, and ends where the options start" {
+    var b: [64]u8 = undefined;
+    const got = routeName(&b, &.{ "Night", "work", "--coding", "x" }).?;
+    try std.testing.expectEqualStrings("Night work", got.name);
+    try std.testing.expectEqual(@as(usize, 2), got.used);
+    try std.testing.expectEqual(@as(usize, 0), routeName(&b, &.{"--coding"}).?.used);
+}
+
+/// `garrett route`, `garrett route <style or stack>`, `garrett route --prompting <model> ...`, `garrett route save|remove <name>`.
 pub fn route(ctx: *Ctx, args: []const []const u8) u8 {
-    const usage_text = "usage: garrett route [general|balanced|economy] [--coding M] [--thinking M] [--prompting M]\n";
-    var want: struct { style: []const u8 = "", coding: []const u8 = "", thinking: []const u8 = "", prompting: []const u8 = "" } = .{};
+    const usage_text =
+        \\usage: garrett route [STACK] [--coding M] [--thinking M] [--prompting M]
+        \\       garrett route save NAME [--coding M] [--thinking M] [--prompting M]
+        \\       garrett route remove NAME
+        \\
+    ;
+    var want: Change = .{};
     var i: usize = 0;
+    var nb: [128]u8 = undefined;
+    if (args.len > 0 and args[0].len > 0 and args[0][0] != '-') {
+        const saving = std.mem.eql(u8, args[0], "save");
+        const removing = std.mem.eql(u8, args[0], "remove");
+        const from: usize = @intFromBool(saving or removing);
+        const got = routeName(&nb, args[from..]) orelse return help(usage_text);
+        if (got.used == 0) return help(usage_text);
+        i = from + got.used;
+        if (removing and i < args.len) return help(usage_text);
+        if (saving) want.save = got.name else if (removing) want.remove = got.name else {
+            const ready_made = for ([_][]const u8{ "general", "balanced", "economy" }) |s| {
+                if (std.ascii.eqlIgnoreCase(s, got.name)) break s;
+            } else "";
+            if (ready_made.len > 0) want.style = ready_made else want.stack = got.name;
+        }
+    }
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (cli.flagVal(args, &i, arg, "--coding")) |v| want.coding = v else if (cli.flagVal(args, &i, arg, "--thinking")) |v| want.thinking = v else if (cli.flagVal(args, &i, arg, "--prompting")) |v| want.prompting = v else if (i == 0 and arg.len > 0 and arg[0] != '-') want.style = arg else return help(usage_text);
+        if (cli.flagVal(args, &i, arg, "--coding")) |v| want.coding = v else if (cli.flagVal(args, &i, arg, "--thinking")) |v| want.thinking = v else if (cli.flagVal(args, &i, arg, "--prompting")) |v| want.prompting = v else return help(usage_text);
     }
     const set = args.len > 0;
-    if (set and want.style.len + want.coding.len + want.thinking.len + want.prompting.len == 0) return help(usage_text);
+    if (set and want.style.len + want.stack.len + want.save.len + want.remove.len + want.coding.len + want.thinking.len + want.prompting.len == 0) return help(usage_text);
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const body: ?[]const u8 = if (set) (std.json.Stringify.valueAlloc(a, want, .{}) catch return 1) else null;
     const r = ask(Routing, ctx, a, if (set) "POST" else "GET", "/api/v1/garrett/routing", body, true) orelse return 1;
-    if (!r.hosted) out("This server is in private mode, so this table is not used until you switch back (`garrett mode hosted`).\n", .{});
-    out("style      {s}\n", .{r.style});
+    if (!r.hosted) out("This server is in local mode, so this table is not used until you switch back (`garrett mode garrett`).\n", .{});
+    out("stack      {s}\n", .{if (r.stack.len > 0) r.stack else if (std.mem.eql(u8, r.style, "custom")) "not saved (keep it: garrett route save NAME)" else r.style});
     inline for (.{
         .{ "coding", "replies and tool work" },
         .{ "thinking", "planning and summaries" },
@@ -783,6 +837,10 @@ pub fn route(ctx: *Ctx, args: []const []const u8) u8 {
         out("{s: <9}  {s: <20}  {s}", .{ role[0], picked, role[1] });
         if (r.hosted and now.len > 0 and !std.mem.eql(u8, picked, now)) out("  (running on {s}: {s})", .{ now, if (r.known) "not offered right now" else "the service could not be asked" });
         out("\n", .{});
+    }
+    out("\nstacks\n", .{});
+    inline for (.{ r.stacks, r.styles }) |list| {
+        for (list) |s| out("  {s: <24}  {s} / {s} / {s}\n", .{ s.name, s.coding, s.thinking, s.prompting });
     }
     out("\nmodels\n", .{});
     for (r.models) |m| out("  {s: <20}  {s}{s}{s}\n", .{ m.id, if (m.available) "available" else "not available", if (m.note.len > 0) ": " else "", m.note });
@@ -837,21 +895,34 @@ pub fn setMode(ctx: *Ctx, private: bool) Switched {
     return if (m.saved) .switched else .not_saved;
 }
 
-/// `garrett mode [private|hosted]`.
+/// Whether the word asks for the owner's own models (true) or for Agent Garrett (false). The first names of the two
+/// modes, `private` and `hosted`, keep working.
+fn modeWord(word: []const u8) ?bool {
+    for ([_][]const u8{ "local", "private" }) |w| if (std.mem.eql(u8, word, w)) return true;
+    for ([_][]const u8{ "garrett", "hosted" }) |w| if (std.mem.eql(u8, word, w)) return false;
+    return null;
+}
+
+test "both modes answer to their names, the first ones too" {
+    try std.testing.expect(modeWord("local").? and modeWord("private").?);
+    try std.testing.expect(!modeWord("garrett").? and !modeWord("hosted").?);
+    try std.testing.expect(modeWord("offline") == null);
+}
+
+/// `garrett mode [garrett|local]`.
 pub fn mode(ctx: *Ctx, args: []const []const u8) u8 {
-    if (args.len > 1) return help("usage: garrett mode [private|hosted]\n");
+    if (args.len > 1) return help("usage: garrett mode [garrett|local]\n");
     if (args.len == 1) {
-        const private = std.mem.eql(u8, args[0], "private");
-        if (!private and !std.mem.eql(u8, args[0], "hosted")) return help("usage: garrett mode [private|hosted]\n");
+        const private = modeWord(args[0]) orelse return help("usage: garrett mode [garrett|local]\n");
         // With nothing running there is nothing to switch; say how to start it in that mode.
         const before = isPrivate(ctx) orelse {
-            if (private) out("garrett is not running. Start it in private mode: garrett --private\n", .{}) else out("garrett is not running. Start it (`garrett`), then run this again.\n", .{});
+            if (private) out("garrett is not running. Start it in local mode: garrett --local\n", .{}) else out("garrett is not running. Start it (`garrett`), then run this again.\n", .{});
             return 1;
         };
         switch (setMode(ctx, private)) {
             .failed => return 1,
             .not_saved => out("Switched, but the choice could not be saved: the next start comes up in the other mode.\n", .{}),
-            .switched => if (before == private) out("Already in {s} mode.\n", .{args[0]}),
+            .switched => if (before == private) out("Already in {s} mode.\n", .{if (private) "local" else "Agent Garrett"}),
         }
     }
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
@@ -859,12 +930,12 @@ pub fn mode(ctx: *Ctx, args: []const []const u8) u8 {
     const a = arena.allocator();
     const m = ask(Mode, ctx, a, "GET", "/api/v1/garrett/mode", null, true) orelse return 1;
     if (!m.private) {
-        out("hosted: model requests go to Agent Garrett, on your account ({s}).\n", .{if (m.signed_in) "signed in" else "not signed in yet: garrett login"});
-        out("Use your own models instead: garrett mode private\n", .{});
+        out("Agent Garrett: model requests go to Agent Garrett, on your account ({s}).\n", .{if (m.signed_in) "signed in" else "not signed in yet: garrett login"});
+        out("Use your own models instead: garrett mode local\n", .{});
         return 0;
     }
-    out("private: model requests go to your own models, never to the hosted one.\n", .{});
-    out("Back to Agent Garrett: garrett mode hosted ({s})\n\n", .{if (m.signed_in) "you are signed in" else "then sign in: garrett login"});
+    out("local: model requests go to your own models, never to the hosted one.\n", .{});
+    out("Back to Agent Garrett: garrett mode garrett ({s})\n\n", .{if (m.signed_in) "you are signed in" else "then sign in: garrett login"});
     if (!m.can_change) return 0;
     const f = ask(Found, ctx, a, "GET", "/api/v1/garrett/inference", null, false) orelse return 1;
     if (f.sources.len == 0) {

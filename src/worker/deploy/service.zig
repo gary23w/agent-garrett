@@ -148,7 +148,7 @@ pub fn deploySwarm(app: *App, arena: std.mem.Allocator, u: http.User, body: Depl
     // local but the gate misses is a privilege gap — a non-admin reaching the host's loopback. 0.0.0.0 and
     // [::1] were the gap.
     const gm = garrett_routing.trio(app, u.id, arena);
-    if (gm == null and garrett_model.isRelay(body.base_url)) return failCap("This computer is in private mode. Choose a model in Settings, or switch back to Agent Garrett.");
+    if (gm == null and garrett_model.isRelay(body.base_url)) return failCap("This computer is in local mode. Choose a model in Settings, or switch back to Agent Garrett.");
     const local_model = std.mem.eql(u8, body.provider, "ollama") or
         std.mem.indexOf(u8, body.base_url, "localhost") != null or
         std.mem.indexOf(u8, body.base_url, "127.0.0.1") != null or

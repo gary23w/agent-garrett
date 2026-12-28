@@ -7,7 +7,8 @@
 //!   garrett sentinel off                          switch it off; what it paused continues
 //!   garrett sentinel mode pause|report|kill
 //!   garrett sentinel judge on|off                 Agent Garrett's model judges paused programs
-//!   garrett sentinel cases
+//!   garrett sentinel cases [--all]                 the cases on the list; --all with the cleared ones
+//!   garrett sentinel clear [--undo]                clear the list, or bring the cleared cases back
 //!   garrett sentinel stop|release|trust|confirm|restore <case>
 //!   garrett sentinel fetch                        get the sentinel program, checked against the signed list
 //!
@@ -23,7 +24,7 @@ const out = cli.out;
 const eql = std.mem.eql;
 
 pub const ROUTE = "/api/v1/garrett/sentinel/local";
-const USAGE = "usage: garrett sentinel [on | off | mode <m> | judge on|off | cases | stop|release|trust|confirm|restore <case> | fetch]\n";
+const USAGE = "usage: garrett sentinel [on | off | mode <m> | judge on|off | cases [--all] | clear [--undo] | stop|release|trust|confirm|restore <case> | fetch]\n";
 /// A download of the program file is given this long by the server (sentinel_local.FETCH_S) and a little more here.
 const FETCH_WAIT_S: u32 = 330;
 
@@ -66,6 +67,8 @@ pub const Status = struct {
     err: []const u8 = "",
     judge_err: []const u8 = "",
     cases: []const Case = &.{},
+    total: usize = 0,
+    cleared: usize = 0,
 };
 const Done = struct { ok: bool = false, err: []const u8 = "" };
 const Fetched = struct { ok: bool = false, fetched: bool = false, version: []const u8 = "", bin: []const u8 = "", err: []const u8 = "" };
@@ -87,8 +90,15 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) u8 {
     const a = arena.allocator();
     const verb = if (args.len > 0) args[0] else "status";
     const rest = if (args.len > 0) args[1..] else args;
-    if (eql(u8, verb, "status")) return if (rest.len == 0) show(ctx, a, 5) else help(USAGE);
-    if (eql(u8, verb, "cases")) return if (rest.len == 0) show(ctx, a, std.math.maxInt(usize)) else help(USAGE);
+    if (eql(u8, verb, "status")) return if (rest.len == 0) show(ctx, a, ROUTE, 5) else help(USAGE);
+    if (eql(u8, verb, "cases")) {
+        if (rest.len == 0) return show(ctx, a, ROUTE, std.math.maxInt(usize));
+        return if (rest.len == 1 and eql(u8, rest[0], "--all")) show(ctx, a, ROUTE ++ "?all=1", std.math.maxInt(usize)) else help(USAGE);
+    }
+    if (eql(u8, verb, "clear")) {
+        if (rest.len == 0) return clear(ctx, a, false);
+        return if (rest.len == 1 and eql(u8, rest[0], "--undo")) clear(ctx, a, true) else help(USAGE);
+    }
     if (eql(u8, verb, "on")) return on(ctx, a, rest);
     if (eql(u8, verb, "off")) return if (rest.len == 0) off(ctx, a) else help(USAGE);
     if (eql(u8, verb, "mode")) return mode(ctx, a, rest);
@@ -159,15 +169,17 @@ fn printCase(c: Case) void {
 }
 
 /// The switch, the mode, the judge and the cases: every one that waits for the owner, and the newest `latest`.
-fn show(ctx: *Ctx, a: std.mem.Allocator, latest: usize) u8 {
-    const s = status(ctx, a) orelse return 1;
+fn show(ctx: *Ctx, a: std.mem.Allocator, route: []const u8, latest: usize) u8 {
+    const s = account.ask(Status, ctx, a, "GET", route, null, true) orelse return 1;
     printState(ctx, s);
     var waiting: usize = 0;
     for (s.cases) |c| {
         if (c.waiting) waiting += 1;
     }
     if (s.cases.len == 0) {
-        out("\nNo cases on record. That is nothing caught so far, not proof the computer is clean.\n", .{});
+        if (s.cleared > 0) {
+            out("\nNo cases since you cleared the list ({d} cleared: garrett sentinel cases --all).\n", .{s.cleared});
+        } else out("\nNo cases on record. That is nothing caught so far, not proof the computer is clean.\n", .{});
         return 0;
     }
     if (waiting > 0) {
@@ -187,6 +199,27 @@ fn show(ctx: *Ctx, a: std.mem.Allocator, latest: usize) u8 {
     }
     const others = s.cases.len - waiting;
     if (shown < others) out("and {d} more: garrett sentinel cases\n", .{others - shown});
+    if (shown == others and s.total > s.cases.len) out("and {d} older ones on record\n", .{s.total - s.cases.len});
+    if (s.cleared > 0) out("{d} cleared: garrett sentinel cases --all\n", .{s.cleared});
+    return 0;
+}
+
+/// Clear the list, or bring the cleared cases back. Only the list changes, here and in the app: the sentinel keeps its
+/// own record, and a program that waits for the owner stays listed.
+fn clear(ctx: *Ctx, a: std.mem.Allocator, undo: bool) u8 {
+    const before = status(ctx, a) orelse return 1;
+    const done = account.ask(Done, ctx, a, "POST", ROUTE ++ "/clear", if (undo) "{\"show\":true}" else "{}", true) orelse return 1;
+    if (!done.ok) {
+        out("{s}\n", .{if (done.err.len > 0) done.err else "The list could not be changed."});
+        return 1;
+    }
+    const s = status(ctx, a) orelse return 1;
+    if (undo) {
+        out("{d} cleared cases are back on the list.\n", .{before.cleared -| s.cleared});
+        return 0;
+    }
+    out("Cleared {d} cases from the list. The sentinel keeps its own record: garrett sentinel cases --all\n", .{s.cleared -| before.cleared});
+    if (s.total > 0) out("{d} still wait for you: garrett sentinel cases\n", .{s.total});
     return 0;
 }
 
@@ -211,7 +244,7 @@ fn printState(ctx: *Ctx, s: Status) void {
     } else if (s.judge_err.len > 0) {
         out("judge      on, but: {s}\n", .{s.judge_err});
     } else if (!s.model_ready) {
-        out("judge      on, but this server is in private mode, where the hosted model is not used (`garrett mode hosted`)\n", .{});
+        out("judge      on, but this server is in local mode, where the hosted model is not used (`garrett mode garrett`)\n", .{});
     } else if (account.signedIn(ctx) == false) {
         out("judge      on, but this computer is not signed in to Agent Garrett: garrett login\n", .{});
     } else {
@@ -348,7 +381,7 @@ fn decide(ctx: *Ctx, a: std.mem.Allocator, action: []const u8, args: []const []c
         out("usage: garrett sentinel {s} <case>   (the case id, or its first characters, from `garrett sentinel cases`)\n", .{action});
         return 2;
     }
-    const s = status(ctx, a) orelse return 1;
+    const s = account.ask(Status, ctx, a, "GET", ROUTE ++ "?all=1", null, true) orelse return 1; // a cleared case can still be decided
     const case = switch (caseNamed(s.cases, args[0])) {
         .case => |c| c,
         .several => return help("More than one case starts with that. Give more of the id.\n"),

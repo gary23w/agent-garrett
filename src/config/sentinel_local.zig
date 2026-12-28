@@ -53,7 +53,8 @@ const DIR = "_sentinel";
 pub const MODES = [_][]const u8{ "pause", "report", "kill" };
 /// A command that reports and exits (status, version, stop, release).
 const QUICK_MS: u64 = 15_000;
-const CASES_SHOWN: usize = 30;
+/// Cases one answer lists, the newest; the app and the terminal page through them. The answer counts the rest.
+pub const CASES_SHOWN: usize = 96;
 const CASES_READ: usize = 6 << 20; // the agent rotates cases.jsonl at 5 MiB
 const VERDICTS_KEPT: usize = 400;
 /// A child that keeps exiting is started this many times in a row.
@@ -745,6 +746,74 @@ fn readCases(app: *App, a: std.mem.Allocator, max: usize) []Case {
     return parseCases(a, text, max);
 }
 
+// ------------------------------------------------------------------------------ cases cleared from the list
+
+/// What the owner cleared from a list of cases. Only the list changes: the agent's own record, the decisions and what
+/// the judge reads stay as they are, and `show` brings everything back. A program that waits for the owner is always
+/// listed, and one that waited when the list was cleared stays after it is decided, until the next clear.
+pub const Cleared = struct {
+    up_to: i64 = 0,
+    /// The cases of that very second that were on the list: another one of the same second was never seen.
+    same: []const []const u8 = &.{},
+    kept: []const []const u8 = &.{},
+
+    fn has(keys: []const []const u8, key: []const u8) bool {
+        for (keys) |k| if (std.mem.eql(u8, k, key)) return true;
+        return false;
+    }
+
+    pub fn hides(c: Cleared, key: []const u8, at: i64, waiting: bool) bool {
+        if (waiting or at > c.up_to or has(c.kept, key)) return false;
+        return at < c.up_to or has(c.same, key);
+    }
+};
+
+/// One case as clearing sees it.
+pub const CaseMark = struct { key: []const u8, at: i64, waiting: bool };
+
+/// The list `items` cleared up to the time `up_to`, on top of what `before` already hides; everything on it without
+/// one. `up_to` is the newest case the person had on screen, so a case that arrived since is not cleared unseen.
+pub fn clear(a: std.mem.Allocator, before: Cleared, items: []const CaseMark, up_to: ?i64) !Cleared {
+    var newest: i64 = before.up_to;
+    for (items) |i| {
+        if (i.at <= (up_to orelse std.math.maxInt(i64))) newest = @max(newest, i.at);
+    }
+    var same: std.ArrayListUnmanaged([]const u8) = .empty;
+    var kept: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (items) |i| {
+        if (i.at > newest) continue;
+        if (i.waiting) try kept.append(a, i.key) else if (i.at == newest) try same.append(a, i.key);
+    }
+    return .{ .up_to = newest, .same = same.items, .kept = kept.items };
+}
+
+pub fn readCleared(io: std.Io, a: std.mem.Allocator, path: []const u8) Cleared {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return .{};
+    return std.json.parseFromSliceLeaky(Cleared, a, data, .{ .ignore_unknown_fields = true }) catch .{};
+}
+
+/// False when it could not be kept: the list then stays as it was, and the owner is told.
+pub fn keepCleared(io: std.Io, a: std.mem.Allocator, path: []const u8, c: Cleared) bool {
+    const json = std.json.Stringify.valueAlloc(a, c, .{}) catch return false;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json }) catch return false;
+    return true;
+}
+
+/// Bring every cleared case back to the list.
+pub fn dropCleared(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().deleteFile(io, path) catch |e| return e == error.FileNotFound;
+    return true;
+}
+
+fn clearedPath(app: *App, buf: []u8) ?[]const u8 {
+    return inDir(app, buf, "cleared.json");
+}
+
+fn cleared(app: *App, a: std.mem.Allocator) Cleared {
+    var pb: [700]u8 = undefined;
+    return readCleared(app.io, a, clearedPath(app, &pb) orelse return .{});
+}
+
 fn readVerdicts(app: *App, a: std.mem.Allocator) []Verdict {
     var pb: [700]u8 = undefined;
     const path = inDir(app, &pb, "verdicts.jsonl") orelse return &.{};
@@ -916,7 +985,8 @@ pub fn shutdown(app: *App) void {
 
 // ------------------------------------------------------------------------------ routes
 
-/// GET /api/v1/garrett/sentinel/local
+/// GET /api/v1/garrett/sentinel/local[?all=1]. `total` counts the cases on the list, the ones past CASES_SHOWN too, and
+/// `cleared` the ones the owner cleared from it, which `all` lists as well.
 pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     _ = requireAdmin(app, req, res) orelse return;
     res.content_type = .JSON;
@@ -952,24 +1022,37 @@ pub fn status(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try out.appendSlice(a, ",\"judge_err\":");
         try http.jstr(a, &out, live.judge_err[0..live.judge_err_len]);
     }
+    const q = try req.query();
+    const hidden: Cleared = if (q.get("all") != null) .{} else cleared(app, a);
     try out.appendSlice(a, ",\"cases\":[");
-    try putCases(a, &out, readCases(app, a, std.math.maxInt(usize)), readVerdicts(app, a), readFrozen(app, a), CASES_SHOWN);
-    try out.appendSlice(a, "]}");
+    const n = try putCases(a, &out, readCases(app, a, std.math.maxInt(usize)), readVerdicts(app, a), readFrozen(app, a), hidden, CASES_SHOWN);
+    try out.print(a, "],\"total\":{d},\"cleared\":{d}}}", .{ n.listed, n.cleared });
     res.body = try res.arena.dupe(u8, out.items);
 }
 
-/// The newest `max` cases, newest first, and after them every older one that still waits for the owner.
-fn putCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cases: []const Case, verdicts: []const Verdict, frozen: []const []const u8, max: usize) !void {
+const Counted = struct { listed: usize = 0, cleared: usize = 0 };
+
+/// The newest `max` cases, newest first, and after them every older one that still waits for the owner; without the
+/// ones `hidden` clears. Says how many the list has in all, and how many are cleared from it.
+fn putCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), cases: []const Case, verdicts: []const Verdict, frozen: []const []const u8, hidden: Cleared, max: usize) !Counted {
     var i = cases.len;
     var n: usize = 0;
+    var count: Counted = .{};
     while (i > 0) {
         i -= 1;
         const v = verdictOn(verdicts, cases[i].key, cases[i].at) orelse Verdict{};
-        if (cases.len - i > max and !isWaiting(cases[i], v, frozen)) continue;
+        const waiting = isWaiting(cases[i], v, frozen);
+        if (hidden.hides(cases[i].key, cases[i].at, waiting)) {
+            count.cleared += 1;
+            continue;
+        }
+        count.listed += 1;
+        if (count.listed > max and !waiting) continue;
         if (n > 0) try out.append(a, ',');
         try putCase(a, out, cases[i], v, frozen);
         n += 1;
     }
+    return count;
 }
 
 /// One case as a JSON object, with what was decided about it. `paused` is what was done when it was caught;
@@ -1040,7 +1123,7 @@ pub fn localText(a: std.mem.Allocator, running: bool, mode: []const u8, version:
     try out.appendSlice(a, ",\"error\":");
     try http.jstr(a, &out, err);
     try out.print(a, ",\"cases_on_record\":{d},\"paused_waiting_for_the_owner\":{d},\"latest_cases\":[", .{ cases.len, waiting });
-    try putCases(a, &out, cases, verdicts, frozen, TOLD);
+    _ = try putCases(a, &out, cases, verdicts, frozen, .{}, TOLD); // the record, whatever was cleared from the screen
     try out.appendSlice(a, "]}");
     return out.items;
 }
@@ -1155,6 +1238,33 @@ pub fn decide(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try res.json(.{ .ok = true }, .{});
 }
 
+/// POST /api/v1/garrett/sentinel/local/clear {"up_to":<time>} clears the list up to that case, all of it without one;
+/// {"show":true} brings the cleared ones back. The agent's record is not touched (Cleared).
+pub fn clearList(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    _ = requireAdmin(app, req, res) orelse return;
+    const b = (req.json(ClearReq) catch return badReq(res, "malformed JSON body")) orelse return badReq(res, "bad body");
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pb: [700]u8 = undefined;
+    const path = clearedPath(app, &pb) orelse return badReq(res, "The data folder's path is too long.");
+    files_mu.lockUncancelable(app.io);
+    defer files_mu.unlock(app.io);
+    const done = if (b.show) dropCleared(app.io, path) else blk: {
+        const cases = readCases(app, a, std.math.maxInt(usize));
+        const verdicts = readVerdicts(app, a);
+        const frozen = readFrozen(app, a);
+        const items = try a.alloc(CaseMark, cases.len);
+        for (cases, items) |c, *i| i.* = .{ .key = c.key, .at = c.at, .waiting = isWaiting(c, verdictOn(verdicts, c.key, c.at) orelse .{}, frozen) };
+        if (items.len == 0) break :blk true;
+        break :blk keepCleared(app.io, a, path, try clear(a, readCleared(app.io, a, path), items, b.up_to));
+    };
+    if (!done) return res.json(.{ .ok = false, .err = "The list could not be changed: this app's data folder is not writable." }, .{});
+    try res.json(.{ .ok = true }, .{});
+}
+
+pub const ClearReq = struct { up_to: ?i64 = null, show: bool = false };
+
 /// POST /api/v1/garrett/sentinel/local/fetch: make sure this computer has the agent's program file
 /// (fetchAgent). The answer names the file and its release, and whether it was fetched just now.
 pub fn fetch(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -1197,6 +1307,13 @@ test "every local sentinel route is for the owner: an anonymous caller gets 401 
         defer web.deinit();
         web.json(.{ .key = K1, .action = "stop" });
         try decide(&ta.app, web.req, web.res);
+        try web.expectStatus(401);
+    }
+    {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.json(.{ .up_to = 5 });
+        try clearList(&ta.app, web.req, web.res);
         try web.expectStatus(401);
     }
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1399,7 +1516,8 @@ test "a case waits only while the agent holds its program frozen, and an old one
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     try out.append(a, '[');
-    try putCases(a, &out, cases, &.{}, frozen, 1);
+    const counted = try putCases(a, &out, cases, &.{}, frozen, .{}, 1);
+    try tt.expectEqual(@as(usize, 3), counted.listed); // the ones past the answer are counted all the same
     try out.append(a, ']');
     const Shown = struct { name: []const u8, paused: bool, ended: bool, waiting: bool };
     const shown = try std.json.parseFromSliceLeaky([]const Shown, a, out.items, .{ .ignore_unknown_fields = true });
@@ -1408,6 +1526,67 @@ test "a case waits only while the agent holds its program frozen, and an old one
     try tt.expect(shown[0].ended and !shown[0].waiting);
     try tt.expectEqualStrings("held", shown[1].name);
     try tt.expect(shown[1].paused and shown[1].waiting);
+}
+
+test "a cleared list hides what was on it, never a program that waits, and nothing that came later" {
+    var arena = std.heap.ArenaAllocator.init(tt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const K3 = "00000000000000000000000000000003";
+    const K4 = "00000000000000000000000000000004";
+    const items = [_]CaseMark{ .{ .key = K1, .at = 100, .waiting = false }, .{ .key = K2, .at = 110, .waiting = true }, .{ .key = K3, .at = 120, .waiting = false } };
+    const c = try clear(a, .{}, &items, null);
+    try tt.expect(c.hides(K1, 100, false) and c.hides(K3, 120, false));
+    try tt.expect(!c.hides(K2, 110, true)); // it waits for the owner
+    try tt.expect(!c.hides(K2, 110, false)); // answered since: what became of it stays until the next clear
+    try tt.expect(!c.hides(K1, 121, false)); // the same program, caught again
+    try tt.expect(!c.hides(K4, 120, false)); // of the same second, but it was not on the list
+    try tt.expect((try clear(a, c, &.{ items[0], .{ .key = K2, .at = 110, .waiting = false }, items[2] }, null)).hides(K2, 110, false));
+    // Only up to the newest case the person had on screen: one that came in meanwhile stays.
+    const seen = try clear(a, .{}, &items, 100);
+    try tt.expect(seen.hides(K1, 100, false) and !seen.hides(K3, 120, false));
+    // An older time never brings back what is cleared already.
+    try tt.expect((try clear(a, c, &items, 100)).hides(K3, 120, false));
+    try tt.expect(!(Cleared{}).hides(K1, 0, false) and !(Cleared{}).hides(K1, 100, false));
+
+    const cases = parseCases(a, "{\"at\":100,\"key\":\"" ++ K1 ++ "\",\"name\":\"old\"}\n" ++
+        "{\"at\":110,\"key\":\"" ++ K2 ++ "\",\"name\":\"held\",\"actions\":[\"paused\"]}\n" ++
+        "{\"at\":120,\"key\":\"" ++ K3 ++ "\",\"name\":\"new\"}\n", 30);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.append(a, '[');
+    const n = try putCases(a, &out, cases, &.{}, parseFrozen(a, "{\"" ++ K2 ++ "\":{}}"), c, 30);
+    try out.append(a, ']');
+    try tt.expectEqual(Counted{ .listed = 1, .cleared = 2 }, n);
+    const left = try std.json.parseFromSliceLeaky([]const struct { name: []const u8 }, a, out.items, .{ .ignore_unknown_fields = true });
+    try tt.expectEqualStrings("held", left[0].name);
+}
+
+test "clearing is kept beside the agent's record, which stays whole, and can be undone" {
+    const gpa = tt.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ta = try http.testApp(gpa, io, "zig-sentinel-local-clear-tmp");
+    defer ta.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db: [700]u8 = undefined;
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, inDir(&ta.app, &db, "state").?, .default_dir);
+    var fb: [700]u8 = undefined;
+    const record = "{\"at\":100,\"key\":\"" ++ K1 ++ "\",\"name\":\"one\"}\n{\"at\":120,\"key\":\"" ++ K2 ++ "\",\"name\":\"two\"}\n";
+    const file = inDir(&ta.app, &fb, "state/cases.jsonl").?;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = record });
+    var pb: [700]u8 = undefined;
+    const path = clearedPath(&ta.app, &pb).?;
+    const items = [_]CaseMark{ .{ .key = K1, .at = 100, .waiting = false }, .{ .key = K2, .at = 120, .waiting = false } };
+    try tt.expect(keepCleared(io, a, path, try clear(a, .{}, &items, null)));
+    try tt.expect(cleared(&ta.app, a).hides(K2, 120, false));
+    try tt.expectEqualStrings(record, try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(4096)));
+    try tt.expect(dropCleared(io, path) and dropCleared(io, path)); // nothing to undo is not a failure
+    try tt.expect(!cleared(&ta.app, a).hides(K2, 120, false));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "not json" }); // unreadable: every case is listed
+    try tt.expect(!cleared(&ta.app, a).hides(K1, 100, false));
 }
 
 test "a verdict settles the catch it followed, not a later catch of the same program" {

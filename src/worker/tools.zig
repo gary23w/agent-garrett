@@ -1454,7 +1454,8 @@ fn grantedRecipe(ctx: *ToolCtx, name: []const u8) ?*const recipes.Recipe {
 /// TRAINING CAPTURE rides this one dispatcher (see worker/dataset.zig): every tool the model runs —
 /// chat turn or swarm mind, built-in or recipe, allowed or refused — passes through here exactly once
 /// per call, with the arguments it asked for and the result it will read. That pair is "how the AI
-/// builds", and it is recorded only while a set is open (one atomic load otherwise).
+/// builds", and it is recorded only while a set is open (one atomic load otherwise). A tool the desktop app
+/// runs on its own side does not: the chat records that one when its result comes back (recordRun).
 pub fn execute(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 {
     if (dataset.armed()) return executeRecorded(ctx, name, args_json);
     return executeInner(ctx, name, args_json);
@@ -1463,9 +1464,16 @@ pub fn execute(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 {
 /// execute() with the training-set record around it. Split out so the hot path (no set recording)
 /// carries nothing but the atomic load above — no timer, no extra frame.
 fn executeRecorded(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 {
-    const t0 = std.Io.Timestamp.now(ctx.io, .real).nanoseconds;
+    const t0 = std.Io.Timestamp.now(ctx.io, .real);
     const out = executeInner(ctx, name, args_json);
-    const ms: u64 = @intCast(@max(@divTrunc(std.Io.Timestamp.now(ctx.io, .real).nanoseconds - t0, std.time.ns_per_ms), 0));
+    recordRun(ctx, t0, name, args_json, out);
+    return out;
+}
+
+/// One finished tool run, for the set its user has open; nothing when there is none.
+pub fn recordRun(ctx: *const ToolCtx, t0: std.Io.Timestamp, name: []const u8, args_json: []const u8, out: []const u8) void {
+    if (!dataset.armed()) return;
+    const ms: u64 = @intCast(@max(@divTrunc(std.Io.Timestamp.now(ctx.io, .real).nanoseconds - t0.nanoseconds, std.time.ns_per_ms), 0));
     // A tool reports failure in its RESULT TEXT (the string the model reads), never out-of-band —
     // so the record's `ok` reads the same signal the model does rather than inventing a new one.
     const ok = !(std.mem.startsWith(u8, out, "error") or std.mem.startsWith(u8, out, "ERROR") or
@@ -1479,7 +1487,6 @@ fn executeRecorded(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 
         .mind = ctx.mind,
         .round = ctx.round,
     });
-    return out;
 }
 
 fn executeInner(ctx: *ToolCtx, name: []const u8, args_json: []const u8) []u8 {

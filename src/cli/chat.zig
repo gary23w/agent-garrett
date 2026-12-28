@@ -102,7 +102,7 @@ pub const Wire = struct {
         // routing table and these settings are not used.
         if (w.private) |on| {
             if (!on) return "Agent Garrett's models, on your account";
-            return std.fmt.bufPrint(buf, "private mode: {s} at {s}", .{ w.model, if (w.base_url.len > 0) w.base_url else "your Cloudflare login" }) catch "private mode";
+            return std.fmt.bufPrint(buf, "local mode: {s} at {s}", .{ w.model, if (w.base_url.len > 0) w.base_url else "your Cloudflare login" }) catch "local mode";
         }
         return "model chosen by the server";
     }

@@ -1,3 +1,6 @@
+//! People see private mode as "local mode" (`garrett --local`, Settings > General); the code, the config and the wire keep
+//! the name it was made with.
+//!
 //! Where this server's model requests go: the account's hosted models, or, in PRIVATE MODE, the endpoints its owner
 //! chose (a runtime on this computer, a provider key, a Cloudflare login).
 //!

@@ -566,7 +566,7 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     if (text.len == 0) return badReq(res, "text is required");
     if (keptPrivate(app, u.id, seg)) {
         res.status = 403;
-        return res.json(.{ .ok = false, .err = "This chat was made in private mode, so it is not sent to Agent Garrett. Switch to private mode to continue it." }, .{});
+        return res.json(.{ .ok = false, .err = "This chat was made in local mode, so it is not sent to Agent Garrett. Switch to local mode to continue it." }, .{});
     }
     const loop_mode: u8 = switch (b.loop) {
         0, 1, 2 => b.loop,
@@ -671,7 +671,7 @@ pub fn postMessage(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     if (private) {
         if (!llm.webAddress(eff_base)) {
             chat_engine.endTurn(app.io, seg);
-            return badReq(res, "No model to answer with. This computer is in private mode: its owner chooses the model in Settings.");
+            return badReq(res, "No model to answer with. This computer is in local mode: its owner chooses the model in Settings.");
         }
         markPrivate(app, u.id, seg) catch {
             chat_engine.endTurn(app.io, seg);
@@ -1309,7 +1309,7 @@ test "private mode: only the owner names a model server, and a chat made there s
     try ta.cfg.setPrivate(false);
     const hosted = try T.list(&ta.app, a, bearers[0]);
     try std.testing.expect(std.mem.indexOf(u8, hosted, "from-account") != null and std.mem.indexOf(u8, hosted, "made-here") == null);
-    for ([_][]const u8{ "made-here", "made-here__s1" }) |conv| try T.say(&ta.app, bearers[0], conv, "{\"text\":\"hello there, a real message\"}", 403, "made in private mode");
+    for ([_][]const u8{ "made-here", "made-here__s1" }) |conv| try T.say(&ta.app, bearers[0], conv, "{\"text\":\"hello there, a real message\"}", 403, "made in local mode");
     try std.testing.expect(ta.app.mayNameModels(guest)); // on the hosted models the account's table decides for everyone
 }
 

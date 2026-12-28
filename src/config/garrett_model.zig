@@ -450,7 +450,7 @@ pub fn temporary(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.header("Cache-Control", "no-store");
     const u = http.requireUser(app, req, res) orelse return;
     if (http.viaProxy(req) or !http.isLoopbackPeer(req.address)) return refuse(res, 403, "Use the local app.");
-    if (app.cfg.private()) return refuse(res, 403, "This computer is in private mode, so nothing was sent.");
+    if (app.cfg.private()) return refuse(res, 403, "This computer is in local mode, so nothing was sent.");
     const Ask = struct { text: []const u8 };
     const input = (req.json(Ask) catch null) orelse return refuse(res, 400, "Expected a text question.");
     const a = res.arena;
@@ -522,7 +522,7 @@ test "privacy: temporary hosted input is a single escaped user string without to
 }
 
 /// Marked like an account refusal: only the owner can end it, so the work stops at once with this sentence.
-const PRIVATE_MODE = "{\"error\":{\"message\":\"This computer is in private mode, so nothing was sent to Agent Garrett. Choose a model in Settings, or switch back to Agent Garrett.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"403\"}}";
+const PRIVATE_MODE = "{\"error\":{\"message\":\"This computer is in local mode, so nothing was sent to Agent Garrett. Choose a model in Settings, or switch back to Agent Garrett.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"403\"}}";
 
 const SIGNED_OUT = "{\"error\":{\"message\":\"Sign in to Agent Garrett in Settings to use the model.\",\"type\":\"" ++ llm.ACCOUNT_STOP ++ "\",\"code\":\"401\"}}";
 

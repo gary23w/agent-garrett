@@ -133,7 +133,7 @@ fn board(t: *Tty, s: *const Snap, r: *Tty.Rows) void {
     };
     // account
     if (!acct.signed_in) {
-        fact(t, r, "account", if (s.hosted()) "not signed in" else "not signed in (private mode needs no account)", if (s.hosted()) .warn else .dim);
+        fact(t, r, "account", if (s.hosted()) "not signed in" else "not signed in (local mode needs no account)", if (s.hosted()) .warn else .dim);
     } else if (!acct.known) {
         fact(t, r, "account", "signed in. Agent Garrett could not be reached just now, so the plan is not known.", .warn);
     } else {

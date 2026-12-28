@@ -41,6 +41,7 @@ const garrett_mode = @import("config/garrett_mode.zig"); // hosted or private, a
 const garrett_account = @import("config/garrett_account.zig"); // the signed-in account: plan, credits, usage
 const garrett_connection = @import("config/garrett_connection.zig"); // the connection the Settings card reads and changes
 const garrett_sentinel = @import("config/garrett_sentinel.zig"); // Sentinel for the account: status and the install command
+const dataset = @import("worker/dataset.zig"); // each user's own recording of their chats and tasks, off until they start it
 const sentinel_local = @import("config/sentinel_local.zig"); // the sentinel this app runs here: the switch, its cases, the judge
 const cftools = @import("worker/cftools.zig"); // isLoopbackRoot — the NL_CF_API_ROOT gate
 const cf_r2 = @import("config/cf_r2.zig");
@@ -208,22 +209,22 @@ fn isServerOnly(a: []const u8) bool {
     return std.mem.eql(u8, a, "--server-only") or std.mem.eql(u8, a, "--headless");
 }
 
-/// Whether these arguments start the app in PRIVATE MODE (config/garrett_mode.zig): `--private`, alone or among the
+/// Whether these arguments start the app in PRIVATE MODE (config/garrett_mode.zig): `--local` or `--private`, alone or among the
 /// other flags a start takes. Anything else beside it is not a start, so it is the text chat's (`garrett private
 /// --port P --model M`) or a misplaced flag, which is refused before any request (cli.unsupportedPrivacyFlag).
 fn startsPrivate(args: []const []const u8) bool {
     var asked = false;
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--private")) {
+        if (std.mem.eql(u8, a, "--private") or std.mem.eql(u8, a, "--local")) {
             asked = true;
         } else if (!isServerOnly(a) and !std.mem.eql(u8, a, "--desk") and !std.mem.eql(u8, a, "--tunnel")) return false;
     }
     return asked;
 }
 
-test "--private starts the app only beside a start's own flags" {
-    for ([_][]const []const u8{ &.{"--private"}, &.{ "--private", "--server-only" }, &.{ "--headless", "--private" }, &.{ "--desk", "--private" } }) |a| try std.testing.expect(startsPrivate(a));
-    for ([_][]const []const u8{ &.{}, &.{"--server-only"}, &.{"private"}, &.{ "chat", "--private" }, &.{ "--private", "a question" }, &.{ "--private", "--port", "1" }, &.{"--private=true"}, &.{"--PRIVATE"} }) |a| try std.testing.expect(!startsPrivate(a));
+test "--local and --private start the app only beside a start's own flags" {
+    for ([_][]const []const u8{ &.{"--private"}, &.{"--local"}, &.{ "--local", "--server-only" }, &.{ "--private", "--server-only" }, &.{ "--headless", "--private" }, &.{ "--desk", "--private" } }) |a| try std.testing.expect(startsPrivate(a));
+    for ([_][]const []const u8{ &.{}, &.{"--server-only"}, &.{"private"}, &.{ "chat", "--private" }, &.{ "--private", "a question" }, &.{ "--private", "--port", "1" }, &.{"--private=true"}, &.{"--PRIVATE"}, &.{ "chat", "--local" }, &.{ "--local", "a question" } }) |a| try std.testing.expect(!startsPrivate(a));
 }
 
 // Win32 bits for the two app-mode lifecycle behaviours below (console detach + own-the-tree shutdown). Direct
@@ -745,8 +746,8 @@ pub fn main(init: std.process.Init) !void {
     // sets it from the web UI and it persists, so a stale launch script cannot undo them on restart.
     var server_cfg = server_config.ServerConfig.init(gpa, io, paths.data);
     server_cfg.load(init.environ_map);
-    if (private_start) server_cfg.setPrivate(true) catch |e| log.warn("private mode is on, but could not be saved ({t}): the next start will need --private again", .{e});
-    if (server_cfg.private()) log.info("private mode: model requests go to the endpoints chosen on this server, not to the hosted model", .{});
+    if (private_start) server_cfg.setPrivate(true) catch |e| log.warn("local mode is on, but could not be saved ({t}): the next start will need --local again", .{e});
+    if (server_cfg.private()) log.info("local mode: model requests go to the endpoints chosen on this server, not to the hosted model", .{});
 
     // Recipes are immutable once loaded. The admin API writes them to {data}/tools; a service restart picks up
     // the new registry, keeping every in-flight turn's borrowed recipe pointers stable.
@@ -769,6 +770,7 @@ pub fn main(init: std.process.Init) !void {
 
     cf_tunnel.configure(init.environ_map, cli_port);
     sentinel_local.configure(init.environ_map);
+    dataset.init(gpa, io);
 
     var app = App{ .membership_gate = true, .serve_port = serve_port, .gpa = gpa, .io = io, .auth = &auth, .sup = &sup, .audit = &audit, .login_guard = &login_guard, .vault = &vault, .data = paths.data, .server_key = sup.server_key, .open_registration = open_reg, .cf_account_id = cf_account, .workers_ai_token = wai_token, .retention_days = retention_days, .production = production, .recipes = recipe_registry, .plugs = plug_registry, .ledger = &ledger, .keys = &api_keys, .cf_oauth_client_id = init.environ_map.get("NL_CF_OAUTH_CLIENT_ID") orelse cf_oauth.DEFAULT_CLIENT_ID, .cf_oauth_scopes = init.environ_map.get("NL_CF_OAUTH_SCOPES") orelse http.CF_OAUTH_SCOPES_DEFAULT, .cf_oauth_redirect = cf_oauth_redirect, .cf_oauth_blocked = cf_oauth_blocked, .cf_oauth_auth_url = init.environ_map.get("NL_CF_OAUTH_AUTH_URL") orelse "https://dash.cloudflare.com/oauth2/auth", .cf_oauth_token_url = init.environ_map.get("NL_CF_OAUTH_TOKEN_URL") orelse "https://dash.cloudflare.com/oauth2/token", .cf_oauth_accounts_url = init.environ_map.get("NL_CF_OAUTH_ACCOUNTS_URL") orelse "https://api.cloudflare.com/client/v4/accounts", .garrett_oauth_issuer = init.environ_map.get("NL_GARRETT_OAUTH_ISSUER") orelse garrett_oauth.ISSUER, .garrett_mcp_url = init.environ_map.get("NL_GARRETT_MCP_URL") orelse garrett_oauth.RESOURCE, .garrett_plan_preview = init.environ_map.get("NL_GARRETT_PLAN_PREVIEW") orelse "", .garrett_oauth_redirect = (std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/api/v1/oauth/garrett/callback", .{serve_port}) catch "http://127.0.0.1:8787/api/v1/oauth/garrett/callback"), .cfg = &server_cfg };
     // SCHEDULED TASKS run on their own background thread (the second one beside Supervisor.bgLoop, same ~5s
@@ -949,10 +951,12 @@ pub fn main(init: std.process.Init) !void {
     router.post("/api/v1/garrett/sentinel/install", garrett_sentinel.install, .{});
     router.get("/api/v1/garrett/sentinel/cases", garrett_sentinel.cases, .{});
     router.post("/api/v1/garrett/sentinel/cases", garrett_sentinel.answer, .{});
+    router.post("/api/v1/garrett/sentinel/cases/clear", garrett_sentinel.clearCases, .{});
     router.get("/api/v1/garrett/sentinel/local", sentinel_local.status, .{});
     router.post("/api/v1/garrett/sentinel/local", sentinel_local.set, .{});
     router.post("/api/v1/garrett/sentinel/local/decide", sentinel_local.decide, .{});
     router.post("/api/v1/garrett/sentinel/local/fetch", sentinel_local.fetch, .{});
+    router.post("/api/v1/garrett/sentinel/local/clear", sentinel_local.clearList, .{});
     router.get("/api/v1/oauth/garrett/callback", garrett_oauth.callback, .{});
     router.post("/api/v1/oauth/cloudflare/start", cf_oauth.start, .{});
     router.get("/api/v1/oauth/cloudflare/callback", cf_oauth.callback, .{});
@@ -1167,7 +1171,7 @@ fn startupFailureText(buf: []u8, err_name: []const u8, data_dir: []const u8) []c
     const hint: []const u8 = if (std.mem.eql(u8, err_name, "NeuronCommandFailed"))
         "\n\nThe memory engine (bin/neuron beside the app) did not run, or could not read the account store in the data folder. On Windows it needs the Microsoft Visual C++ runtime (VCRUNTIME140.dll): if Windows also said that file is missing, installing the Microsoft Visual C++ Redistributable (x64) fixes it."
     else if (std.mem.eql(u8, err_name, "PrivateModeNotSet"))
-        "\n\nAgent Garrett is already running and did not switch to private mode. Quit it, then start it with --private again."
+        "\n\nAgent Garrett is already running and did not switch to local mode. Quit it, then start it with --local again."
     else
         "";
     return std.fmt.bufPrint(buf, "Agent Garrett could not start: {s}.{s}\n\nThe same reason is saved in {s}/startup-error.txt, for whoever helps you with it.", .{ err_name, hint, data_dir }) catch "Agent Garrett could not start.";
@@ -1911,22 +1915,51 @@ fn healthDeps(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 
 // ---- TRAINING SETS ("build dataset") --------------------------------------------------------------
 
-// A server-wide marker cannot represent per-account consent. Retain a compatible
-// response without exposing historical set labels, paths or other users' activity.
+// Each user records their own chats and tasks, into their own folder, and sees nothing of anyone else's
+// (worker/dataset.zig). `consent` must be true: a client shows what is recorded before it sends that.
 fn datasetStatus(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    _ = http.requireUser(app, req, res) orelse return;
-    try res.json(.{ .ok = true, .configured = false, .recording = false, .id = "", .root = "", .calls = 0, .examples = 0, .tool_runs = 0, .sets = [_]struct {}{} }, .{});
+    const u = http.requireUser(app, req, res) orelse return;
+    const s = dataset.status(app.data, u.id, res.arena);
+    var sets: std.ArrayListUnmanaged(u8) = .empty;
+    try sets.append(res.arena, '[');
+    dataset.listInto(app.data, u.id, res.arena, &sets);
+    try sets.append(res.arena, ']');
+    const List = []const std.json.Value;
+    const list: List = std.json.parseFromSliceLeaky(List, res.arena, sets.items, .{}) catch &.{};
+    try res.json(.{
+        .ok = true,
+        .configured = true,
+        .recording = s.recording,
+        .id = s.id,
+        .label = s.label,
+        .for_s = s.for_s,
+        .folder = try std.fmt.allocPrint(res.arena, "u{d}/sets", .{u.id}), // inside this server's data folder
+        .calls = s.calls,
+        .examples = s.examples,
+        .tool_runs = s.tools,
+        .sets = list,
+    }, .{});
 }
 
 fn datasetStart(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    _ = http.requireUser(app, req, res) orelse return;
-    res.status = 403;
-    try res.json(.{ .ok = false, .recording = false, .@"error" = "Server-wide dataset recording is disabled for privacy." }, .{});
+    const u = http.requireUser(app, req, res) orelse return;
+    const Body = struct { label: []const u8 = "", consent: bool = false };
+    const b = (req.json(Body) catch return http.badReq(res, "malformed JSON body")) orelse Body{};
+    if (!b.consent) return http.badReq(res, "Recording starts only when you agree to it: send \"consent\":true.");
+    dataset.start(app.data, u.id, std.mem.trim(u8, b.label, " \r\n\t")) catch |e| {
+        res.status = if (e == error.AlreadyRecording) 409 else 500;
+        return res.json(.{ .ok = false, .err = if (e == error.AlreadyRecording) "You are already recording." else "The recording could not be started: its folder could not be written." }, .{});
+    };
+    return datasetStatus(app, req, res);
 }
 
 fn datasetStop(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    _ = http.requireUser(app, req, res) orelse return;
-    try res.json(.{ .ok = true, .recording = false }, .{});
+    const u = http.requireUser(app, req, res) orelse return;
+    dataset.stop(app.data, u.id) catch |e| {
+        res.status = if (e == error.NotRecording) 409 else 500;
+        return res.json(.{ .ok = false, .err = if (e == error.NotRecording) "You are not recording." else "Recording stopped, but its marker file could not be deleted, so it would start again with the app. Delete the file named RECORDING in your sets folder." }, .{});
+    };
+    return datasetStatus(app, req, res);
 }
 
 const INSTANCE_MIND_CAP = 25;

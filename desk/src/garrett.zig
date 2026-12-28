@@ -260,7 +260,7 @@ pub const Account = struct {
         if (price.len > 0) {
             for ([_][]const u8{ "CAD", "USD" }) |code| {
                 if (std.ascii.eqlIgnoreCase(code, a.pack_currency.str())) {
-                    return std.fmt.bufPrint(buf, "Buy {d} credits ({s} {s})", .{ a.pack_credits, code, price }) catch "Buy credits";
+                    return std.fmt.bufPrint(buf, "Buy {d} credits ({s} {s})", .{ a.pack_credits, code, price[1..] }) catch "Buy credits"; // the code says which dollars
                 }
             }
         }
@@ -419,9 +419,9 @@ test "credit offers show the quoted currency and never show an empty price or of
     );
     var buf: [96]u8 = undefined;
     try std.testing.expectEqualStrings("agent", a.planLabel());
-    try std.testing.expectEqualStrings("Buy 1000 credits (CAD $5.05)", a.creditLabel(&buf));
+    try std.testing.expectEqualStrings("Buy 1000 credits (CAD 5.05)", a.creditLabel(&buf));
     a.pack_currency.set("USD");
-    try std.testing.expectEqualStrings("Buy 1000 credits (USD $5.05)", a.creditLabel(&buf));
+    try std.testing.expectEqualStrings("Buy 1000 credits (USD 5.05)", a.creditLabel(&buf));
     a.pack_currency.set("JPY");
     try std.testing.expectEqualStrings("Buy 1000 credits", a.creditLabel(&buf));
     a.pack_currency.set("CAD");
@@ -733,7 +733,8 @@ pub const local_share_about = "The hosted model can read case details in chat.";
 
 /// The sentinel on this computer, as the local server reports it (GET /api/v1/garrett/sentinel/local).
 pub const LocalSentinel = struct {
-    pub const ROWS = 8;
+    /// As many as the server lists (config/sentinel_local.zig CASES_SHOWN); the screen pages through them.
+    pub const ROWS = 96;
     pub const Row = struct {
         at: i64 = 0,
         paused: bool = false,
@@ -774,9 +775,11 @@ pub const LocalSentinel = struct {
     rows: [ROWS]Row = [_]Row{.{}} ** ROWS,
     n: usize = 0,
     waiting: usize = 0, // every case that waits for the owner, the ones past ROWS too
+    total: usize = 0, // every case on the list, the ones past ROWS too
+    cleared: usize = 0, // the ones the owner cleared from it
 
     const WireCase = struct { at: i64 = 0, paused: bool = false, ended: bool = false, waiting: bool = false, answered: bool = false, computer: []const u8 = "", key: []const u8 = "", name: []const u8 = "", level: []const u8 = "", verdict: []const u8 = "", by: []const u8 = "", summary: []const u8 = "", signals: []const []const u8 = &.{} };
-    const Wire = struct { ok: bool = false, found: bool = false, waiting: usize = 0, running: bool = false, want_on: bool = false, judge: bool = false, model_ready: bool = false, mode: []const u8 = "", version: []const u8 = "", err: []const u8 = "", judge_err: []const u8 = "", cases: []const WireCase = &.{} };
+    const Wire = struct { ok: bool = false, found: bool = false, waiting: usize = 0, running: bool = false, want_on: bool = false, judge: bool = false, model_ready: bool = false, mode: []const u8 = "", version: []const u8 = "", err: []const u8 = "", judge_err: []const u8 = "", cases: []const WireCase = &.{}, total: usize = 0, cleared: usize = 0 };
 
     /// ROWS cases are kept: the ones that wait for the owner first, then the newest, each as the server lists them
     /// (newest first).
@@ -785,7 +788,7 @@ pub const LocalSentinel = struct {
         defer p.deinit();
         const w = p.value;
         if (!w.ok) return .{};
-        var s: LocalSentinel = .{ .read = true, .found = w.found, .running = w.running, .want_on = w.want_on, .judge = w.judge, .model_ready = w.model_ready };
+        var s: LocalSentinel = .{ .read = true, .found = w.found, .running = w.running, .want_on = w.want_on, .judge = w.judge, .model_ready = w.model_ready, .cleared = w.cleared };
         s.mode.set(w.mode);
         s.version.set(w.version);
         s.err.set(w.err);
@@ -819,9 +822,48 @@ pub const LocalSentinel = struct {
             r.signals.set(sig[0..n]);
             s.n += 1;
         }
+        s.total = @max(s.n, w.total); // a server from before clearing counts nothing
         return s;
     }
+
+    /// The newest case on the list: what clearing it goes up to, so nothing that came in unseen is cleared.
+    pub fn newest(s: *const LocalSentinel) i64 {
+        var at: i64 = 0;
+        for (s.rows[0..s.n]) |*r| at = @max(at, r.at);
+        return at;
+    }
+
+    /// Rows that do not wait for the owner: the ones the case list shows and clears. The ones that wait come first.
+    pub fn settled(s: *const LocalSentinel) []const Row {
+        var first: usize = 0;
+        while (first < s.n and s.rows[first].waiting) first += 1;
+        return s.rows[first..s.n];
+    }
 };
+
+/// One page of a list: `page` as asked for, or the last there is when the list became shorter.
+pub const Page = struct {
+    at: usize,
+    pages: usize,
+    from: usize,
+    to: usize,
+
+    pub fn of(n: usize, size: usize, page: usize) Page {
+        const pages = @max(1, std.math.divCeil(usize, n, size) catch 1);
+        const at = @min(page, pages - 1);
+        return .{ .at = at, .pages = pages, .from = @min(n, at * size), .to = @min(n, (at + 1) * size) };
+    }
+};
+
+test "a list is paged whole, and a page that is gone falls back to the last one" {
+    try std.testing.expectEqual(Page{ .at = 0, .pages = 1, .from = 0, .to = 0 }, Page.of(0, 8, 3));
+    try std.testing.expectEqual(Page{ .at = 0, .pages = 1, .from = 0, .to = 8 }, Page.of(8, 8, 0));
+    try std.testing.expectEqual(Page{ .at = 1, .pages = 2, .from = 8, .to = 9 }, Page.of(9, 8, 1));
+    try std.testing.expectEqual(Page{ .at = 1, .pages = 2, .from = 8, .to = 9 }, Page.of(9, 8, 7));
+    var covered: usize = 0;
+    for (0..Page.of(96, 8, 0).pages) |i| covered += Page.of(96, 8, i).to - Page.of(96, 8, i).from;
+    try std.testing.expectEqual(@as(usize, 96), covered);
+}
 
 test "the sentinel on this computer parses, with its newest cases and who is waiting on the owner" {
     const a = std.testing.allocator;
@@ -853,17 +895,21 @@ test "a program that waits for the owner stays on the list however many cases ca
     var body: std.ArrayListUnmanaged(u8) = .empty;
     defer body.deinit(std.testing.allocator);
     try body.appendSlice(std.testing.allocator, "{\"ok\":true,\"cases\":[");
-    for (0..12) |i| {
+    for (0..LocalSentinel.ROWS + 4) |i| {
         var b: [160]u8 = undefined;
-        try body.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&b, "{s}{{\"at\":{d},\"key\":\"{x:0>32}\",\"waiting\":{}}}", .{ if (i > 0) "," else "", 200 - i, i, i >= 10 }));
+        try body.appendSlice(std.testing.allocator, try std.fmt.bufPrint(&b, "{s}{{\"at\":{d},\"key\":\"{x:0>32}\",\"waiting\":{}}}", .{ if (i > 0) "," else "", 1000 - i, i, i >= LocalSentinel.ROWS + 2 }));
     }
-    try body.appendSlice(std.testing.allocator, "]}");
+    try body.appendSlice(std.testing.allocator, "],\"total\":240,\"cleared\":7}");
     const s = LocalSentinel.parse(std.testing.allocator, body.items);
     try std.testing.expectEqual(@as(usize, 2), s.waiting);
     try std.testing.expectEqual(@as(usize, LocalSentinel.ROWS), s.n);
-    try std.testing.expectEqual(@as(i64, 190), s.rows[0].at);
-    try std.testing.expectEqual(@as(i64, 189), s.rows[1].at);
-    try std.testing.expectEqual(@as(i64, 200), s.rows[2].at);
+    try std.testing.expectEqual(@as(i64, 1000 - LocalSentinel.ROWS - 2), s.rows[0].at);
+    try std.testing.expectEqual(@as(i64, 1000 - LocalSentinel.ROWS - 3), s.rows[1].at);
+    try std.testing.expectEqual(@as(i64, 1000), s.rows[2].at);
+    try std.testing.expectEqual(@as(usize, LocalSentinel.ROWS - 2), s.settled().len);
+    try std.testing.expectEqual(@as(i64, 1000), s.settled()[0].at);
+    try std.testing.expectEqual(@as(i64, 1000), s.newest());
+    try std.testing.expect(s.total == 240 and s.cleared == 7);
 }
 
 /// The local server's answer to an install request (POST /api/v1/garrett/sentinel/install).

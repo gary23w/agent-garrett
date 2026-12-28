@@ -26,6 +26,8 @@ const tray_mod = @import("tray.zig");
 const catalog = @import("catalog.zig");
 const md = @import("mdutil.zig");
 const watchdog = @import("watchdog.zig");
+const textedit = @import("textedit.zig"); // the text, caret, selection and undo behind every input
+const winplace = @import("winplace.zig"); // where the window was left, and where it can be opened now
 const log = @import("log.zig");
 const assets = @import("assets.zig");
 const roles_mod = @import("roles.zig");
@@ -187,7 +189,7 @@ test "title bar hover follows the pointer and only a matching release clicks" {
 }
 
 const InnerTab = enum { console, details, files };
-const DdKind = enum { none, provider, model, style, minutes, stack, mode, chat_provider, chat_byok, chat_model, think_provider, think_byok, think_model, prompt_provider, prompt_byok, prompt_model, sched_model, chat_role, route_coding, route_thinking, route_prompting };
+const DdKind = enum { none, provider, model, style, minutes, stack, mode, chat_provider, chat_byok, chat_model, think_provider, think_byok, think_model, prompt_provider, prompt_byok, prompt_model, sched_model, chat_role };
 
 /// catalog.providers index of Cloudflare Workers AI — the on-login default (applyCfConnectedDefault)
 /// writes it into chat_byok. Comptime so a catalog edit that drops the
@@ -299,6 +301,8 @@ const Ui = struct {
     web_allow_confirm: bool = false,
     web_refresh: bool = true,
     settings_grab: f32 = 0,
+    s_stack: Field = .{}, // the name of the model stack being built
+    stacks: StackPanel = .{},
     s_cfacct: Field = .{}, // Cloudflare account id (chat BYOK, when the provider needs one)
     s_tkey: Field = .{}, // MODEL TRIO: thinking-role api key entry (non-unified panel)
     s_pkey: Field = .{}, // MODEL TRIO: prompting-role api key entry (non-unified panel)
@@ -345,6 +349,8 @@ const Ui = struct {
     // Settings page scroll (content outgrows the window at larger text sizes)
     settings_drag: bool = false,
     settings_page: usize = 0,
+    agent_tab: AgentTab = .account, // Settings > Agent: the account, the sentinel, or its cases
+    agent_enter: bool = false, // the page was just opened: it starts where something waits for the owner
     settings_colw: f32 = 720,
     settings_scroll: f32 = 0,
     settings_h: f32 = 0, // content height measured last frame — the scroll clamp
@@ -438,7 +444,7 @@ const Ui = struct {
     log_follow: bool = true,
     details_scroll: f32 = 0, // swarm Details tab: the goal + config + blueprint can outgrow the panel
 
-    const Focus = enum { none, chat, d_name, d_key, d_cfacct, d_goal, d_gateway, d_lineage, c_input, c_rename, s_model, s_url, s_ckey, s_garrett, web_email, web_password, s_cfacct, s_tkey, s_pkey, s_host, s_port, con_input, sc_name, sc_prompt, sc_details, sc_base, sc_model, sc_key };
+    const Focus = enum { none, chat, d_name, d_key, d_cfacct, d_goal, d_gateway, d_lineage, c_input, c_rename, s_model, s_url, s_ckey, s_garrett, web_email, web_password, s_stack, s_cfacct, s_tkey, s_pkey, s_host, s_port, con_input, sc_name, sc_prompt, sc_details, sc_base, sc_model, sc_key };
     // Per chat-table horizontal-scroll offset (px), keyed by a content hash so it survives vertical scroll +
     // stream-settle. A tiny FIFO (see tblScrollOff): a new table evicts the oldest.
     const TblHScroll = struct { id: u64 = 0, off: f32 = 0 };
@@ -465,81 +471,7 @@ const Ui = struct {
         shown_len: usize = 0,
     };
 
-    const Field = struct {
-        buf: [4096]u8 = [_]u8{0} ** 4096, // 4K: the chat composer's char budget scales up to ~4000 for large models
-        len: usize = 0,
-        cur: usize = 0, // caret byte index (0..=len), kept on a UTF-8 codepoint boundary
-        sel: ?usize = null, // selection anchor; the selection is [min(cur,sel), max(cur,sel))
-        fn str(f: *const Field) []const u8 {
-            return f.buf[0..f.len];
-        }
-        fn clear(f: *Field) void {
-            f.len = 0;
-            f.cur = 0;
-            f.sel = null;
-        }
-        fn clampCur(f: *Field) void {
-            if (f.cur > f.len) f.cur = f.len;
-            if (f.sel) |s| if (s > f.len) {
-                f.sel = f.len;
-            };
-        }
-        /// byte index one codepoint left of i (skips UTF-8 continuation bytes so the caret never lands mid-sequence)
-        fn prevCp(f: *const Field, i: usize) usize {
-            var j = i;
-            while (j > 0) {
-                j -= 1;
-                if ((f.buf[j] & 0xC0) != 0x80) break;
-            }
-            return j;
-        }
-        fn nextCp(f: *const Field, i: usize) usize {
-            var j = i;
-            if (j < f.len) {
-                j += 1;
-                while (j < f.len and (f.buf[j] & 0xC0) == 0x80) j += 1;
-            }
-            return j;
-        }
-        /// the normalized selection [lo, hi), or null when empty
-        fn selRange(f: *const Field) ?[2]usize {
-            const s = f.sel orelse return null;
-            if (s == f.cur) return null;
-            return .{ @min(s, f.cur), @max(s, f.cur) };
-        }
-        /// delete the selection if one exists; returns whether anything was removed
-        fn delSel(f: *Field) bool {
-            const rg = f.selRange() orelse {
-                f.sel = null;
-                return false;
-            };
-            std.mem.copyForwards(u8, f.buf[rg[0] .. f.len - (rg[1] - rg[0])], f.buf[rg[1]..f.len]);
-            f.len -= rg[1] - rg[0];
-            f.cur = rg[0];
-            f.sel = null;
-            return true;
-        }
-        fn insert(f: *Field, ch: u8) void {
-            if (f.len >= f.buf.len - 1) return;
-            std.mem.copyBackwards(u8, f.buf[f.cur + 1 .. f.len + 1], f.buf[f.cur..f.len]);
-            f.buf[f.cur] = ch;
-            f.cur += 1;
-            f.len += 1;
-        }
-        fn delBack(f: *Field) void {
-            if (f.cur == 0) return;
-            const p = f.prevCp(f.cur);
-            std.mem.copyForwards(u8, f.buf[p .. f.len - (f.cur - p)], f.buf[f.cur..f.len]);
-            f.len -= f.cur - p;
-            f.cur = p;
-        }
-        fn delFwd(f: *Field) void {
-            if (f.cur >= f.len) return;
-            const nx = f.nextCp(f.cur);
-            std.mem.copyForwards(u8, f.buf[f.cur .. f.len - (nx - f.cur)], f.buf[nx..f.len]);
-            f.len -= nx - f.cur;
-        }
-    };
+    const Field = textedit.Field;
     // One optional image attachment for the next send. The SOURCE file path (drop target or a scratch PNG we
     // export a pasted clipboard image to) rides the command ring to the chat thread; `tex` is a small GL
     // thumbnail (main-thread only) for the composer chip. base64 is done on the chat thread from `path`.
@@ -645,7 +577,17 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     // hiding for exactly this reason; with the flag set, that is belt-and-braces rather than load-bearing.
     rl.setConfigFlags(.{ .window_resizable = true, .window_undecorated = true, .window_always_run = true });
     rl.setTraceLogLevel(.warning);
-    rl.initWindow(WIN_W, WIN_H, garrett_setup.product);
+    var pdb: [512]u8 = undefined;
+    const place_dir = blk: {
+        store.lock();
+        defer store.unlock();
+        const dd = store.settings.dataDir();
+        const n = @min(dd.len, pdb.len);
+        @memcpy(pdb[0..n], dd[0..n]);
+        break :blk pdb[0..n];
+    };
+    const left_at = winplace.load(gpa, io, place_dir);
+    rl.initWindow(if (left_at) |p| p.rect.w else WIN_W, if (left_at) |p| p.rect.h else WIN_H, garrett_setup.product);
     // A WINDOW IS NOT GUARANTEED. A virtual machine, a Remote Desktop session, or a box running the
     // Microsoft Basic Display Adapter has no OpenGL 3.3, and GLFW simply fails to create one. raylib
     // reports that through a trace log — which a DOUBLE-CLICKED veil has nowhere to print, having just
@@ -656,6 +598,10 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     // BEFORE the closeWindow defer is registered — there is no window to close.
     if (!rl.isWindowReady()) return error.WindowUnavailable;
     defer rl.closeWindow();
+    // Straight away, before the fonts load: the window is on screen from here on.
+    var place = winplace.Keeper{ .saved = openPlace(left_at) };
+    place.seen = place.saved;
+    defer keepPlace(io, place_dir, &place, true); // before closeWindow: the window still answers
     defer t.deinit();
     defer storm.deinit();
     defer if (mode_icon) |tex| rl.unloadTexture(tex);
@@ -948,6 +894,11 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
                                 selectSettingsPage(@min(page, app_page));
                                 ui.settings_scroll = 0;
                                 ui.settings_h = 0;
+                            } else if (std.mem.startsWith(u8, cmd, "agent ")) {
+                                setTab(.settings);
+                                selectSettingsPage(agent_page);
+                                ui.agent_enter = false;
+                                ui.agent_tab = std.meta.stringToEnum(AgentTab, std.mem.trim(u8, cmd[6..], " \r\n\t")) orelse .account;
                             } else if (std.mem.startsWith(u8, cmd, "right ")) {
                                 // switch the right pane's inner tab (Swarm activity | Memory) for headless verification
                                 const rn = std.mem.trim(u8, cmd[6..], " \r\n\t");
@@ -1040,6 +991,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         if (!ui.hidden and !rl.isWindowMinimized()) {
             watchdog.mark(.input);
             handleWindowChrome();
+            keepPlace(io, place_dir, &place, false);
         }
         if (ui.hidden or rl.isWindowMinimized()) {
             ui.win_buttons = .{};
@@ -1297,6 +1249,53 @@ fn toggleMaximize() void {
     }
 }
 
+/// Open the window where it was left, as far as the monitors there are now allow, and return the place it got. With
+/// nothing kept it is the default size in the middle of the first monitor, no larger than that monitor.
+fn openPlace(left_at: ?winplace.Place) winplace.Place {
+    var mb: [16]winplace.Rect = undefined;
+    const monitors = monitorRects(&mb);
+    const r = winplace.fit(if (left_at) |p| p.rect else .{ .w = WIN_W, .h = WIN_H }, left_at != null, monitors);
+    if (rl.getScreenWidth() != r.w or rl.getScreenHeight() != r.h) rl.setWindowSize(r.w, r.h);
+    if (monitors.len > 0) rl.setWindowPosition(r.x, r.y);
+    const max = if (left_at) |p| p.max else false;
+    ui.saved_x = r.x;
+    ui.saved_y = r.y;
+    ui.saved_w = r.w;
+    ui.saved_h = r.h;
+    if (max and monitors.len > 0) {
+        const m = monitors[winplace.monitorOf(r, monitors) orelse 0];
+        rl.setWindowPosition(m.x, m.y);
+        rl.setWindowSize(m.w, m.h);
+        ui.win_max = true;
+    }
+    return .{ .rect = r, .max = ui.win_max };
+}
+
+fn monitorRects(buf: []winplace.Rect) []const winplace.Rect {
+    const n: usize = @min(buf.len, @as(usize, @intCast(@max(0, rl.getMonitorCount()))));
+    for (buf[0..n], 0..) |*m, i| {
+        const at = rl.getMonitorPosition(@intCast(i));
+        m.* = .{ .x = @intFromFloat(at.x), .y = @intFromFloat(at.y), .w = rl.getMonitorWidth(@intCast(i)), .h = rl.getMonitorHeight(@intCast(i)) };
+    }
+    return buf[0..n];
+}
+
+/// Write the window's place when it has changed and settled; `now` writes a change at once (the app is ending). Put
+/// away or minimized it has no place of its own: Windows parks it far off the desktop, so the last one seen stands.
+fn keepPlace(io: std.Io, data_dir: []const u8, place: *winplace.Keeper, now: bool) void {
+    if (!ui.hidden and !rl.isWindowMinimized() and !ui.dragging and !ui.resizing) {
+        const p = rl.getWindowPosition();
+        const at: winplace.Place = .{ .max = ui.win_max, .rect = if (ui.win_max)
+            .{ .x = ui.saved_x, .y = ui.saved_y, .w = ui.saved_w, .h = ui.saved_h }
+        else
+            .{ .x = @intFromFloat(p.x), .y = @intFromFloat(p.y), .w = rl.getScreenWidth(), .h = rl.getScreenHeight() } };
+        if (!place.due(at, rl.getTime()) and !now) return;
+    } else if (!now) return;
+    if (std.meta.eql(place.seen, place.saved)) return;
+    place.saved = place.seen;
+    winplace.save(io, data_dir, place.saved);
+}
+
 fn drawTitlebar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, 0, @intFromFloat(sw), TITLE_H, t.bg_dark);
@@ -1352,7 +1351,7 @@ fn drawTitlebar(store: *Store) void {
     const poll_silent = silentNotice(&pbuf, SILENT_POLL_FMT, nap.nowMs(), store.poll_beat_ms.load(.monotonic));
     // Down is an ALARM state, not a shade of grey: the muted "offline" read as a stale-but-fine chip while
     // every request was actually failing — say "server down" in red so a dead control plane is unmissable.
-    const label = if (poll_silent) |txt| t.zs(txt) else if (online) t.z("{s}online   {d} minds", .{ if (private) "private mode   " else "", minds }) else t.z("server down", .{});
+    const label = if (poll_silent) |txt| t.zs(txt) else if (online) t.z("{s}online   {d} minds", .{ if (private) "local mode   " else "", minds }) else t.z("server down", .{});
     const label_c = if (poll_silent != null) t.orange else if (online) t.green else t.red;
     const lw = t.measure(label, 12);
     const lx = sw - WindowButtons.total_width - t.PAD - @as(f32, @floatFromInt(lw));
@@ -2009,6 +2008,7 @@ fn handleKeys(store: *Store) void {
             }
         }
     }
+    readKeys();
     const list_escape = commandKeys(store);
     if (focusedField()) |f| editField(store, f);
     if (inAppSettings()) {
@@ -2186,6 +2186,7 @@ fn focusedField() ?*Ui.Field {
         .s_garrett => &ui.s_garrett,
         .web_email => &ui.web_email,
         .web_password => &ui.web_password,
+        .s_stack => &ui.s_stack,
         .s_cfacct => &ui.s_cfacct,
         .s_tkey => &ui.s_tkey,
         .s_pkey => &ui.s_pkey,
@@ -2201,96 +2202,140 @@ fn focusedField() ?*Ui.Field {
     };
 }
 
+/// The keys that went down since the last frame, each as often as it was struck, then the ones held long enough to
+/// repeat. raylib's isKeyPressed compares a key between two frames, so a tap that begins and ends inside one is lost to
+/// it (an idle window draws 30 a second, and a long conversation takes its time); the queue the window fills is not.
+var struck: [48]rl.KeyboardKey = undefined;
+var struck_n: usize = 0;
+
+fn readKeys() void {
+    struck_n = 0;
+    var k = rl.getKeyPressed();
+    while (k != .null and struck_n < struck.len) : (k = rl.getKeyPressed()) {
+        struck[struck_n] = k;
+        struck_n += 1;
+    }
+    for ([_]rl.KeyboardKey{ .left, .right, .up, .down, .home, .end, .page_up, .page_down, .backspace, .delete, .enter, .kp_enter, .z, .y, .v }) |key| {
+        if (!rl.isKeyPressedRepeat(key) or struck_n == struck.len) continue;
+        struck[struck_n] = key;
+        struck_n += 1;
+    }
+}
+
+/// What was changed in the message box, and in whichever other input was edited last. Kept in memory only.
+var undo_lists: [4][textedit.History.KEEP]textedit.History.Snap = undefined;
+var undo_chat: textedit.History = .{ .undone = &undo_lists[0], .redone = &undo_lists[1] };
+var undo_other: textedit.History = .{ .undone = &undo_lists[2], .redone = &undo_lists[3] };
+
+/// Null for passwords and keys: no second copy of those is kept.
+fn undoOf(f: *const Ui.Field) ?*textedit.History {
+    if (f == &ui.c_input) return &undo_chat;
+    for ([_]*const Ui.Field{ &ui.web_password, &ui.s_garrett, &ui.s_ckey, &ui.s_tkey, &ui.s_pkey, &ui.d_key, &ui.sc_key }) |secret| if (f == secret) return null;
+    return &undo_other;
+}
+
+/// Put `text` in at the caret, over the selection. Returns whether all of it fitted.
+fn typeText(f: *Ui.Field, text: []const u8, kind: textedit.History.Kind) bool {
+    const h = undoOf(f);
+    if (h) |u| u.before(f, kind, rl.getTime());
+    const n = f.put(text);
+    if (h) |u| u.after(f);
+    ui.input_active = true;
+    return n == text.len;
+}
+
+/// Delete the selection, or the text between the caret and `to`.
+fn eraseText(f: *Ui.Field, to: usize, kind: textedit.History.Kind) void {
+    if (f.selRange() == null and to == f.cur) return;
+    const h = undoOf(f);
+    if (h) |u| u.before(f, kind, rl.getTime());
+    f.erase(to);
+    if (h) |u| u.after(f);
+}
+
+/// Whether this input takes several lines.
+fn severalLines(f: *const Ui.Field) bool {
+    return f == &ui.c_input or f == &ui.sc_prompt or f == &ui.sc_details;
+}
+
+fn pasteText(store: *Store, f: *Ui.Field) void {
+    // IMAGE PASTE (chat composer only): an image-bearing clipboard becomes the send's attachment. An
+    // image-only clipboard yields empty getClipboardText, so trying the image first never eats a text paste.
+    // We export the raw clipboard image to a scratch PNG, then thumbnail it — carrying a path (not pixels)
+    // to the chat thread. All raylib image/texture ops here are legal: this runs on the main/GL thread.
+    ui.input_active = true;
+    if (f == &ui.c_input and pasteClipboardImage(store)) return;
+    const clip = clipboardText();
+    if (clip.len == 0) return;
+    // UTF-8 stays as it is (smart quotes, dashes, accents): the renderer folds it for display, the field keeps the
+    // real bytes to send and copy.
+    var b: [textedit.CAP]u8 = undefined;
+    const text = textedit.clean(&b, clip, severalLines(f));
+    if (!typeText(f, text, .other) or text.len == b.len) store.pushNotif("Not all of the paste fits", t.z("This box holds {d} characters.", .{textedit.CAP - 1}), 2);
+}
+
+fn copyField(f: *Ui.Field, and_cut: bool) void {
+    const rg = f.selRange() orelse return;
+    if (f == &ui.web_password) return;
+    copyToClipboard(f.buf[rg[0]..rg[1]]);
+    markCopied();
+    if (and_cut) eraseText(f, f.cur, .other);
+}
+
+/// The keyboard, for the input that has it: what every text box does on Windows. The rows Up, Down, Home and End go by
+/// are the ones it was last drawn with (textArea).
 fn editField(store: *Store, f: *Ui.Field) void {
     f.clampCur(); // external writers (setField/seeds) may have moved len under the caret
-    const ctrl = rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control);
+    const alt = rl.isKeyDown(.left_alt) or rl.isKeyDown(.right_alt);
+    // Ctrl and Alt together are AltGr, which types characters on many keyboards
+    const ctrl = (rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control)) and !alt;
     const shift = rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
-    // Ctrl+V paste — inserts at the caret (replacing any selection).
-    if (ctrl and rl.isKeyPressed(.v)) {
-        ui.input_active = true;
-        // IMAGE PASTE (chat composer only): an image-bearing clipboard becomes the send's attachment. An
-        // image-only clipboard yields empty getClipboardText, so trying the image first never eats a text paste.
-        // We export the raw clipboard image to a scratch PNG, then thumbnail it — carrying a path (not pixels)
-        // to the chat thread. All raylib image/texture ops here are legal: editField runs on the main/GL thread.
-        if (f == &ui.c_input and pasteClipboardImage(store)) {
-            // handled as an attachment — skip the text-paste path this keypress
-        } else {
-            _ = f.delSel();
-            const clip = clipboardText();
-            for (clip) |raw_ch| {
-                // multi-line pastes flatten to spaces instead of being silently dropped
-                const ch: u8 = if (raw_ch == '\n' or raw_ch == '\t') ' ' else raw_ch;
-                // Accept UTF-8 (any byte >= 128) as well as printable ASCII, so smart quotes, em-dashes, and accents
-                // survive a paste. The renderer folds these to ASCII for display, but the field keeps the real bytes
-                // to send/copy.
-                if (ch >= 32 and ch != 127) {
-                    if (ch == ' ' and f.cur > 0 and f.buf[f.cur - 1] == ' ' and (raw_ch == '\n' or raw_ch == '\t')) continue;
-                    f.insert(ch);
-                }
-            }
-        }
-    }
-    // (Ctrl+C is owned by the one priority chain in handleKeys — selection > conversation > field > last answer.)
-    if (ctrl and rl.isKeyPressed(.a) and f.len > 0) { // select all
-        f.sel = 0;
-        f.cur = f.len;
-    }
-    if (ctrl and rl.isKeyPressed(.x) and ui.focus != .web_password) { // cut the selection
-        if (f.selRange()) |rg| {
-            copyToClipboard(f.buf[rg[0]..rg[1]]);
-            markCopied();
-            _ = f.delSel();
-        }
-    }
     var c = rl.getCharPressed();
     while (c > 0) : (c = rl.getCharPressed()) {
+        if (c < 32 or (c >= 127 and c < 160)) continue;
+        var b: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(std.math.cast(u21, c) orelse continue, &b) catch continue;
+        _ = typeText(f, b[0..n], .typing);
+    }
+    const listing = f == &ui.c_input and commandsOpen(); // the command list has Up, Down and Enter
+    for (struck[0..struck_n]) |k| {
+        const boxed = f.wrap_w > 0;
+        switch (k) {
+            .left => f.move(if (!shift and f.selRange() != null) f.selRange().?[0] else if (ctrl) f.wordLeft(f.cur) else f.prevCp(f.cur), shift),
+            .right => f.move(if (!shift and f.selRange() != null) f.selRange().?[1] else if (ctrl) f.wordRight(f.cur) else f.nextCp(f.cur), shift),
+            .up, .down => if (boxed and !listing) f.vertical(rowsOf(f, f.wrap_w), if (k == .up) -1 else 1, shift, fieldPx) else continue,
+            .page_up, .page_down => {
+                if (!boxed or f.rows <= f.shown) continue; // the page behind has these keys while the whole text is in view
+                const by: isize = @intCast(@max(1, f.shown -| 1));
+                f.vertical(rowsOf(f, f.wrap_w), if (k == .page_up) -by else by, shift, fieldPx);
+            },
+            .home, .end => {
+                if (boxed and !ctrl) {
+                    const rows = rowsOf(f, f.wrap_w);
+                    const row = rows[textedit.rowOf(rows, f.cur)];
+                    f.move(if (k == .home) row.a else f.rowEnd(row), shift);
+                } else f.move(if (k == .home) 0 else f.len, shift);
+            },
+            .backspace => eraseText(f, if (ctrl) f.wordLeft(f.cur) else f.prevCp(f.cur), if (ctrl) .other else .erasing),
+            .delete => if (shift) copyField(f, true) else eraseText(f, if (ctrl) f.wordRight(f.cur) else f.nextCp(f.cur), if (ctrl) .other else .erasing),
+            // The message box sends on Enter (drawChatCenter); there Shift+Enter starts a new line.
+            .enter, .kp_enter => if (severalLines(f) and (shift or f != &ui.c_input)) {
+                _ = typeText(f, "\n", .other);
+            } else continue,
+            .insert => if (shift) pasteText(store, f) else if (ctrl) copyField(f, false) else continue,
+            .a => if (ctrl) f.selectAll() else continue,
+            .v => if (ctrl) pasteText(store, f) else continue,
+            .x => if (ctrl) copyField(f, true) else continue,
+            // (Ctrl+C is owned by the one priority chain in handleKeys: selection > conversation > field > last answer.)
+            .z, .y => {
+                if (!ctrl) continue;
+                const h = undoOf(f) orelse continue;
+                _ = if (k == .y or shift) h.redo(f) else h.undo(f);
+            },
+            else => continue,
+        }
         ui.input_active = true; // keep 60fps while typing
-        if (c >= 32 and c < 127) {
-            _ = f.delSel();
-            f.insert(@intCast(c));
-        }
     }
-    // caret movement: arrows (Ctrl = word jump), Home/End; Shift extends a selection, plain movement drops it
-    const kleft = rl.isKeyPressed(.left) or rl.isKeyPressedRepeat(.left);
-    const kright = rl.isKeyPressed(.right) or rl.isKeyPressedRepeat(.right);
-    const khome = rl.isKeyPressed(.home);
-    const kend = rl.isKeyPressed(.end);
-    if (kleft or kright or khome or kend) {
-        ui.input_active = true;
-        const rg = f.selRange();
-        if (shift and f.sel == null) f.sel = f.cur;
-        if (kleft) {
-            if (!shift and rg != null) f.cur = rg.?[0] else if (ctrl) f.cur = wordJumpLeft(f) else f.cur = f.prevCp(f.cur);
-        }
-        if (kright) {
-            if (!shift and rg != null) f.cur = rg.?[1] else if (ctrl) f.cur = wordJumpRight(f) else f.cur = f.nextCp(f.cur);
-        }
-        if (khome) f.cur = 0;
-        if (kend) f.cur = f.len;
-        if (!shift) f.sel = null;
-    }
-    if ((rl.isKeyPressed(.backspace) or rl.isKeyPressedRepeat(.backspace)) and f.len > 0) {
-        ui.input_active = true;
-        if (!f.delSel()) f.delBack();
-    }
-    if ((rl.isKeyPressed(.delete) or rl.isKeyPressedRepeat(.delete)) and f.len > 0) {
-        ui.input_active = true;
-        if (!f.delSel()) f.delFwd();
-    }
-}
-
-fn wordJumpLeft(f: *const Ui.Field) usize {
-    var i = f.cur;
-    while (i > 0 and f.buf[i - 1] == ' ') i -= 1;
-    while (i > 0 and f.buf[i - 1] != ' ') i -= 1;
-    return i;
-}
-
-fn wordJumpRight(f: *const Ui.Field) usize {
-    var i = f.cur;
-    while (i < f.len and f.buf[i] != ' ') i += 1;
-    while (i < f.len and f.buf[i] == ' ') i += 1;
-    return i;
 }
 
 // -------------------------------------------------------------------------------- tab bar
@@ -2338,6 +2383,7 @@ fn drawTabbar(store: *Store) void {
 // -------------------------------------------------------------------------------- Settings > App
 
 const app_page = 6;
+const agent_page = 5;
 const web_rows = 6;
 
 fn inAppSettings() bool {
@@ -2347,6 +2393,7 @@ fn inAppSettings() bool {
 fn selectSettingsPage(page: usize) void {
     if (ui.settings_page == app_page and page != app_page) resetWebForm();
     if (page == app_page and ui.settings_page != app_page) ui.web_refresh = true;
+    if (page == agent_page and ui.settings_page != agent_page) ui.agent_enter = true;
     ui.settings_page = page;
     ui.settings_scroll = 0;
     ui.settings_drag = false;
@@ -3723,11 +3770,7 @@ fn drawMicroConsole(store: *Store, r: t.Rect, ai: bool, scroll: []const u8, busy
             ui.con_sel_on = false;
         } else if (!ai) { // the classic console paste: a multi-line clipboard flattens to one line, as in editField
             ui.focus = .con_input;
-            _ = f.delSel();
-            for (clipboardText()) |raw| {
-                const ch: u8 = if (raw == '\n' or raw == '\t') ' ' else raw;
-                if (ch >= 32 and ch != 127) f.insert(ch);
-            }
+            pasteText(store, f);
         }
     }
 
@@ -4341,7 +4384,7 @@ fn drawSignIn(store: *Store) void {
     store.unlock();
     if (local.waiting == 0) return;
     y = helpPara("The sentinel paused a program on this computer. It stays paused until you answer.", x, y + t.GAP, colw) + t.GAP;
-    _ = drawSentinelCases(store, &local, x, y, colw, .waiting, .here);
+    _ = drawSentinelCases(store, local.rows[0 .. local.n - local.settled().len], x, y, colw, .here);
 }
 
 /// The browser sign-in: one button, and what it is waiting for. Returns the y below.
@@ -4363,7 +4406,7 @@ fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 }
 
 /// The hosted model's public name, shown until the local server has answered with the table in use.
-const GENERAL_MODEL = "cyber-general-1";
+const GENERAL_MODEL = inference.GENERAL;
 
 /// Private mode: model requests go where the owner of the server points them, and the model settings of the app this
 /// grew from are drawn (inference.Mode, src/config/garrett_mode.zig).
@@ -4373,10 +4416,28 @@ fn privateMode(store: *Store) bool {
     return store.mode.private;
 }
 
+/// The model stacks as this window shows them. A change is made here at once, the way the server will make it, and shown
+/// until the server has answered for every change sent; from then on its answer is.
+var route_view: inference.Routing = .{};
+var route_sent: u32 = 0;
+var route_at: f64 = 0;
+
 fn routingSnap(store: *Store) inference.Routing {
     store.lock();
     defer store.unlock();
+    if (route_sent == store.routing_done) return store.routing;
+    if (rl.getTime() - route_at < 90) return route_view;
+    route_sent = store.routing_done; // an answer that never came: back to what the server last said
     return store.routing;
+}
+
+/// Send one change, and show `after` meanwhile.
+fn changeRouting(store: *Store, after: *const inference.Routing, what: []const u8, value: []const u8) void {
+    route_view = after.*;
+    route_sent +%= 1;
+    route_at = rl.getTime();
+    store.pushCmd(store_mod.mkCmd(.garrett_routing, what, value));
+    ui.input_active = true;
 }
 
 /// The hosted models a turn started now runs on, for a label.
@@ -4388,7 +4449,9 @@ fn hostedModels(store: *Store, buf: []u8) []const u8 {
 /// Settings > Agent, where the usage meter and the billing buttons are, read again on the way in.
 fn openUsage(store: *Store) void {
     setTab(.settings);
-    selectSettingsPage(5);
+    selectSettingsPage(agent_page);
+    ui.agent_enter = false; // the meter is on the account's side, whatever waits on the other
+    ui.agent_tab = .account;
     store.pushCmd(store_mod.mkCmd(.garrett_usage, "", ""));
 }
 
@@ -4396,33 +4459,37 @@ fn styleName(name: []const u8) [:0]const u8 {
     return if (name.len == 0) "" else t.z("{c}{s}", .{ std.ascii.toUpper(name[0]), name[1..] });
 }
 
-/// The list the name by the Send button opens in hosted mode: the ready-made styles, and the way to the roles.
+/// The list the name by the Send button opens in hosted mode: the owner's stacks, the ready-made ones, and the way to
+/// build one.
 fn flushRouteStyles(store: *Store) void {
-    const r = routingSnap(store);
+    var r = routingSnap(store);
     const row_h: f32 = 32;
-    const rows = r.n_styles + 1;
+    const named = r.count();
+    // As many as fit above the button; every one of them is in Settings, where the last row leads.
+    const fits: usize = @intFromFloat(@max(2, (ui.dd_rect.y - 20) / row_h));
+    const rows = @min(named + 1, fits);
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     const w: f32 = @max(1, @min(@max(560, ui.dd_rect.width), sw - ui.dd_rect.x - t.PAD));
     const h = row_h * @as(f32, @floatFromInt(rows)) + 8;
     const box = t.Rect{ .x = ui.dd_rect.x, .y = ui.dd_rect.y - 4 - h, .width = w, .height = h };
     t.panelBordered(box, t.bg_dark, t.blue);
     var name_w: f32 = 0;
-    for (r.styles[0..r.n_styles]) |*s| name_w = @max(name_w, @as(f32, @floatFromInt(t.measure(styleName(s.name.str()), 13))));
+    for (0..rows - 1) |i| name_w = @max(name_w, @as(f32, @floatFromInt(t.measure(stackAt(&r, i).label, 13))));
     var y = box.y + 4;
     for (0..rows) |i| {
         const row = t.Rect{ .x = box.x + 4, .y = y, .width = w - 8, .height = row_h };
         const hot = t.hovering(row);
-        const last = i == r.n_styles;
-        const current = !last and std.mem.eql(u8, r.styles[i].name.str(), r.style.str());
-        if (current) t.panel(row, t.bg_sel) else if (hot) t.panel(row, t.bg_hl);
+        const last = i + 1 == rows;
+        if (!last and stackAt(&r, i).in_use) t.panel(row, t.bg_sel) else if (hot) t.panel(row, t.bg_hl);
         const ty: i32 = @intFromFloat(y + (row_h - t.textH(13)) / 2);
         if (last) {
-            t.textClip(if (std.mem.eql(u8, r.style.str(), "custom")) "Custom: choose a model for each role in Settings" else "Choose a model for each role in Settings", @intFromFloat(row.x + 12), ty, 13, t.fg_dim, @intFromFloat(@max(1, row.width - 24)));
+            t.textClip(if (r.unnamed()) "Your own mix is in use: save it as a stack in Settings" else "Change these in Settings", @intFromFloat(row.x + 12), ty, 13, t.fg_dim, @intFromFloat(@max(1, row.width - 24)));
         } else {
+            const at = stackAt(&r, i);
             var b: [160]u8 = undefined;
-            t.text(styleName(r.styles[i].name.str()), @intFromFloat(row.x + 12), ty, 13, t.fg);
-            const what = r.styles[i].table.describe(&b);
-            t.textClip(if (r.offers(&r.styles[i].table)) what else t.z("{s} (not offered right now)", .{what}), @intFromFloat(row.x + 28 + name_w), ty + 1, 11, t.comment, @intFromFloat(@max(1, row.width - 40 - name_w)));
+            t.text(at.label, @intFromFloat(row.x + 12), ty, 13, t.fg);
+            const what = at.style.table.describe(&b);
+            t.textClip(if (r.offers(&at.style.table)) what else t.z("{s} (not offered right now)", .{what}), @intFromFloat(row.x + 28 + name_w), ty + 1, 11, t.comment, @intFromFloat(@max(1, row.width - 40 - name_w)));
         }
         if (hot) t.wantCursor(.pointing_hand);
         if (hot and rl.isMouseButtonPressed(.left)) {
@@ -4430,7 +4497,7 @@ fn flushRouteStyles(store: *Store) void {
             if (last) {
                 setTab(.settings);
                 selectSettingsPage(1);
-            } else store.pushCmd(store_mod.mkCmd(.garrett_routing, "style", r.styles[i].name.str()));
+            } else useStack(store, &r, i);
             return;
         }
         y += row_h;
@@ -4438,37 +4505,191 @@ fn flushRouteStyles(store: *Store) void {
     if (rl.isMouseButtonPressed(.left) and !t.hovering(box) and !t.hovering(ui.dd_rect)) ui.open_dd = .none;
 }
 
-fn routeKind(role: inference.Role) DdKind {
-    return switch (role) {
-        .coding => .route_coding,
-        .thinking => .route_thinking,
-        .prompting => .route_prompting,
-    };
+/// One stack as the lists show it: the ready-made ones first, then the owner's own.
+const StackAt = struct { style: *const inference.Routing.Style, label: [:0]const u8, own: bool, in_use: bool };
+
+fn stackAt(r: *const inference.Routing, i: usize) StackAt {
+    const s = r.at(i);
+    const own = i >= r.n_styles;
+    return .{ .style = s, .label = if (own) t.z("{s}", .{s.name.str()}) else styleName(s.name.str()), .own = own, .in_use = r.current() == i };
 }
 
-fn routeRole(kind: DdKind) ?inference.Role {
-    for (inference.ROLES) |role| if (routeKind(role) == kind) return role;
-    return null;
+fn useStack(store: *Store, r: *inference.Routing, i: usize) void {
+    if (r.current() == i) return;
+    var name = r.at(i).name;
+    const own = i >= r.n_styles;
+    r.use(i);
+    changeRouting(store, r, if (own) "stack" else "style", name.str());
 }
 
-/// The open list of one role in Settings > Models. A model this account is not offered is listed and says so.
-fn flushRouteModels(store: *Store, role: inference.Role) void {
-    const r = routingSnap(store);
-    var labels: [r.list.len][]const u8 = undefined;
-    var names: [r.list.len][80]u8 = undefined;
-    var current: usize = r.n_models;
-    for (r.all(), 0..) |*m, i| {
-        labels[i] = if (m.available) m.id.str() else std.fmt.bufPrint(&names[i], "{s} (not available)", .{m.id.str()}) catch m.id.str();
-        if (std.mem.eql(u8, m.id.str(), r.chosen.get(role))) current = i;
+/// Put `id` on `role`, or on every role. One of the owner's stacks is changed as it stands; a ready-made one stays what
+/// it is, and what is in use is then a mix of the owner's without a name.
+fn setModel(store: *Store, r: *inference.Routing, role: ?inference.Role, id: []const u8) void {
+    var table = r.chosen;
+    for (inference.ROLES) |each| if (role == null or role.? == each) table.set(each, id);
+    if (table.eql(&r.chosen)) return;
+    var name = r.stack;
+    r.setTable(&table);
+    var b: [256]u8 = undefined;
+    if (name.len > 0) saveStack(store, r, name.str(), name.str()) else changeRouting(store, r, "roles", std.fmt.bufPrint(&b, "{s}\n{s}\n{s}", .{ table.get(.coding), table.get(.thinking), table.get(.prompting) }) catch return);
+}
+
+/// Keep the models in use as the owner's stack `name`. `was`: the stack it replaces, or empty for a new one.
+fn saveStack(store: *Store, r: *inference.Routing, name: []const u8, was: []const u8) void {
+    if (!r.put(name, was)) return;
+    var b: [256]u8 = undefined;
+    const c = &r.chosen;
+    changeRouting(store, r, "save", std.fmt.bufPrint(&b, "{s}\n{s}\n{s}\n{s}\n{s}", .{ name, was, c.get(.coding), c.get(.thinking), c.get(.prompting) }) catch return);
+}
+
+/// A new stack starts as a copy of what is in use, under a name of its own that is ready to be typed over.
+fn newStack(store: *Store, r: *inference.Routing) void {
+    var b: [inference.Routing.STACK_NAME]u8 = undefined;
+    saveStack(store, r, r.freeName(&b), "");
+    ui.stacks = .{ .rename = true };
+}
+
+/// Settings > Models: the name of the stack in use, while it is one of the owner's.
+const StackPanel = struct {
+    named: inference.Routing.Name = .{}, // the stack whose name is in the field
+    rename: bool = false, // give the field the keyboard, with the name selected
+    deleting: bool = false,
+
+    /// The field shows the stack in use, whichever way it came to be that.
+    fn follow(self: *StackPanel, name: []const u8) void {
+        if (!std.mem.eql(u8, self.named.str(), name)) {
+            self.named.set(name);
+            self.deleting = false;
+            fieldSet(&ui.s_stack, name);
+        }
+        if (self.rename) {
+            self.rename = false;
+            ui.focus = .s_stack;
+            ui.s_stack.selectAll();
+        }
     }
-    const picked = drawList(ui.dd_rect, labels[0..r.n_models], current) orelse return;
-    ui.open_dd = .none;
-    const m = &r.all()[picked];
-    if (!m.available) {
-        store.pushNotif(m.id.str(), if (m.note.len > 0) m.note.str() else "This model is not available to your account.", 2);
-        return;
+};
+
+/// The name of the owner's stack in use, to type over, and Delete.
+fn drawStackName(store: *Store, r: *inference.Routing, x: f32, y0: f32, colw: f32) f32 {
+    const panel = &ui.stacks;
+    panel.follow(r.stack.str());
+    const f = &ui.s_stack;
+    if (f.len > inference.Routing.STACK_NAME) {
+        f.len = inference.Routing.STACK_NAME;
+        f.clampCur();
     }
-    store.pushCmd(store_mod.mkCmd(.garrett_routing, @tagName(role), m.id.str()));
+    var y = y0;
+    if (panel.deleting) {
+        y = helpPara(t.z("Delete {s}? General is used from then on.", .{r.stack.str()}), x, y, colw) + 6;
+        var row = AccountButtons{ .x = x, .y = y, .width = colw };
+        if (row.button("Delete it", "Delete", t.red)) {
+            var name = r.stack;
+            r.remove(name.str());
+            changeRouting(store, r, "remove", name.str());
+            useStack(store, r, 0);
+            panel.* = .{};
+            if (ui.focus == .s_stack) ui.focus = .none;
+        }
+        if (row.button("Keep it", "Keep", t.blue)) panel.deleting = false;
+        return row.y + t.BTN_MD + t.GAP;
+    }
+    flabel(x, y, "NAME");
+    y += t.labelH();
+    const typed = std.mem.trim(u8, f.str(), " ");
+    const changed = !std.mem.eql(u8, typed, r.stack.str());
+    const problem = if (changed) r.nameProblem(typed, r.stack.str()) else null;
+    const del = "Delete";
+    const dw = t.btnW(del, t.FIELD_H) + 12;
+    const rw: f32 = if (changed) t.btnW("Rename", t.FIELD_H) + 12 else 0;
+    const fw = @max(60, @min(280, colw - dw - 8 - (if (changed) rw + 8 else 0)));
+    textField(.{ .x = x, .y = y, .width = fw, .height = t.FIELD_H }, f, ui.focus == .s_stack, "Name", .s_stack);
+    var bx = x + fw + 8;
+    const entered = ui.focus == .s_stack and rl.isKeyPressed(.enter);
+    if (changed) {
+        const go = t.button(.{ .x = bx, .y = y, .width = rw, .height = t.FIELD_H }, "Rename", t.green, problem == null);
+        if ((go or entered) and problem == null) {
+            var was = r.stack;
+            var name: inference.Routing.Name = .{};
+            name.set(typed);
+            saveStack(store, r, name.str(), was.str());
+            panel.follow(r.stack.str());
+            ui.focus = .none;
+        }
+        bx += rw + 8;
+    } else if (entered) ui.focus = .none;
+    if (t.buttonGhost(.{ .x = bx, .y = y, .width = dw, .height = t.FIELD_H }, del, t.red, true)) panel.deleting = true;
+    y += t.FIELD_H + 6;
+    if (problem) |why| y = helpPara(why, x, y, colw);
+    return y + t.GAP;
+}
+
+/// Where the next of a row of choices goes: beside the last one, or on a new line when the row is full.
+const ChoiceRow = struct {
+    x: f32,
+    y: f32,
+    width: f32,
+    used: f32 = 0,
+
+    fn next(self: *ChoiceRow, preferred: f32) t.Rect {
+        const w = @min(self.width, preferred);
+        if (self.used > 0 and self.used + w > self.width) {
+            self.used = 0;
+            self.y += t.rowH() + 6;
+        }
+        defer self.used += w + 6;
+        return .{ .x = self.x + self.used, .y = self.y, .width = w, .height = t.rowH() };
+    }
+    fn choice(self: *ChoiceRow, label: [:0]const u8, w: f32, on: bool) bool {
+        const r = self.next(w);
+        if (!on) t.panel(r, t.bg_dark);
+        return t.tab(r, label, on);
+    }
+    fn bottom(self: *const ChoiceRow) f32 {
+        return self.y + t.rowH();
+    }
+};
+
+test "choices keep to their row's width and go on below" {
+    var row = ChoiceRow{ .x = 10, .y = 100, .width = 300 };
+    try std.testing.expectEqual(@as(f32, 10), row.next(140).x);
+    try std.testing.expectEqual(@as(f32, 156), row.next(140).x);
+    const third = row.next(140);
+    try std.testing.expect(third.x == 10 and third.y > 100);
+    try std.testing.expectEqual(@as(f32, 300), row.next(900).width);
+}
+
+/// The models in use, one line for each kind of request, every model on it a click away.
+fn drawStackModels(store: *Store, r: *inference.Routing, x: f32, y0: f32, colw: f32) f32 {
+    var y = y0;
+    var w: f32 = 0; // one width for all, so the same model stands in the same column on every line
+    for (r.all()) |*m| w = @max(w, t.tabW(t.z("{s}", .{m.id.str()})) + 8);
+    for (0..1 + inference.ROLES.len) |k| {
+        const role: ?inference.Role = if (k == 0) null else inference.ROLES[k - 1];
+        const name = if (role) |one| one.name() else "Everything";
+        const what = if (role) |one| one.does() else "One model for all three below.";
+        t.text(name, @intFromFloat(x), @intFromFloat(y), 13, t.fg);
+        const nw: f32 = @floatFromInt(t.measure(name, 13));
+        t.textClip(what, @intFromFloat(x + nw + 14), @intFromFloat(y + t.textH(13) - t.textH(11)), 11, t.comment, @intFromFloat(@max(1, colw - nw - 14)));
+        y += t.textH(13) + 8;
+        const now = if (role) |one| r.chosen.get(one) else r.chosen.same();
+        var row = ChoiceRow{ .x = x, .y = y, .width = colw };
+        for (0..r.n_models) |i| {
+            const m = r.list[i];
+            const on = std.mem.eql(u8, m.id.str(), now);
+            const spot = row.next(w);
+            if (!on) t.panel(spot, t.bg_dark);
+            const hit = t.tab(spot, t.z("{s}", .{m.id.str()}), on);
+            if (!m.available) t.hline(@intFromFloat(spot.x + 12), @intFromFloat(spot.y + spot.height / 2), @intFromFloat(@max(1, spot.width - 24)), t.comment);
+            if (hit and !on) {
+                if (m.available) setModel(store, r, role, m.id.str()) else store.pushNotif(m.id.str(), if (m.note.len > 0) m.note.str() else "This model is not available to your account.", 2);
+            }
+        }
+        y = row.bottom() + 6;
+        if (now.len > 0 and role != null and !r.offered(now)) y = helpPara(t.z("{s} is not offered right now. Until it is, this runs on {s}.", .{ now, GENERAL_MODEL }), x, y, colw) + 4;
+        y += t.GAP;
+    }
+    return y;
 }
 
 /// The MODEL field of the swarm and task forms in hosted mode: what they run on. The table is the account's, not the
@@ -4485,7 +4706,7 @@ fn hostedModelField(store: *Store, x: f32, y0: f32, w: f32) f32 {
     t.text("Change", @intFromFloat(x + w - 12 - change_w), @intFromFloat(y0 + (fh - t.textH(12)) / 2), 12, if (hot) t.blue else t.fg_dim);
     if (hot) {
         t.wantCursor(.pointing_hand);
-        t.tip(r, "Swarms and tasks use your model routing. Click to change it in Settings > Models.");
+        t.tip(r, "Swarms and tasks use your model stack. Click to change it in Settings > Models.");
         if (rl.isMouseButtonPressed(.left)) {
             setTab(.settings);
             selectSettingsPage(1);
@@ -4494,91 +4715,60 @@ fn hostedModelField(store: *Store, x: f32, y0: f32, w: f32) f32 {
     return y0 + fh;
 }
 
-/// Settings > Models in hosted mode: which Agent Garrett model answers for each role of a turn.
+/// Settings > Models in hosted mode: the model stacks on one screen. The stacks are a row of choices, and under them
+/// stands what the one in use runs on. Every click counts at once; there is nothing to open first or to confirm after.
 fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
-    const r = routingSnap(store);
-    var b: [160]u8 = undefined;
-    var y = settingSection(x, y0, colw, "MODEL ROUTING");
-    y = helpPara("One message makes several model requests. Choose which Agent Garrett model answers each kind. Chats, tasks and swarms on this computer use your choice from the next message on.", x, y, colw) + t.GAP;
+    var r = routingSnap(store);
+    var y = settingSection(x, y0, colw, "MODEL STACKS");
+    y = helpPara("A stack says which model does what in your chats, tasks and swarms. Pick one, or click a model to change it. Every click is saved and counts from your next message.", x, y, colw) + t.GAP;
     if (!r.read) {
         y = helpPara("Reading your models from the local server...", x, y, colw) + t.GAP;
     } else {
-        var sx = x;
-        // a table edited by role is no style: its own tab shows that, after the styles, only while it is in use
-        const custom = std.mem.eql(u8, r.style.str(), "custom");
-        for (0..r.n_styles + @intFromBool(custom)) |i| {
-            const name = if (i < r.n_styles) r.styles[i].name.str() else r.style.str();
-            const label = styleName(name);
-            const w = t.tabW(label) + 12;
-            if (sx > x and sx + w > x + colw) {
-                sx = x;
-                y += t.rowH() + 6;
-            }
-            if (t.tab(.{ .x = sx, .y = y, .width = w, .height = t.rowH() }, label, std.mem.eql(u8, name, r.style.str())) and i < r.n_styles)
-                store.pushCmd(store_mod.mkCmd(.garrett_routing, "style", name));
-            sx += w + 6;
+        var row = ChoiceRow{ .x = x, .y = y, .width = colw };
+        for (0..r.count()) |i| {
+            const at = stackAt(&r, i);
+            if (row.choice(at.label, t.tabW(at.label) + 12, at.in_use)) useStack(store, &r, i);
         }
-        y += t.rowH() + t.GAP;
-        y = helpPara(t.z("{s}: {s}.", .{ styleName(r.style.str()), r.chosen.describe(&b) }), x, y, colw) + t.GAP;
-
-        const beside = colw >= 560;
-        const fw: f32 = if (beside) 300 else colw;
-        for (inference.ROLES) |role| {
-            const want = r.chosen.get(role);
-            const now = r.in_use.get(role);
-            selector(.{ .x = x, .y = y, .width = fw, .height = 48 }, role.title(), want, routeKind(role));
-            const tx = if (beside) x + fw + 14 else x;
-            const tw = if (beside) colw - fw - 14 else colw;
-            var ty = if (beside) y + 8 else y + 52;
-            ty = helpPara(role.does(), tx, ty, tw);
-            if (r.known and !std.mem.eql(u8, want, now)) {
-                t.textClip(t.z("Not offered right now, so this runs on {s}.", .{now}), @intFromFloat(tx), @intFromFloat(ty), 11, t.orange, @intFromFloat(@max(1, tw)));
-                ty += 16;
-            }
-            y = @max(y + 58, ty + 8);
+        const own = r.unnamed();
+        const full = r.n_stacks == inference.Routing.STACKS;
+        if (own) _ = row.choice("Your own mix", t.tabW("Your own mix") + 12, true);
+        // It stands in the row, not below it: the first click on a model makes a mix, and the models must not move then.
+        if (!full or own) {
+            const new: [:0]const u8 = if (own) "Save as a stack" else "+ New stack";
+            if (t.buttonGhost(row.next(t.btnW(new, t.rowH()) + 8), new, t.blue, !full)) newStack(store, &r);
         }
-        if (!r.known) y = helpPara(t.z("Agent Garrett could not be asked which models your account can use. Until it answers, every role runs on {s}.", .{GENERAL_MODEL}), x, y, colw) + t.GAP;
-
-        flabel(x, y + 4, "AGENT GARRETT MODELS");
-        y += 24;
-        var id_w: f32 = 0;
-        for (r.all()) |*m| id_w = @max(id_w, @as(f32, @floatFromInt(t.measure(t.zs(m.id.str()), 13))));
+        y = row.bottom() + t.GAP * 2;
+        if (own and full) y = helpPara("You have as many stacks as there can be. Delete one to save this.", x, y, colw) + t.GAP;
+        if (r.stack.len > 0) y = drawStackName(store, &r, x, y, colw);
+        y = drawStackModels(store, &r, x, y, colw);
+        if (!r.known) y = helpPara(t.z("Agent Garrett could not be asked which models your account can use. Until it answers, everything runs on {s}.", .{GENERAL_MODEL}), x, y, colw) + t.GAP;
         for (r.all()) |*m| {
-            t.text(t.zs(m.id.str()), @intFromFloat(x), @intFromFloat(y), 13, if (m.available) t.fg else t.comment);
-            const what = t.z("{s}{s}{s}", .{ if (m.available) "Available" else "Not available", if (m.note.len > 0) ". " else "", m.note.str() });
-            t.textClip(what, @intFromFloat(x + id_w + 20), @intFromFloat(y + 1), 11, t.comment, @intFromFloat(@max(1, colw - id_w - 20)));
-            y += t.textH(13) + 8;
+            if (m.available and m.note.len == 0) continue;
+            y = helpPara(t.z("{s}: {s}{s}", .{ m.id.str(), if (m.available) "" else "not available. ", m.note.str() }), x, y, colw) + 4;
         }
-        y += 4;
-        const see = t.z("Usage and billing", .{});
+        const see = "Usage and billing";
         if (t.button(.{ .x = x, .y = y, .width = t.btnW(see, t.BTN_MD) + 20, .height = t.BTN_MD }, see, t.blue, true)) openUsage(store);
         y += t.BTN_MD + t.GAP * 2;
     }
     y = settingSection(x, y, colw, "WHAT LEAVES THIS COMPUTER");
     y = helpPara("Desktop chats, tasks and swarms use your hosted account. Prompts, saved facts and tool results can reach the model. This profile saves chat history.", x, y, colw) + 6;
     y = helpPara("For local text only, run garrett private in a terminal with a trusted local model. For one hosted question without chat history, run garrett temporary.", x, y, colw) + 6;
-    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), turn on private mode in Settings > General or start it with garrett --private. It stays in private mode until you switch back.", x, y, colw) + 6;
+    y = helpPara("To run the whole app on your own models (a model server on this computer, a provider key or your Cloudflare login), use the Local mode button below or start it with garrett --local. It stays in local mode until you switch back.", x, y, colw) + 6;
     return y + t.GAP;
 }
 
-/// Settings > Models in private mode, above the provider settings: the way back, and what was found to run on.
+/// Settings > Models in private mode (shown as local mode), above the provider settings: what it means, and what was found to run on.
 fn drawPrivateMode(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     store.lock();
-    const m = store.mode;
     const found = store.sources;
     const busy = store.sources_busy;
     const cf_on = store.cf_oauth_connected;
     const set = store.settings;
     store.unlock();
-    var y = settingSection(x, y0, colw, "PRIVATE MODE IS ON");
+    var y = settingSection(x, y0, colw, "LOCAL MODE IS ON");
     y = helpPara("Chats and swarms send their model requests to the model you choose below, not to Agent Garrett. A task uses the model it was saved with. Signing in, your usage and account details, and the tools of a signed-in account still reach Agent Garrett.", x, y, colw) + 6;
-    y = helpPara("Chats made in private mode show only in private mode. What the app remembers is shared by both modes, and so is any chat of your account that you continue here. Your tasks are shared too: after you switch back, they run on Agent Garrett.", x, y, colw) + t.GAP;
-    if (m.can_change) {
-        const back = t.z("Switch back to Agent Garrett", .{});
-        if (t.button(.{ .x = x, .y = y, .width = t.btnW(back, t.BTN_LG) + 20, .height = t.BTN_LG }, back, t.green, true)) store.pushCmd(store_mod.mkCmd(.garrett_mode, "hosted", ""));
-        y += t.BTN_LG + 8;
-        y = helpPara("Runs everything on your Agent Garrett account again. If you are signed out, the app asks you to sign in on this computer.", x, y, colw) + t.GAP * 2;
-    } else y = helpPara("Only the owner of this server, at its own computer, can switch the mode.", x, y, colw) + t.GAP * 2;
+    y = helpPara("Chats made in local mode show only in local mode. What the app remembers is shared by both modes, and so is any chat of your account that you continue here. Your tasks are shared too: after you switch back, they run on Agent Garrett.", x, y, colw) + t.GAP;
+    y += t.GAP;
 
     y = settingSection(x, y, colw, "MODELS FOUND HERE");
     const again: [:0]const u8 = if (busy) "Looking..." else "Look again";
@@ -4907,6 +5097,11 @@ fn drawUsageHistory(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 }
 
 /// Switching between the two sets of controls never starts, stops or installs an agent.
+const AgentTab = enum { account, sentinel, cases };
+/// Whose cases: the sentinel this app runs here, or the computers where Sentinel is installed for the account.
+const CaseList = enum { here, account };
+const CASES_PAGE = 8;
+
 const SentinelPanel = struct {
     const Mode = enum { manual, service };
     mode: Mode = .service,
@@ -4914,6 +5109,8 @@ const SentinelPanel = struct {
     consent: bool = false,
     gen: u32 = 0,
     seen_at: f64 = 0,
+    page: [2]usize = .{ 0, 0 }, // of each list of cases (CaseList)
+    clearing: ?CaseList = null, // the list whose Clear was pressed and not yet confirmed
 
     fn select(self: *SentinelPanel, mode: Mode) void {
         if (self.mode != mode) self.consent = false;
@@ -5036,22 +5233,15 @@ fn drawSentinelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     if (t.buttonEx(modes.next(t.btnW(paid, t.BTN_MD)), paid, t.blue, available, if (active == .service) .solid else .tonal))
         panel.select(.service);
     var y = modes.y + t.BTN_MD + t.GAP;
-    const more = for (snap.cases.rows[0..snap.cases.n]) |*r| {
-        if (!r.waiting) break true;
-    } else false;
-    if (more) {
-        y = helpPara("Caught on the computers where Sentinel is installed for your account:", x, y, colw) + 4;
-        y = drawSentinelCases(store, &snap.cases, x, y, colw, .rest, .account);
-    }
     if (panel.mode == .service) {
-        if (snap.local.running) y = helpPara("Manual protection is running on this computer. Open Manual to review cases or turn it off.", x, y, colw) + t.GAP;
+        if (snap.local.running) y = helpPara("Manual protection is running on this computer. Open Manual to change it or turn it off.", x, y, colw) + t.GAP;
         return drawSentinelService(store, &snap, x, y, colw);
     }
 
     // Show the recommendation even while the local agent is loading or missing.
     const usage = "Each AI review in Manual mode uses your hosted allowance or credits. ";
     const advice = if (privateMode(store))
-        "Private mode is on, so the hosted AI does not review cases in Manual mode. A paused program stays paused until you answer its case."
+        "Local mode is on, so the hosted AI does not review cases in Manual mode. A paused program stays paused until you answer its case."
     else if (available)
         usage ++ "We recommend using Sentinel AI for the reviews included in your plan."
     else if (!snap.service.known)
@@ -5188,23 +5378,68 @@ fn drawManualSentinel(store: *Store, s: *const garrett_setup.LocalSentinel, x: f
             ui.sentinel.consent = false;
         }
     }
-    y += t.BTN_MD + t.GAP * 2;
-
-    flabel(x, y, "CASES");
-    y += 20;
-    if (s.n == 0) return helpPara("No cases yet.", x, y, colw) + t.GAP * 2;
-    return drawSentinelCases(store, s, x, y, colw, .rest, .here);
+    return y + t.BTN_MD + t.GAP * 2;
 }
 
-/// One sentinel's cases: the ones that wait for the owner with their buttons, or the rest. `here` is the sentinel this
-/// app runs, `account` the computers where Sentinel is installed for the account.
-fn drawSentinelCases(store: *Store, s: *const garrett_setup.LocalSentinel, x: f32, y0: f32, colw: f32, which: enum { waiting, rest }, whose: enum { here, account }) f32 {
+/// The cases that need nothing from the owner, a page at a time, newest first. Clear empties the list, not the
+/// sentinel's record, so it asks once and what it cleared can be shown again. A program that waits is never here.
+fn drawCaseList(store: *Store, s: *const garrett_setup.LocalSentinel, title: [:0]const u8, x: f32, y0: f32, colw: f32, whose: CaseList) f32 {
+    const panel = &ui.sentinel;
+    const list = s.settled();
+    const n = @max(list.len, s.total -| s.waiting);
+    flabel(x, y0, if (n > 0) t.z("{s} ({d})", .{ title, n }) else title);
+    const asking = panel.clearing == whose and n > 0;
+    const clear = "Clear";
+    const cw = t.btnW(clear, 26);
+    if (n > 0 and t.button(.{ .x = x + colw - cw, .y = y0 - 7, .width = cw, .height = 26 }, clear, t.blue, !asking)) panel.clearing = whose;
+    var y = y0 + 26;
+    if (asking) {
+        y = helpPara("This empties the list. The sentinel keeps its own record, and you can show the cases again.", x, y, colw) + 4;
+        const yes = if (n == 1) t.z("Clear 1 case", .{}) else t.z("Clear {d} cases", .{n});
+        var actions = AccountButtons{ .x = x, .y = y, .width = colw };
+        if (actions.button(yes, "Clear", t.red)) {
+            var tb: [24]u8 = undefined;
+            store.pushCmd(store_mod.mkCmd(.sentinel_clear, @tagName(whose), std.fmt.bufPrint(&tb, "{d}", .{s.newest()}) catch ""));
+            panel.clearing = null;
+            panel.page[@intFromEnum(whose)] = 0;
+        }
+        if (actions.button("Keep them", "Keep", t.blue)) panel.clearing = null;
+        y = actions.y + t.BTN_MD + t.GAP;
+    }
+    if (n == 0) y = helpPara(if (s.cleared > 0) "No new cases since you cleared the list." else "No cases yet.", x, y, colw) + 4;
+
+    const page = garrett_setup.Page.of(list.len, CASES_PAGE, panel.page[@intFromEnum(whose)]);
+    y = drawSentinelCases(store, list[page.from..page.to], x, y, colw, whose);
+    if (page.pages > 1) {
+        const prev = "Previous";
+        const next = "Next";
+        const pw = t.btnW(prev, 28);
+        const nw = t.btnW(next, 28);
+        const at = t.z("Page {d} of {d}", .{ page.at + 1, page.pages });
+        const aw: f32 = @floatFromInt(t.measure(at, 12));
+        var go = page.at;
+        if (t.button(.{ .x = x, .y = y, .width = pw, .height = 28 }, prev, t.blue, page.at > 0)) go -= 1;
+        t.text(at, @intFromFloat(x + pw + 14), @intFromFloat(y + (28 - t.textH(12)) / 2), 12, t.fg_dim);
+        if (t.button(.{ .x = x + pw + 14 + aw + 14, .y = y, .width = nw, .height = 28 }, next, t.blue, page.at + 1 < page.pages)) go += 1;
+        panel.page[@intFromEnum(whose)] = go;
+        y += 28 + t.GAP;
+        if (page.at + 1 == page.pages and n > list.len) y = helpPara(t.z("These are the newest {d} of {d}.", .{ list.len, n }), x, y, colw) + 4;
+    } else panel.page[@intFromEnum(whose)] = 0;
+    if (s.cleared > 0) {
+        const back = if (s.cleared == 1) t.z("Show 1 cleared case", .{}) else t.z("Show {d} cleared cases", .{s.cleared});
+        if (t.buttonGhost(.{ .x = x, .y = y, .width = @min(colw, t.btnW(back, 28)), .height = 28 }, back, t.blue, true)) store.pushCmd(store_mod.mkCmd(.sentinel_clear, @tagName(whose), "show"));
+        y += 28 + t.GAP;
+    }
+    return y + t.GAP;
+}
+
+/// Case cards: what was caught and what became of it, and for one that waits for the owner, its buttons.
+fn drawSentinelCases(store: *Store, rows: []const garrett_setup.LocalSentinel.Row, x: f32, y0: f32, colw: f32, whose: CaseList) f32 {
     var y = y0;
     var pressed: ?usize = null;
     var answer: []const u8 = "";
-    for (s.rows[0..s.n], 0..) |*r, i| {
+    for (rows, 0..) |*r, i| {
         const waiting = r.waiting;
-        if (waiting != (which == .waiting)) continue;
         const state = r.state();
         const has_summary = r.summary.len > 0;
         const h: f32 = 50 + @as(f32, if (has_summary) 18 else 0) + @as(f32, if (waiting) 32 else 0);
@@ -5241,15 +5476,14 @@ fn drawSentinelCases(store: *Store, s: *const garrett_setup.LocalSentinel, x: f3
         }
         y += h + 8;
     }
-    if (pressed) |i| store.pushCmd(store_mod.mkCmd(if (whose == .account) .sentinel_cases_decide else .sentinel_local_decide, s.rows[i].key.str(), answer));
+    if (pressed) |i| store.pushCmd(store_mod.mkCmd(if (whose == .account) .sentinel_cases_decide else .sentinel_local_decide, rows[i].key.str(), answer));
     return y + t.GAP;
 }
 
 fn drawGarrettSignedIn(store: *Store, g: *const GarrettSnap, x: f32, y0: f32, colw: f32) f32 {
     var y = y0;
-    if (g.private) y = helpPara("Private mode is on: your own models do not use this plan or its credits.", x, y, colw) + t.GAP;
+    if (g.private) y = helpPara("Local mode is on: your own models do not use this plan or its credits.", x, y, colw) + t.GAP;
     y = drawAccountRows(store, x, y, colw);
-    y = drawSentinelRows(store, x, y, colw);
     store.lock();
     const import_on = store.garrett_web_sync;
     store.unlock();
@@ -5272,14 +5506,63 @@ fn drawSentinelWaiting(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     if (snap.local.waiting + snap.cases.waiting == 0) return y0;
     flabel(x, y0, "WAITING FOR YOU");
     var y = helpPara("The sentinel paused these programs. They stay paused until you answer.", x, y0 + 22, colw) + 4;
-    if (snap.local.waiting > 0) y = drawSentinelCases(store, &snap.local, x, y, colw, .waiting, .here);
-    if (snap.cases.waiting > 0) y = drawSentinelCases(store, &snap.cases, x, y, colw, .waiting, .account);
+    y = drawSentinelCases(store, snap.local.rows[0 .. snap.local.n - snap.local.settled().len], x, y, colw, .here);
+    y = drawSentinelCases(store, snap.cases.rows[0 .. snap.cases.n - snap.cases.settled().len], x, y, colw, .account);
     return y;
+}
+
+/// Settings > Agent: the account, the sentinel's settings, and what it caught, each on its own sub-tab. The page opens on
+/// the cases while a program waits for the owner, and otherwise where it was left.
+fn drawAgentPage(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    const waiting = sentinelWaiting(store);
+    if (ui.agent_enter) {
+        ui.agent_enter = false;
+        if (waiting > 0) ui.agent_tab = .cases;
+    }
+    const labels = [_][:0]const u8{ "Account", "Sentinel", waitingLabel("Cases", waiting) };
+    var sx = x;
+    for (labels, std.enums.values(AgentTab)) |label, tab| {
+        const w = t.tabW(label) + 12;
+        if (t.tab(.{ .x = sx, .y = y0, .width = w, .height = t.rowH() }, label, ui.agent_tab == tab) and ui.agent_tab != tab) {
+            ui.agent_tab = tab;
+            ui.settings_scroll = 0;
+            ui.sentinel.clearing = null;
+        }
+        sx += w + 6;
+    }
+    const y = y0 + t.rowH() + t.GAP;
+    return switch (ui.agent_tab) {
+        .account => drawGarrettRows(store, x, y, colw),
+        .sentinel => drawSentinelTab(store, x, y, colw),
+        .cases => drawCasesTab(store, x, y, colw),
+    };
+}
+
+/// What the sentinels caught: first the programs that wait for an answer, then the rest, by where they were caught.
+fn drawCasesTab(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    const snap = sentinelSnap(store);
+    const y = drawSentinelWaiting(store, x, y0 + 14, colw);
+    if (!snap.local.read) return helpPara("Reading the sentinel on this computer...", x, y, colw) + t.GAP;
+    const installed = snap.cases.settled().len > 0 or snap.cases.cleared > 0;
+    const below = drawCaseList(store, &snap.local, if (installed) "ON THIS COMPUTER" else "CASES", x, y, colw, .here);
+    return if (installed) drawCaseList(store, &snap.cases, "WHERE SENTINEL IS INSTALLED", x, below, colw, .account) else below;
+}
+
+fn drawSentinelTab(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    const g = GarrettSnap.read(store);
+    var y = y0 + 14;
+    if (g.deployed and g.managed) return drawSentinelRows(store, x, y, colw);
+    // Nobody is signed in (local mode): the sentinel this app runs needs no account.
+    const snap = sentinelSnap(store);
+    ui.sentinel.select(.manual);
+    flabel(x, y, "SENTINEL");
+    y = helpPara("Sentinel AI comes with an Agent Garrett plan: sign in under Account. Manual protection on this computer works without one.", x, y + 22, colw) + t.GAP;
+    return drawManualSentinel(store, &snap.local, x, y, colw);
 }
 
 fn drawGarrettRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     const g = GarrettSnap.read(store);
-    var y = drawSentinelWaiting(store, x, y0 + 14, colw);
+    var y = y0 + 14;
     flabel(x, y, "AGENT GARRETT ACCOUNT");
     y += 22;
     t.text(t.z("{s}", .{if (g.busy) "Checking connection..." else if (g.deployed and g.managed) "Signed in to your Agent Garrett account" else if (g.deployed) "Existing connection retained" else "Sign in to your Agent Garrett account"}), @intFromFloat(x), @intFromFloat(y), 14, if (g.deployed) t.green else t.fg);
@@ -5870,6 +6153,37 @@ fn renderConsole(view: t.Rect, card_top: f32, text_: []const u8, fsz: i32, draw:
 /// (backdrop + copy chip), GFM tables (aligned columns), headings, horizontal rules, bullets, and inline
 /// **bold** / `code` / <br> handled. ONE function measures AND draws (draw flag) so scroll math and pixels
 /// can never disagree. Returns the y after the message.
+fn isBlankLine(line: []const u8) bool {
+    return std.mem.trim(u8, line, " \r\t\n").len == 0;
+}
+
+/// The lines of a message that are drawn: from its first line with something on it to its last. The blank ones around
+/// them (left where a tool call was cut out of the reply, or written by the model) are no part of what it says, and drawn
+/// they pushed the next row down the screen.
+fn bodyLines(text: []const u8, buf: [][]const u8) []const []const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        if (n == buf.len) break;
+        if (n == 0 and isBlankLine(l)) continue;
+        buf[n] = l;
+        n += 1;
+    }
+    while (n > 0 and isBlankLine(buf[n - 1])) n -= 1;
+    return buf[0..n];
+}
+
+test "blank lines around a message are not drawn; the ones inside it are kept" {
+    var buf: [8][]const u8 = undefined;
+    const got = bodyLines("\n  \r\nfirst\n\nsecond\n\n \n", &buf);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("first", got[0]);
+    try std.testing.expect(isBlankLine(got[1]));
+    try std.testing.expectEqualStrings("second", got[2]);
+    try std.testing.expectEqual(@as(usize, 0), bodyLines("\n\n \t\n", &buf).len);
+    try std.testing.expectEqual(@as(usize, 8), bodyLines("a\nb\nc\nd\ne\nf\ng\nh\ni\nj", &buf).len); // no more than fit
+}
+
 fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u8, fsz: i32, draw: bool, cursor: bool, img: []const u8) f32 {
     var yy = y0;
     // A `/goal ...` message is a GOAL row: the label says "goal", its flags sit beside the label, and the body is
@@ -5882,6 +6196,8 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
     // is suppressed for it — but the MSG_HEAD_H row is still reserved so the on-hover whole-message copy chip
     // (drawn by the caller at y0) sits clear of the card's status pill.
     const is_console = role == .cast_note and isConsoleMsg(text_);
+    // A reply that was only tool calls has nothing to say here once they are drawn as their own rows: no row at all.
+    if (role == .veil and !cursor and img.len == 0 and isBlankLine(text_)) return y0;
     if (draw and !is_console and inView(view, yy, MSG_HEAD_H)) {
         // The name stands alone, with no mark beside it. The LIVE reply (cursor=true only on the streaming
         // message) carries the thought dots after the name, paced by real stream activity (see thinkEnergy).
@@ -5924,16 +6240,9 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
     const dim = role == .cast_note or role == .thought;
 
     // split into a line array so multi-line constructs (tables, code) can be grouped with lookahead
-    var lines: [MSG_MAX_LINES][]const u8 = undefined;
-    var n: usize = 0;
-    {
-        var it = std.mem.splitScalar(u8, text_, '\n');
-        while (it.next()) |l| {
-            if (n >= MSG_MAX_LINES) break;
-            lines[n] = l;
-            n += 1;
-        }
-    }
+    var line_buf: [MSG_MAX_LINES][]const u8 = undefined;
+    const lines = bodyLines(text_, &line_buf);
+    const n = lines.len;
 
     var i: usize = 0;
     while (i < n) : (i += 1) {
@@ -6046,7 +6355,8 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
             continue;
         }
         if (tl.len == 0) {
-            yy += MSG_LINE_H; // blank line = paragraph spacing
+            // A paragraph break, however many blank lines the model wrote: a run of them left a hole in the chat.
+            if (!isBlankLine(lines[i - 1])) yy += @round(MSG_LINE_H * 0.6);
             continue;
         }
         // bullet / task / ordered-list / prose — all through the span grammar, with NESTED indent levels,
@@ -7493,7 +7803,9 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const input_extra_max = @max(0, r.height * 0.5 - input_min);
     ui.input_extra = std.math.clamp(ui.input_extra, 0, input_extra_max);
     const chip_row_h: f32 = if (ui.c_attach.tex != null) 56 else 0;
-    const input_h: f32 = input_min + ui.input_extra + chip_row_h;
+    // The box grows with the draft, up to eight rows; dragged taller, it stays as it was put.
+    const grown = areaRowH() * @as(f32, @floatFromInt(std.math.clamp(ui.c_input.rows, 2, 8) - 2));
+    const input_h: f32 = input_min + @max(ui.input_extra, @min(grown, input_extra_max)) + chip_row_h;
     const status_h: f32 = 22;
     const role_h: f32 = @max(26, t.textH(12) + 10);
     const title_h = t.textH(14) + 15;
@@ -7587,7 +7899,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         // re-measure the live preview only when it actually grew (it only ever grows within a step)
         const stream_fp = std.hash.Wyhash.hash(0, stream);
         if (stream.len != ui.stream_h_len or layout_changed or stream_fp != ui.stream_h_fp) {
-            ui.stream_h = renderMsg(view, 0, .veil, stream, fsz, false, false, "");
+            ui.stream_h = renderMsg(view, 0, .veil, stream, fsz, false, true, ""); // measured as it is drawn: live
             ui.stream_h_len = stream.len;
             ui.stream_h_fp = stream_fp;
         }
@@ -7613,11 +7925,12 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     if (ui.open_dd == .none) {
         const page_h = @max(MSG_LINE_H * 3, view.height - MSG_LINE_H * 2);
         const caret = ui.focus == .c_input or ui.focus == .c_rename;
-        if (rl.isKeyPressed(.page_up)) {
+        const boxed = ui.focus == .c_input and ui.c_input.rows > ui.c_input.shown; // the draft is longer than its box: its keys
+        if (!boxed and rl.isKeyPressed(.page_up)) {
             ui.chat_scroll -= page_h;
             ui.chat_follow = false;
         }
-        if (rl.isKeyPressed(.page_down)) {
+        if (!boxed and rl.isKeyPressed(.page_down)) {
             ui.chat_scroll += page_h;
             paged_down = true;
         }
@@ -7928,7 +8241,6 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     t.panelBordered(composer, t.bg, if (input_focused) t.blue else t.border);
     const controls_h: f32 = 40;
     const cf = t.Rect{ .x = composer.x + 4, .y = sy, .width = composer.width - 8, .height = input_h - controls_h };
-    const input_rows: usize = @intFromFloat(@max(2, @divTrunc(cf.height - chip_row_h - 12, 18)));
     var model_pickable = false;
     const server_steerable = blk: {
         store.lock();
@@ -7939,7 +8251,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     };
     const running = busy or loop_on or server_steerable;
     const placeholder: [:0]const u8 = if (server_steerable) "Steer the running turn..." else "Message Agent Garrett...";
-    textArea(cf, &ui.c_input, input_focused, placeholder, .c_input, input_rows, chip_row_h);
+    textArea(cf, &ui.c_input, input_focused, placeholder, .c_input, chip_row_h);
     // ATTACHMENT CHIP: the pending image's thumbnail sits at the composer's top-left (above the first text line),
     // with a ✕ to drop it. drawTexturePro is legal here — drawChatCenter runs on the main/GL thread.
     if (ui.c_attach.tex) |atex| {
@@ -7961,14 +8273,8 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         const xr = t.Rect{ .x = cx + chip_w + 5, .y = cy, .width = xs, .height = xs };
         if (t.buttonSolid(xr, t.z("x", .{}), t.red, true)) ui.c_attach.clear();
     }
-    // Shift+Enter inserts a literal newline in EVERY turn state (drafting a multi-paragraph or blank-line
-    // message / steer) — every send/post key below gates on !shift, so this never doubles with a send.
-    if (!staged_starter and ui.focus == .c_input and (rl.isKeyPressed(.enter) or rl.isKeyPressed(.kp_enter)) and
-        (rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift)))
-    {
-        _ = ui.c_input.delSel();
-        ui.c_input.insert('\n');
-    }
+    // Shift+Enter starts a new line in EVERY turn state (drafting a multi-paragraph message or steer): editField types it,
+    // and every send/post key below gates on !shift, so it never doubles with a send.
     const button_h: f32 = 32;
     const send_w = @min(composer.width * 0.41, @max(t.btnW("Send", button_h), t.btnW("Stop", button_h)));
     const sendb = t.Rect{ .x = composer.x + composer.width - send_w - 7, .y = sy + input_h - button_h - 6, .width = send_w, .height = button_h };
@@ -9046,7 +9352,6 @@ fn flushDropdown(store: *Store) void {
         .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model => return, // owned by flushChatDropdown (Settings tab)
         .sched_model => return, // owned by flushSchedDropdown (Tasks tab) — never rendered from the deploy form
         .chat_role => return, // owned by flushChatRoleDropdown (Chat tab composer)
-        .route_coding, .route_thinking, .route_prompting => return, // owned by flushChatDropdown (Settings tab)
         else => {},
     }
     // Build the option labels + current index for the open kind. The provider and model loops below write
@@ -9112,7 +9417,7 @@ fn flushDropdown(store: *Store) void {
             }
             current = ui.d_mode;
         },
-        .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role, .route_coding, .route_thinking, .route_prompting => return,
+        .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role => return,
     }
     const chosen = drawList(ui.dd_rect, labels[0..count], current);
     if (chosen) |ci| {
@@ -9133,7 +9438,7 @@ fn flushDropdown(store: *Store) void {
             .minutes => ui.d_minutes = ci,
             .stack => ui.d_stack = ci,
             .mode => ui.d_mode = ci,
-            .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role, .route_coding, .route_thinking, .route_prompting => {},
+            .none, .chat_provider, .chat_byok, .chat_model, .think_provider, .think_byok, .think_model, .prompt_provider, .prompt_byok, .prompt_model, .sched_model, .chat_role => {},
         }
         ui.open_dd = .none;
     }
@@ -11031,11 +11336,11 @@ fn drawSchedBuild(store: *Store, r: t.Rect) void {
     y += fh + gap;
 
     flabel(x, y, "PROMPT (the message Agent Garrett receives on every run)");
-    textArea(.{ .x = x, .y = y + t.labelH(), .width = colw, .height = area_h }, &ui.sc_prompt, ui.focus == .sc_prompt, "e.g. check the overnight build logs and summarize any failures", .sc_prompt, 4, 0);
+    textArea(.{ .x = x, .y = y + t.labelH(), .width = colw, .height = area_h }, &ui.sc_prompt, ui.focus == .sc_prompt, "e.g. check the overnight build logs and summarize any failures", .sc_prompt, 0);
     y += 14 + area_h + gap;
 
     flabel(x, y, "KEY DETAILS / DATA (context every run should carry)");
-    textArea(.{ .x = x, .y = y + t.labelH(), .width = colw, .height = area_h }, &ui.sc_details, ui.focus == .sc_details, "paths, hosts, formats, constraints - anything the run needs to know", .sc_details, 4, 0);
+    textArea(.{ .x = x, .y = y + t.labelH(), .width = colw, .height = area_h }, &ui.sc_details, ui.focus == .sc_details, "paths, hosts, formats, constraints - anything the run needs to know", .sc_details, 0);
     y += 14 + area_h + gap;
 
     // schedule kind: click-to-cycle (three options — a floating dropdown would be overkill), with the
@@ -11291,13 +11596,9 @@ fn helpPara(s: []const u8, x: f32, y_in: f32, maxw: f32) f32 {
 /// over all chip labels), so the chips are flush left and every description starts at the same x — the per-label
 /// widths this replaces are why the page read as "all over the place". Returns true on click; the caller flips.
 fn settingRow(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, desc: [:0]const u8) bool {
-    return settingRowEx(x, y, w, label, on, true, desc);
-}
-
-fn settingRowEx(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, enabled: bool, desc: [:0]const u8) bool {
     const top = y.*;
     const stacked = ui.settings_colw - w < 240;
-    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, enabled);
+    const hit = t.button(.{ .x = x, .y = top, .width = @min(w, ui.settings_colw), .height = 34 }, label, if (on) t.blue else t.fg_dim, true);
     const dx = if (stacked) x else x + w + 18;
     const dy = if (stacked) top + 42 else top + 6;
     const bottom = helpPara(desc, dx, dy, ui.settings_colw - (dx - x));
@@ -11305,23 +11606,95 @@ fn settingRowEx(x: f32, y: *f32, w: f32, label: [:0]const u8, on: bool, enabled:
     return hit;
 }
 
-/// What the General page says beside the private mode switch.
-fn privateModeHelp(m: inference.Mode) [:0]const u8 {
-    if (!m.known) return "Not available: the local server has not answered yet, or is too old for private mode.";
+/// Why the mode cannot be switched here, or null when it can.
+fn modeLocked(m: inference.Mode) ?[:0]const u8 {
+    if (!m.known) return "Not available: the local server has not answered yet, or is too old for local mode.";
     if (!m.can_change) return "Only the owner of this server, at its own computer, can switch the mode.";
-    return if (m.private)
-        "ON: chats and swarms run on the model you pick in Models, not on Agent Garrett. click to switch back."
-    else
-        "runs chats and swarms on your own models: a model server on this computer, a provider key or your Cloudflare login. web tools and your account still go online.";
+    return null;
 }
 
-test "the private mode switch says why it cannot be used" {
-    const free = privateModeHelp(.{ .known = true, .can_change = true });
-    const guest = privateModeHelp(.{ .known = true });
-    try std.testing.expect(!std.mem.eql(u8, free, guest));
-    try std.testing.expect(std.mem.indexOf(u8, guest, "owner") != null);
-    try std.testing.expect(std.mem.startsWith(u8, privateModeHelp(.{}), "Not available"));
-    try std.testing.expect(std.mem.startsWith(u8, privateModeHelp(.{ .known = true, .can_change = true, .private = true }), "ON"));
+test "the mode switch says why it cannot be used" {
+    try std.testing.expect(modeLocked(.{ .known = true, .can_change = true }) == null);
+    try std.testing.expect(modeLocked(.{ .known = true, .can_change = true, .private = true }) == null);
+    try std.testing.expect(std.mem.indexOf(u8, modeLocked(.{ .known = true }).?, "owner") != null);
+    try std.testing.expect(std.mem.startsWith(u8, modeLocked(.{}).?, "Not available"));
+}
+
+/// The one switch between the two ways the app can run, at the foot of the General and Models pages: it names the other
+/// one. The local server holds the mode and remembers it, so the label follows its last answer, never the click alone.
+fn drawModeButton(store: *Store, r: t.Rect) void {
+    store.lock();
+    const m = store.mode;
+    store.unlock();
+    t.hline(@intFromFloat(r.x), @intFromFloat(r.y), @intFromFloat(r.width), t.border);
+    const label: [:0]const u8 = if (m.private) "Agent Garrett" else "Local mode";
+    const w = @max(t.btnW("Agent Garrett", t.BTN_MD), t.btnW("Local mode", t.BTN_MD)) + 20;
+    const y = r.y + 10;
+    const why = modeLocked(m);
+    if (t.button(.{ .x = r.x, .y = y, .width = @min(w, r.width), .height = t.BTN_MD }, label, t.blue, why == null)) store.pushCmd(store_mod.mkCmd(.garrett_mode, if (m.private) "hosted" else "private", ""));
+    const what = why orelse if (m.private) "You are in local mode: chats run on your own models." else "Chats run on Agent Garrett. Local mode uses your own models.";
+    if (r.width - w > 60) t.textClip(what, @intFromFloat(r.x + w + 14), @intFromFloat(y + (t.BTN_MD - t.textH(11)) / 2), 11, t.comment, @intFromFloat(r.width - w - 14));
+}
+
+fn datasetOn(store: *Store) bool {
+    store.lock();
+    defer store.unlock();
+    return store.ds_recording;
+}
+
+/// Settings > Data: recording the owner's own chats and tasks as a training set, off until they turn it on here.
+fn drawDatasets(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    store.lock();
+    const seen = store.ds_seen;
+    const on = store.ds_recording;
+    const calls = store.ds_calls;
+    const examples = store.ds_examples;
+    const tools = store.ds_tools;
+    const sets = store.ds_sets;
+    const for_s = store.ds_for_s;
+    const folder = store.ds_folder;
+    store.unlock();
+    var y = settingSection(x, y0, colw, "DATASET RECORDING");
+    y = helpPara("Records your own chats and tasks as a training set: what was sent to the model, its answers and reasoning, and what its tools did. It works with Agent Garrett and in local mode. Swarms are not recorded.", x, y, colw) + 6;
+    y = helpPara("The files stay in your folder on this computer; the app does not upload them. Saved facts, email addresses and common kinds of keys are taken out. Anything else you type or a tool reads is kept, so look through a set before you share it.", x, y, colw) + t.GAP;
+    if (!seen) return helpPara("Reading the recorder from the local server...", x, y, colw) + t.GAP;
+    if (on) {
+        var ab: [32]u8 = undefined;
+        y = helpPara(t.z("Recording for {s}. So far: model calls {d}, training examples {d}, tool runs {d}.", .{ spanText(&ab, for_s), calls, examples, tools }), x, y, colw) + t.GAP;
+    } else y = helpPara("Recording is off.", x, y, colw) + t.GAP;
+    var row = AccountButtons{ .x = x, .y = y, .width = colw };
+    if (on) {
+        if (row.button("Stop recording", "Stop", t.red)) store.pushCmd(store_mod.mkCmd(.dataset_stop, "", ""));
+    } else if (row.button("Start recording", "Start", t.green)) store.pushCmd(store_mod.mkCmd(.dataset_start, "", ""));
+    if (sets > 0 and folder.len > 0) {
+        const open = if (sets == 1) t.z("Open 1 set", .{}) else t.z("Open {d} sets", .{sets});
+        if (row.button(open, "Open", t.blue)) store.pushCmd(store_mod.mkCmd(.open_folder, folder.str(), ""));
+    }
+    y = row.y + t.BTN_MD + t.GAP;
+    return helpPara("It goes on until you stop it, also after a restart.", x, y, colw) + t.GAP;
+}
+
+/// "45 s", "12 min", "3 h 5 min", "2 d 4 h".
+fn spanText(buf: *[32]u8, secs: i64) []const u8 {
+    const s: u64 = @intCast(@max(secs, 0));
+    const got = if (s < 60)
+        std.fmt.bufPrint(buf, "{d} s", .{s})
+    else if (s < 3600)
+        std.fmt.bufPrint(buf, "{d} min", .{s / 60})
+    else if (s < 86400)
+        std.fmt.bufPrint(buf, "{d} h {d} min", .{ s / 3600, s % 3600 / 60 })
+    else
+        std.fmt.bufPrint(buf, "{d} d {d} h", .{ s / 86400, s % 86400 / 3600 });
+    return got catch "";
+}
+
+test "how long a recording has run is said in the largest units that fit" {
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0 s", spanText(&b, -5));
+    try std.testing.expectEqualStrings("59 s", spanText(&b, 59));
+    try std.testing.expectEqualStrings("12 min", spanText(&b, 12 * 60 + 30));
+    try std.testing.expectEqualStrings("3 h 5 min", spanText(&b, 3 * 3600 + 5 * 60));
+    try std.testing.expectEqualStrings("2 d 4 h", spanText(&b, 2 * 86400 + 4 * 3600 + 59));
 }
 
 fn drawSettings(store: *Store, frame: t.Rect) void {
@@ -11331,7 +11704,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     ui.settings_colw = colw;
     t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.heading());
     t.textClip("Make Agent Garrett feel like yours.", @intFromFloat(x), @intFromFloat(frame.y + t.PAD + t.textH(24) + t.GAP), 13, t.fg_dim, @intFromFloat(colw));
-    const pages = [_][:0]const u8{ "General", "Models", "Connection", "Data", "Updates", waitingLabel("Agent", sentinelWaiting(store)), "App" };
+    const pages = [_][:0]const u8{ "General", "Models", "Connection", if (datasetOn(store)) "Data (recording)" else "Data", "Updates", waitingLabel("Agent", sentinelWaiting(store)), "App" };
     t.setBlockClicks(ui.open_dd != .none);
     var nx = x;
     var ny = frame.y + t.PAD + t.textH(24) + t.GAP + t.textH(13) + t.GAP;
@@ -11347,7 +11720,9 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         nx += width + 6;
     }
     const content_y = ny + t.rowH() + t.GAP;
-    const body = t.Rect{ .x = x, .y = content_y, .width = colw, .height = @max(1, frame.y + frame.height - content_y - t.PAD) };
+    const foot: f32 = if (ui.settings_page <= 1) t.BTN_MD + 10 else 0; // the mode button stays in view under these two
+    const body = t.Rect{ .x = x, .y = content_y, .width = colw, .height = @max(1, frame.y + frame.height - content_y - t.PAD - foot) };
+    if (foot > 0) drawModeButton(store, .{ .x = x, .y = body.y + body.height, .width = colw, .height = foot });
     // While a dropdown is open, block the form's buttons/toggles from eating a click meant for the dropdown
     // list drawn over them (flushChatDropdown clears this before drawing the list, so the options still work).
     t.setBlockClicks(ui.open_dd != .none);
@@ -11374,7 +11749,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     rl.beginScissorMode(@intFromFloat(body.x), @intFromFloat(body.y), @intFromFloat(body.width), @intFromFloat(body.height));
     var y: f32 = body.y + 8 - ui.settings_scroll;
     if (ui.settings_page == app_page) y = drawAppSettings(store, x, y, @max(1, colw - 14));
-    if (ui.settings_page == 5) y = drawGarrettRows(store, x, y, colw);
+    if (ui.settings_page == agent_page) y = drawAgentPage(store, x, y, colw);
     if (ui.settings_page == 4) {
         y = settingSection(x, y, colw, "APP UPDATES");
         y += @as(f32, @floatFromInt(drawMemText(updater.status(), x, y, 12, t.fg, colw))) * 16 + 12;
@@ -11496,10 +11871,10 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         // TEXT SIZE label (also feeds the shared chip width below). A global draw-time scale (90/100/112/125%);
         // the chat's line heights follow it. Cycles on click, persists, applies the same frame.
         const size_name: [:0]const u8 = switch (scale_now) {
-            90 => t.z("text size: Small", .{}),
-            112 => t.z("text size: Large", .{}),
-            125 => t.z("text size: XL", .{}),
-            else => t.z("text size: Normal", .{}),
+            90 => "text size: Small",
+            112 => "text size: Large",
+            125 => "text size: XL",
+            else => "text size: Normal",
         };
         // ONE chip width for every toggle, so the column is flush and all descriptions align. (Each toggle used to
         // size itself, which left a ragged left edge and descriptions starting at eight different x positions.)
@@ -11513,7 +11888,6 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         tog_w = @max(tog_w, t.btnW(t.z("browser window: SHOWN", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("reasoning: ADVANCED", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("tool map: OFF", .{}), 32));
-        tog_w = @max(tog_w, t.btnW(t.z("private mode: OFF", .{}), 32));
         tog_w = @max(tog_w, t.btnW(size_name, 32));
 
         // ---- APPEARANCE & ACCESSIBILITY -------------------------------------------------------------------
@@ -11605,16 +11979,6 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             store.unlock();
             store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
         }
-
-        // PRIVATE MODE: the switch behind `garrett --private` and Settings > Models. The local server holds the mode
-        // and remembers it, so the label shows what the server last answered, never the click alone.
-        const mode = blk_mode: {
-            store.lock();
-            defer store.unlock();
-            break :blk_mode store.mode;
-        };
-        if (settingRowEx(x, &y, tog_w, if (mode.private) t.z("private mode: ON", .{}) else t.z("private mode: OFF", .{}), mode.private, mode.can_change, privateModeHelp(mode)))
-            store.pushCmd(store_mod.mkCmd(.garrett_mode, if (mode.private) "hosted" else "private", ""));
         y += 10;
     }
     // ---- chat model provider (the Chat tab's brain; casts use the same provider) ----
@@ -11838,8 +12202,9 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             const sh: f32 = 40;
             const sw = t.btnW(sl, sh) + 28;
             if (t.button(.{ .x = x, .y = y, .width = sw, .height = sh }, sl, t.green, true)) {
-                ui.settings_page = 5;
-                ui.settings_scroll = 0;
+                selectSettingsPage(agent_page);
+                ui.agent_enter = false;
+                ui.agent_tab = .account;
             }
             y = helpPara("Sign in with your Agent Garrett account first. Model providers, Cloudflare among them, are offered after that.", x, y + sh + 10, colw) + 22;
         } else {
@@ -11938,8 +12303,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         y += 8;
     }
     if (ui.settings_page == 3) {
-        y = settingSection(x, y, colw, "DATASET RECORDING");
-        y = helpPara("Server-wide recording is disabled. Datasets created in earlier versions may still exist on disk.", x, y, colw) + 8;
+        y = drawDatasets(store, x, y, colw);
     }
     y += 16;
     // content height for next frame's scroll clamp (add back the offset this frame subtracted)
@@ -12063,7 +12427,6 @@ fn setChatModelLocked(store: *Store, role: u8, model: []const u8) void {
 /// prompt_* = prompting). Selections apply live AND persist, and switching provider re-selects a valid model —
 /// so no role can be left pointing a cloud provider at a local model (the "BYOK breaks" trap).
 fn flushChatDropdown(store: *Store) void {
-    if (routeRole(ui.open_dd)) |routed| return flushRouteModels(store, routed);
     if (ui.open_dd == .chat_model and !privateMode(store)) return flushRouteStyles(store);
     const role: u8 = switch (ui.open_dd) {
         .chat_provider, .chat_byok, .chat_model => 0,
@@ -12243,168 +12606,183 @@ fn wrapSegment(s: []const u8, a: usize, e: usize, maxw: f32, out: [][]const u8) 
     return n;
 }
 
-/// Pixel width of a raw field slice's first `nbytes`, measured the same way the field is DRAWN (t.zs folds
-/// non-ASCII), so the caret/selection x lines up with the rendered glyphs.
-fn fieldPrefixPx(line: []const u8, nbytes: usize) f32 {
-    const n = @min(nbytes, line.len);
-    if (n == 0) return 0;
-    return @floatFromInt(t.measure(t.zs(line[0..n]), 13));
+/// Pixel width of a raw piece of a field, measured the same way it is DRAWN (t.zs folds non-ASCII), so the caret and
+/// the selection line up with the rendered glyphs.
+fn fieldPx(s: []const u8) f32 {
+    return if (s.len == 0) 0 else @floatFromInt(t.measure(t.zs(s), 13));
 }
 
-/// Byte column within `line` nearest to pixel offset `targetpx` (binary search over prefix widths, the
-/// selColAt pattern), snapped back onto a UTF-8 codepoint boundary.
-fn fieldColAt(line: []const u8, targetpx: f32) usize {
-    if (targetpx <= 0) return 0;
-    var lo: usize = 0;
-    var hi: usize = line.len;
-    while (lo < hi) {
-        const mid = (lo + hi + 1) / 2;
-        if (fieldPrefixPx(line, mid) <= targetpx) lo = mid else hi = mid - 1;
+/// The rows `f` wraps into at `w`. Kept until the text, the width or the typeface changes, for the keys and the drawing
+/// alike.
+var row_cuts: [textedit.CAP + 1][]const u8 = undefined;
+var row_list: [textedit.CAP + 1]textedit.Row = undefined;
+var row_key: struct { f: ?*const Ui.Field = null, text: u64 = 0, w: f32 = 0, face: i32 = 0, n: usize = 0 } = .{};
+
+fn rowsOf(f: *const Ui.Field, w: f32) []const textedit.Row {
+    const text = std.hash.Wyhash.hash(f.len, f.str());
+    const face = t.measure("The quick brown fox jumps over 13", 13);
+    if (row_key.f == f and row_key.text == text and row_key.w == w and row_key.face == face) return row_list[0..row_key.n];
+    const n = wrapInto(f.str(), w, &row_cuts);
+    for (row_cuts[0..n], 0..) |cut, i| {
+        const a = @intFromPtr(cut.ptr) - @intFromPtr(&f.buf); // every cut is a slice of the buffer, the empty ones too
+        row_list[i] = .{ .a = a, .b = a + cut.len, .soft = false };
+        if (i > 0) row_list[i - 1].soft = a > 0 and row_list[i - 1].b == a;
     }
-    while (lo > 0 and lo < line.len and (line[lo] & 0xC0) == 0x80) lo -= 1;
-    return lo;
+    row_key = .{ .f = f, .text = text, .w = w, .face = face, .n = n };
+    return row_list[0..n];
 }
 
-/// Is a mouse drag currently extending a selection inside the focused Field? (one field can drag at a time)
-var field_drag: bool = false;
+/// The mouse in the input that has the keyboard: where the press began, and what it selects by (one input at a time).
+var held: textedit.Pick = .{};
+var pick_slid: f64 = 0; // when a drag past the edge last moved the view
 
-/// A multi-row text input. The Field holds ONE logical line (paste flattens newlines); this wraps it across
-/// up to `rows` visible rows and keeps the CARET's row in view. Click to place the caret, drag to select,
-/// arrows/Home/End move it (editField owns the keys; this owns the pixels).
-fn textArea(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, which: Ui.Focus, rows: usize, top_pad: f32) void {
+/// A drag past the edge moves on at a readable pace, not once a frame.
+fn pickSlides() bool {
+    ui.input_active = true;
+    if (rl.getTime() - pick_slid < 0.05) return false;
+    pick_slid = rl.getTime();
+    return true;
+}
+
+/// The mouse button in an input: `at` is the place in the text under the pointer.
+fn pickText(r: t.Rect, f: *Ui.Field, which: Ui.Focus, at: usize) void {
+    if (t.hovering(r) and rl.isMouseButtonPressed(.left) and ui.open_dd == .none) {
+        const had = ui.focus == which;
+        ui.focus = which;
+        const mp = rl.getMousePosition();
+        held.press(f, at, had and (rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift)), .{ mp.x, mp.y }, rl.getTime());
+        ui.input_active = true;
+    } else if (held.f == f) {
+        if (ui.focus == which and rl.isMouseButtonDown(.left)) {
+            held.drag(f, at);
+            ui.input_active = true;
+        } else {
+            if (f.selRange() == null) f.sel = null;
+            held.f = null;
+        }
+    }
+}
+
+/// When the caret last moved: it shows at once there and blinks from then on.
+var caret_since: f64 = 0;
+var caret_was: [3]usize = .{ 0, 0, 0 };
+
+fn caretShows(f: *const Ui.Field) bool {
+    const now: [3]usize = .{ @intFromPtr(f), f.cur, f.len };
+    if (!std.mem.eql(usize, &now, &caret_was)) {
+        caret_was = now;
+        caret_since = rl.getTime();
+    }
+    return @mod(rl.getTime() - caret_since, 1.0) < 0.5;
+}
+
+/// The height of a row in a box of several.
+fn areaRowH() f32 {
+    return @max(18, @ceil(t.textH(13)) + 3);
+}
+
+/// An input of several rows: it wraps the text, scrolls when there is more than fits (the wheel, or the caret leaving the
+/// view), and takes the mouse as any text box does. editField has the keys; this has the pixels. `top_pad` is kept free
+/// above the text, for the composer's image.
+fn textArea(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, which: Ui.Focus, top_pad: f32) void {
     if (which != .c_input) t.panelBordered(r, t.bg, if (focused) t.blue else t.border);
     if (t.hovering(r) and ui.open_dd == .none) t.wantCursor(.ibeam);
     f.clampCur();
     const inner_x: i32 = @intFromFloat(r.x + 10);
-    const line_h: f32 = 18;
-    // Text starts below any reserved top strip (top_pad) — e.g. the composer's image-attachment chip — so a
-    // pending thumbnail never covers what the user is typing. The border/box still spans the full rect.
+    const line_h = areaRowH();
     const text_top: f32 = r.y + 8 + top_pad;
-    if (f.len == 0) {
-        if (t.hovering(r) and rl.isMouseButtonPressed(.left) and ui.open_dd == .none) ui.focus = which;
-        t.textClip(placeholder, inner_x, @intFromFloat(text_top), 13, t.fg_dim, @intFromFloat(@max(1, r.width - 24)));
-        if (!focused) return;
+    const shown: usize = @intFromFloat(@max(1, @floor((r.height - top_pad - 12) / line_h)));
+    f.wrap_w = @max(1, r.width - 24);
+    const rows = rowsOf(f, f.wrap_w);
+    if (rows.len > shown and t.hovering(r) and ui.open_dd == .none) {
+        const wheel = rl.getMouseWheelMove();
+        if (wheel != 0) f.top = @intFromFloat(@max(0, @as(f32, @floatFromInt(f.top)) - @round(wheel * 3)));
     }
-    var lines: [96][]const u8 = undefined;
-    const nl = wrapInto(f.str(), r.width - 20, &lines);
-    // the wrapped line the caret sits on (lines are slices into f.buf, so offsets are pointer math)
-    var caret_line: usize = 0;
+    f.follow(rows, shown);
     {
-        var li: usize = 0;
-        while (li < nl) : (li += 1) {
-            if (f.cur >= lineOff(f, lines[li])) caret_line = li else break;
-        }
-    }
-    const first = if (caret_line >= rows) caret_line + 1 - rows else 0; // keep the caret's row in view
-    // click to place the caret (and start a drag-selection); drag extends it
-    if (t.hovering(r) and rl.isMouseButtonPressed(.left) and ui.open_dd == .none) {
-        ui.focus = which;
         const mp = rl.getMousePosition();
-        f.cur = hitField(f, lines[0..nl], first, mp, text_top, line_h, @floatFromInt(inner_x));
-        f.sel = f.cur;
-        field_drag = true;
+        var row = @floor((mp.y - text_top) / line_h);
+        const last: f32 = @floatFromInt(shown - 1);
+        if (held.f == f and (row < 0 or row > last)) {
+            row = if (pickSlides()) std.math.clamp(row, -1, last + 1) else std.math.clamp(row, 0, last);
+        } else row = std.math.clamp(row, 0, last);
+        const i: usize = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt(f.top)) + row, 0, @as(f32, @floatFromInt(rows.len - 1))));
+        const at = rows[i].a + textedit.colAt(f.buf[rows[i].a..rows[i].b], mp.x - @as(f32, @floatFromInt(inner_x)), fieldPx);
+        pickText(r, f, which, @min(at, f.rowEnd(rows[i])));
     }
-    if (focused and field_drag) {
-        if (rl.isMouseButtonDown(.left)) {
-            const mp = rl.getMousePosition();
-            f.cur = hitField(f, lines[0..nl], first, mp, text_top, line_h, @floatFromInt(inner_x));
-            ui.input_active = true;
-        } else {
-            if (f.selRange() == null) f.sel = null;
-            field_drag = false;
-        }
-    }
+    f.follow(rows, shown);
+    if (f.len == 0) t.textClip(placeholder, inner_x, @intFromFloat(text_top), 13, t.fg_dim, @intFromFloat(@max(1, r.width - 24)));
     var yy: f32 = text_top;
-    var li = first;
-    while (li < nl and li < first + rows) : (li += 1) {
-        // selection highlight behind the text
+    for (rows[f.top..@min(rows.len, f.top + shown)]) |row| {
         if (focused) if (f.selRange()) |rg| {
-            const off = lineOff(f, lines[li]);
-            const lo = @max(rg[0], off);
-            const hi = @min(rg[1], off + lines[li].len);
-            if (lo < hi) {
-                const x0 = fieldPrefixPx(lines[li], lo - off);
-                const x1 = fieldPrefixPx(lines[li], hi - off);
-                t.fillRect(inner_x + @as(i32, @intFromFloat(x0)), @intFromFloat(yy - 1), @intFromFloat(@max(2, x1 - x0)), 17, t.bg_sel);
+            const lo = @max(rg[0], row.a);
+            const hi = @min(rg[1], row.b);
+            // a selected line end shows as a little width, so an empty line in the selection is seen
+            const past: f32 = if (!row.soft and rg[0] <= row.b and rg[1] > row.b) 6 else 0;
+            if (lo < hi or past > 0) {
+                const x0 = fieldPx(f.buf[row.a..@min(lo, row.b)]);
+                const x1 = fieldPx(f.buf[row.a..@max(hi, row.a)]) + past;
+                t.fillRect(inner_x + @as(i32, @intFromFloat(x0)), @intFromFloat(yy - 1), @intFromFloat(@max(2, x1 - x0)), @intFromFloat(line_h - 1), t.bg_sel);
             }
         };
-        t.text(t.zs(lines[li]), inner_x, @intFromFloat(yy), 13, t.fg);
+        t.text(t.zs(f.buf[row.a..row.b]), inner_x, @intFromFloat(yy), 13, t.fg);
         yy += line_h;
     }
-    if (focused and @mod(rl.getTime(), 1.0) < 0.5 and caret_line >= first) {
-        const cl: []const u8 = if (nl > 0) lines[caret_line] else "";
-        const advance: i32 = @intFromFloat(fieldPrefixPx(cl, f.cur -| lineOff(f, cl)));
+    const caret_row = textedit.rowOf(rows, f.cur);
+    if (focused and caretShows(f) and caret_row >= f.top and caret_row < f.top + shown) {
+        const advance: i32 = @intFromFloat(fieldPx(f.buf[rows[caret_row].a..f.cur]));
         // At the start of a row, blink in the padding so the placeholder or first letter stays clear.
         const caret_w = 2;
         const caret_x = if (advance == 0) inner_x - caret_w - 1 else inner_x + advance + 1;
         const caret_h: i32 = @intFromFloat(@min(t.textH(13), line_h - 1));
-        const shown: f32 = @floatFromInt(caret_line - first);
-        t.fillRect(caret_x, @intFromFloat(text_top + shown * line_h), caret_w, caret_h, t.blue);
+        t.fillRect(caret_x, @intFromFloat(text_top + @as(f32, @floatFromInt(caret_row - f.top)) * line_h), caret_w, caret_h, t.blue);
     }
-}
-
-/// Byte offset of a wrapped-line slice within its Field's buffer. Pointer math works for EMPTY lines too
-/// (a blank line's slice points at its own offset), so a caret can land on a blank line. The guard covers
-/// only a degenerate slice whose pointer isn't in the buffer (e.g. a literal "") — that maps to end-of-text.
-fn lineOff(f: *const Ui.Field, line: []const u8) usize {
-    const base = @intFromPtr(&f.buf);
-    const p = @intFromPtr(line.ptr);
-    if (p < base or p > base + f.buf.len) return f.len;
-    return p - base;
-}
-
-/// Map a mouse position to a byte index in the field: row from y (clamped), column via prefix-measure.
-fn hitField(f: *const Ui.Field, lines: [][]const u8, first: usize, mp: rl.Vector2, top_y: f32, line_h: f32, text_x: f32) usize {
-    if (lines.len == 0) return 0;
-    var row: usize = first;
-    if (mp.y > top_y) {
-        row = first + @as(usize, @intFromFloat((mp.y - top_y) / line_h));
+    if (rows.len > shown) { // how much of the text is in view, and where
+        const track = @as(f32, @floatFromInt(shown)) * line_h;
+        const all: f32 = @floatFromInt(rows.len);
+        const thumb = @max(12, track * @as(f32, @floatFromInt(shown)) / all);
+        const at = text_top + (track - thumb) * @as(f32, @floatFromInt(f.top)) / @as(f32, @floatFromInt(rows.len - shown));
+        t.fillRect(@intFromFloat(r.x + r.width - 7), @intFromFloat(at), 3, @intFromFloat(thumb), t.withAlpha(t.comment, 140));
     }
-    if (row >= lines.len) row = lines.len - 1;
-    const col = fieldColAt(lines[row], mp.x - text_x);
-    return @min(lineOff(f, lines[row]) + col, f.len);
 }
 
 fn textField(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, which: Ui.Focus) void {
     t.panelBordered(r, t.bg, if (focused) t.blue else t.border);
     if (t.hovering(r) and ui.open_dd == .none) t.wantCursor(.ibeam);
     f.clampCur();
-    const mask: [4096]u8 = @splat('*');
+    const mask: [textedit.CAP]u8 = @splat('*');
     const shown = if (which == .s_garrett or which == .web_password) mask[0..f.len] else f.str();
     const inner_x: i32 = @intFromFloat(r.x + 10);
     const inner_y: i32 = @intFromFloat(r.y + (r.height - t.textH(13)) / 2);
+    const inner_w = @max(1, r.width - 20);
+    if (focused) f.slide(shown, inner_w - 3, fieldPx) else f.left = 0;
     // Don't grab focus while a dropdown is open: its option list is drawn OVER the fields below it, so a click
     // meant for a dropdown item would otherwise fall through and focus the input underneath. The open dropdown
     // owns the click; drawList closes it on an outside-click.
-    if (t.hovering(r) and rl.isMouseButtonPressed(.left) and ui.open_dd == .none) {
-        ui.focus = which;
-        // place the caret at the clicked character (and anchor a drag-selection there)
-        f.cur = fieldColAt(shown, rl.getMousePosition().x - @as(f32, @floatFromInt(inner_x)));
-        f.sel = f.cur;
-        field_drag = true;
-    }
-    if (focused and field_drag) {
-        if (rl.isMouseButtonDown(.left)) {
-            f.cur = fieldColAt(shown, rl.getMousePosition().x - @as(f32, @floatFromInt(inner_x)));
-            ui.input_active = true;
-        } else {
-            if (f.selRange() == null) f.sel = null;
-            field_drag = false;
-        }
+    {
+        const px = rl.getMousePosition().x - @as(f32, @floatFromInt(inner_x));
+        const over = held.f == f and (px < 0 or px > inner_w);
+        const at = if (over and !pickSlides()) f.cur else if (px < 0) f.prevCp(f.left) else f.left + textedit.colAt(shown[f.left..], @min(px, inner_w + 12), fieldPx);
+        pickText(r, f, which, at);
     }
     if (f.len == 0 and !focused) {
         t.text(placeholder, inner_x, inner_y, 13, t.comment);
+    } else if (!focused) {
+        t.textClip(shown, inner_x, inner_y, 13, t.fg, @intFromFloat(inner_w));
     } else {
-        if (focused) if (f.selRange()) |rg| {
-            const x0 = fieldPrefixPx(shown, rg[0]);
-            const x1 = fieldPrefixPx(shown, rg[1]);
-            t.fillRect(inner_x + @as(i32, @intFromFloat(x0)), inner_y - 1, @intFromFloat(@max(2, x1 - x0)), 17, t.bg_sel);
-        };
-        t.textClip(shown, inner_x, inner_y, 13, t.fg, @intFromFloat(r.width - 20));
-        if (focused) {
-            const cw = fieldPrefixPx(shown, f.cur);
-            if (@mod(rl.getTime(), 1.0) < 0.5) t.fillRect(inner_x + @as(i32, @intFromFloat(cw)) + 1, inner_y, 2, 15, t.blue);
+        f.slide(shown, inner_w - 3, fieldPx);
+        const view = shown[f.left..];
+        const fit = view[0..textedit.colFit(view, inner_w, fieldPx)];
+        if (f.selRange()) |rg| {
+            const lo = @max(rg[0], f.left) - f.left;
+            const hi = @min(@max(rg[1], f.left) - f.left, fit.len);
+            if (lo < hi) {
+                const x0 = fieldPx(fit[0..lo]);
+                t.fillRect(inner_x + @as(i32, @intFromFloat(x0)), inner_y - 1, @intFromFloat(@max(2, fieldPx(fit[0..hi]) - x0)), 17, t.bg_sel);
+            }
         }
+        t.text(t.zs(fit), inner_x, inner_y, 13, t.fg);
+        if (caretShows(f)) t.fillRect(inner_x + @as(i32, @intFromFloat(fieldPx(shown[f.left..f.cur]))) + 1, inner_y, 2, 15, t.blue);
     }
 }
 

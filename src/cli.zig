@@ -18,7 +18,7 @@ const std = @import("std");
 pub fn unsupportedPrivacyFlag(args: []const []const u8) bool {
     for (args) |arg| {
         const name = arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
-        if (std.ascii.eqlIgnoreCase(name, "--offline") or std.ascii.eqlIgnoreCase(name, "--private") or std.ascii.eqlIgnoreCase(name, "--temporary")) return true;
+        if (std.ascii.eqlIgnoreCase(name, "--offline") or std.ascii.eqlIgnoreCase(name, "--private") or std.ascii.eqlIgnoreCase(name, "--local") or std.ascii.eqlIgnoreCase(name, "--temporary")) return true;
     }
     return false;
 }
@@ -28,6 +28,7 @@ test "privacy: refuse offline flags before any CLI request" {
     try std.testing.expect(unsupportedPrivacyFlag(&.{ "--offline=true", "goal" }));
     try std.testing.expect(unsupportedPrivacyFlag(&.{ "--name", "--OFFLINE" }));
     try std.testing.expect(unsupportedPrivacyFlag(&.{ "chat", "--PRIVATE" }));
+    try std.testing.expect(unsupportedPrivacyFlag(&.{ "chat", "a private question", "--local" }));
     try std.testing.expect(unsupportedPrivacyFlag(&.{ "cast", "--temporary=1" }));
     try std.testing.expect(!unsupportedPrivacyFlag(&.{ "work on offline help", "--follow" }));
 }
@@ -1190,10 +1191,62 @@ fn cmdDesktop(ctx: *Ctx) u8 {
 
 // ------------------------------------------------------------------------------- training sets
 
-fn cmdDataset(_: *Ctx, args: []const []const u8) u8 {
-    out("Server-wide recording is disabled. Existing datasets are unchanged.\n", .{});
-    return if (args.len == 0 or std.mem.eql(u8, args[0], "status") or std.mem.eql(u8, args[0], "list")) 0 else 1;
+/// `garrett dataset`, `dataset start [--label L] [--yes]`, `dataset stop`: the caller's own recording, the one Settings >
+/// Data shows (worker/dataset.zig).
+fn cmdDataset(ctx: *Ctx, args: []const []const u8) u8 {
+    const usage_text = "usage: garrett dataset [start [--label L] [--yes] | stop]\n";
+    const verb = if (args.len == 0) "status" else args[0];
+    var label: []const u8 = "";
+    var yes = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (flagVal(args, &i, args[i], "--label")) |v| label = v else if (std.mem.eql(u8, args[i], "--yes")) yes = true else return account.help(usage_text);
+    }
+    const starting = std.mem.eql(u8, verb, "start");
+    const stopping = std.mem.eql(u8, verb, "stop");
+    if (!starting and !stopping and !std.mem.eql(u8, verb, "status") and !std.mem.eql(u8, verb, "list")) return account.help(usage_text);
+    if (!starting and args.len > 1) return account.help(usage_text);
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (starting) {
+        out(DATASET_TEXT, .{});
+        if (!yes) {
+            if (!(std.Io.File.stdin().isTty(ctx.io) catch false)) {
+                out("Recording needs your agreement. Run this in a terminal, or add --yes to give it.\n", .{});
+                return 2;
+            }
+            out("Start recording? [y/N] ", .{});
+            var b: [16]u8 = undefined;
+            const said = std.mem.trim(u8, readPrompt(ctx, &b) orelse "", " \r\n\t");
+            if (!std.ascii.eqlIgnoreCase(said, "y") and !std.ascii.eqlIgnoreCase(said, "yes")) {
+                out("Not started.\n", .{});
+                return 1;
+            }
+        }
+    }
+    const Set = struct { id: []const u8 = "", label: []const u8 = "", calls: u64 = 0, examples: u64 = 0, tool_runs: u64 = 0, closed: bool = false };
+    const Got = struct { ok: bool = false, recording: bool = false, folder: []const u8 = "", calls: u64 = 0, examples: u64 = 0, tool_runs: u64 = 0, sets: []const Set = &.{} };
+    const body: ?[]const u8 = if (starting) (std.json.Stringify.valueAlloc(a, .{ .label = label, .consent = true }, .{}) catch return 1) else if (stopping) "{}" else null;
+    const route = if (starting) "/api/v1/dataset/start" else if (stopping) "/api/v1/dataset/stop" else "/api/v1/dataset";
+    const got = account.ask(Got, ctx, a, if (body != null) "POST" else "GET", route, body, true) orelse return 1;
+    if (got.recording) {
+        out("Recording. So far: model calls {d}, training examples {d}, tool runs {d}. Stop it: garrett dataset stop\n", .{ got.calls, got.examples, got.tool_runs });
+    } else out("{s}\n", .{if (stopping) "Recording stopped." else "Recording is off. Start it: garrett dataset start"});
+    if (got.sets.len > 0) out("\nsets, in {s} inside the data folder\n", .{got.folder});
+    for (got.sets) |s| out("  {s}  examples {d}, calls {d}, tool runs {d}{s}{s}{s}\n", .{ s.id, s.examples, s.calls, s.tool_runs, if (s.closed) "" else "  recording", if (s.label.len > 0) "  " else "", s.label });
+    return 0;
 }
+
+const DATASET_TEXT =
+    \\This records your own chats and tasks as a training set: what was sent to the model, its answers and
+    \\reasoning, and what its tools did. Swarms are not recorded. The files stay in your folder on this computer;
+    \\the app does not upload them. Saved facts, email addresses and common kinds of keys are taken out. Anything
+    \\else you type or a tool reads is kept, so look through a set before you share it. It goes on until you stop
+    \\it, also after a restart.
+    \\
+    \\
+;
 
 fn cmdTemporary(ctx: *Ctx, args: []const []const u8) u8 {
     if (args.len != 0 or !localHost(ctx.host())) {
@@ -1257,7 +1310,7 @@ fn cmdHelp() u8 {
         \\  garrett temporary            one hosted question from stdin, no local chat history
         \\  garrett private --port PORT --model LOCAL_MODEL
         \\                               text-only chat with a trusted model on 127.0.0.1, no sign-in
-        \\  garrett --private            open the app in private mode: model requests go to your own models, and
+        \\  garrett --local              open the app in local mode: model requests go to your own models, and
         \\                               never to the hosted one. Kept until you switch back (see `mode`)
         \\  garrett --server-only        run the server alone (headless hosts, service managers)
         \\  garrett <command> [args]     talk to the running server (auto-starts it if needed)
@@ -1274,15 +1327,20 @@ fn cmdHelp() u8 {
         \\  billing credits              buy AI credits: it says the pack and its price, opens the checkout page,
         \\                               and waits until the credits are on your account (--no-wait returns at once)
         \\  billing plan <name>          start or change to a plan (`garrett billing plans` lists them)
-        \\  route                        which Agent Garrett model each role runs on
-        \\  route general|balanced|economy
-        \\                               choose a ready-made routing style
+        \\  route                        which Agent Garrett model each role runs on, and your model stacks
+        \\  route NAME                   use a stack: general, balanced, economy, or one you saved
         \\  route [--coding M] [--thinking M] [--prompting M]
         \\                               choose a model for one role or more
-        \\  mode                         hosted or private, and the models found on this computer
-        \\  mode private | mode hosted   switch the running app; signing in works in both
+        \\  route save NAME [...]        keep the models in use (or the ones you name) as a stack
+        \\  route remove NAME            delete a stack you saved
+        \\  mode                         Agent Garrett or local, and the models found on this computer
+        \\  mode garrett | mode local    switch the running app; signing in works in both
         \\
         \\SENTINEL (watches this computer's programs while the server runs)
+        \\  dataset                      whether your chats and tasks are being recorded as a training set
+        \\  dataset start [--label L] [--yes]
+        \\                               record them on this computer, off until you agree
+        \\  dataset stop                 end the set
         \\  sentinel                     whether it is running, in which mode, and the latest cases
         \\  sentinel on [--mode pause|report|kill] [--yes]
         \\                               switch it on. It asks for your consent; --yes gives it. A computer with
@@ -1292,7 +1350,8 @@ fn cmdHelp() u8 {
         \\                               pause a hostile program and ask you, only report it, or end it at once
         \\  sentinel judge on|off        let Agent Garrett's model read the cases and judge paused programs: it
         \\                               ends one only when highly confident, and never lets one continue
-        \\  sentinel cases               the latest cases, and every one that waits for you
+        \\  sentinel cases [--all]       the latest cases, and every one that waits for you (--all: the cleared ones too)
+        \\  sentinel clear [--undo]      empty the list of cases; the sentinel keeps its own record
         \\  sentinel stop <case>         end a program the sentinel paused
         \\  sentinel release <case>      let it continue
         \\  sentinel trust <case>        this program is mine: leave it alone from now on
@@ -1334,8 +1393,8 @@ fn cmdHelp() u8 {
         \\      [--budget N] [--forever] [--check "<cmd>"] [--conv id]   ends when achieved, spent, or nothing improves
         \\                               in any chat: /goal <text>   /goal   /goal stop   /goal resume
         \\
-        \\MODEL TRIO (private mode only; environment, read by `garrett chat`)
-        \\  On the hosted models the roles below follow your routing table (`garrett route`) instead.
+        \\MODEL TRIO (local mode only; environment, read by `garrett chat`)
+        \\  On the hosted models the roles below follow your model stack (`garrett route`) instead.
         \\  Every LLM call carries a role, and each role can run on a different model. Set what you want;
         \\  a role left blank falls back to the SERVER's model for that role if the host published one, and
         \\  to coding otherwise — a plain NL_LLM_* setup still works, but on someone else's server your

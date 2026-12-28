@@ -150,15 +150,32 @@ pub const Db = struct {
     }
 };
 
-/// Locate the neuron binary near the app (cwd is the nl-veil home when launched normally). "" if not found;
-/// caller owns the returned slice.
+/// Locate the neuron binary: beside the program itself first, then near the working folder. The Store app's working
+/// folder is its state folder, where no binary is, and a shortcut or a terminal can start the app from anywhere, so
+/// the working folder alone left the chat without its memory there. "" if not found; caller owns the returned slice.
 pub fn findBin(gpa: std.mem.Allocator, io: Io) []const u8 {
     log.trace("neuron.findBin", .{});
+    var eb: [4096]u8 = undefined;
+    if (std.process.executablePath(io, &eb)) |n| {
+        const own = binBeside(gpa, io, std.fs.path.dirname(eb[0..n]) orelse "");
+        if (own.len > 0) return own;
+    } else |_| {}
     const cands = [_][]const u8{ "bin/neuron.exe", "bin/neuron", "neuron.exe", "./neuron.exe", "../bin/neuron.exe", "../bin/neuron" };
     for (cands) |c| {
         if (Io.Dir.cwd().statFile(io, c, .{})) |_| {
             return gpa.dupe(u8, c) catch "";
         } else |_| {}
+    }
+    return "";
+}
+
+/// The binary an installed app keeps in `bin` beside its program, or beside the program itself.
+fn binBeside(gpa: std.mem.Allocator, io: Io, dir: []const u8) []const u8 {
+    if (dir.len == 0) return "";
+    const exe = if (@import("builtin").os.tag == .windows) "neuron.exe" else "neuron";
+    for ([_][]const u8{ "bin/", "" }) |sub| {
+        const p = std.fmt.allocPrint(gpa, "{s}/{s}{s}", .{ dir, sub, exe }) catch return "";
+        if (Io.Dir.cwd().statFile(io, p, .{})) |_| return p else |_| gpa.free(p);
     }
     return "";
 }
@@ -256,6 +273,28 @@ test "findBin hands back a slice the caller owns, found or not, and never names 
         // the probe is a real statFile, not a guess about the layout — whatever it named must be there
         _ = Io.Dir.cwd().statFile(io, bin, .{}) catch return error.TestUnexpectedResult;
     }
+}
+
+test "the binary is found beside the program, wherever the app was started from" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const exe = if (@import("builtin").os.tag == .windows) "neuron.exe" else "neuron";
+    const root = "zig-neuron-beside-tmp";
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    _ = try Io.Dir.cwd().createDirPathStatus(io, root ++ "/bin", .default_dir);
+    try std.testing.expectEqualStrings("", binBeside(gpa, io, root)); // an install without it says so
+    try std.testing.expectEqualStrings("", binBeside(gpa, io, ""));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/" ++ exe, .data = "x" });
+    const beside = binBeside(gpa, io, root);
+    defer gpa.free(beside);
+    try std.testing.expectEqualStrings(root ++ "/" ++ exe, beside);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/bin/" ++ exe, .data = "x" });
+    const inside = binBeside(gpa, io, root); // the layout every package has wins
+    defer gpa.free(inside);
+    try std.testing.expectEqualStrings(root ++ "/bin/" ++ exe, inside);
 }
 
 test "a real store round-trips, and the blank-match guard holds against its own counterfactual" {

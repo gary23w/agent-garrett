@@ -275,7 +275,7 @@ pub const ServerConfig = struct {
     /// until a model is picked, and Settings switches back.
     fn unreadable(self: *ServerConfig) void {
         self.private_on.store(true, .release);
-        std.log.warn("server-config.json could not be read: starting in private mode. Settings > Models switches back.", .{});
+        std.log.warn("server-config.json could not be read: starting in local mode. Settings > Models switches back.", .{});
     }
 
     /// Load from disk, falling back to the env vars when there is no file yet. The env is a SEED, not

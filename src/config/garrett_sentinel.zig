@@ -9,6 +9,7 @@
 //!                                            (the service's `garrett_sentinel_install` tool)
 //!   GET  /api/v1/garrett/sentinel/cases      what the account's computers caught, as the local route lists its own
 //!   POST /api/v1/garrett/sentinel/cases      {"key":"<32 hex>","action":"stop|release|trust"}: the owner's word
+//!   POST /api/v1/garrett/sentinel/cases/clear  hide the listed cases on this computer, or show them again
 //!
 //! The install answer is checked before anything is built from it: the key and both installer hashes are 64
 //! lowercase hex, the mode is the one that was asked for, and the origin is this app's own service origin
@@ -24,6 +25,7 @@ const httpz = @import("httpz");
 const http = @import("../gateway/http.zig");
 const garrett = @import("../worker/garrett.zig"); // rpc: the one MCP call
 const garrett_oauth = @import("garrett_oauth.zig");
+const sentinel_local = @import("sentinel_local.zig"); // clearing a list of cases, the same for both lists
 const App = http.App;
 
 /// The consent the service asks for with an install command, and the only one this app's wording covers.
@@ -335,12 +337,20 @@ fn answerCall(a: std.mem.Allocator, key: []const u8, action: []const u8) !?[]con
 }
 
 /// The service's cases in the shape the local route answers (sentinel_local.zig), so the desk reads both the same way.
-fn renderCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: std.json.Value) !void {
+/// `hidden` is what this account cleared from the list here; the service's own record is not changed by it.
+fn renderCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: std.json.Value, hidden: sentinel_local.Cleared) !void {
     try out.print(a, "{{\"ok\":true,\"found\":{},\"waiting\":{d},\"cases\":[", .{ int(v, "computers", 0) > 0, int(v, "waiting", 0) });
     const list = obj(v, "cases");
     var first = true;
+    var total: usize = 0;
+    var cleared: usize = 0;
     if (list == .array) for (list.array.items) |c| {
         const key = keyOf(str(c, "id")) orelse continue;
+        if (hidden.hides(&key, int(c, "since", 0), flag(c, "waiting"))) {
+            cleared += 1;
+            continue;
+        }
+        total += 1;
         if (!first) try out.append(a, ',');
         first = false;
         const pending = str(c, "pending");
@@ -360,7 +370,7 @@ fn renderCases(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: std.js
         };
         try out.appendSlice(a, "]}");
     };
-    try out.appendSlice(a, "]}");
+    try out.print(a, "],\"total\":{d},\"cleared\":{d}}}", .{ total, cleared });
 }
 
 /// One window call to the service: its structured answer, or why there is none.
@@ -390,8 +400,50 @@ pub fn cases(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var why: []const u8 = "";
     const v = ask(app, a, creds, LIST, &why) orelse return refuse(res, try res.arena.dupe(u8, why));
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    try renderCases(a, &out, v);
+    var pb: [700]u8 = undefined;
+    try renderCases(a, &out, v, if (clearedPath(app, u.id, &pb)) |p| sentinel_local.readCleared(app.io, a, p) else .{});
     res.body = try res.arena.dupe(u8, out.items);
+}
+
+fn clearedPath(app: *App, uid: u64, buf: []u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/u{d}/sentinel-cleared.json", .{ app.data, uid }) catch null;
+}
+
+/// POST /api/v1/garrett/sentinel/cases/clear: sentinel_local.clearList for these cases. It hides them on this computer;
+/// the service keeps its record.
+pub fn clearCases(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const u = http.requireUser(app, req, res) orelse return;
+    res.content_type = .JSON;
+    const b = (req.json(sentinel_local.ClearReq) catch return http.badReq(res, "malformed JSON body")) orelse return http.badReq(res, "bad body");
+    var arena = std.heap.ArenaAllocator.init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pb: [700]u8 = undefined;
+    const path = clearedPath(app, u.id, &pb) orelse return http.badReq(res, "The data folder's path is too long.");
+    const done = if (b.show) sentinel_local.dropCleared(app.io, path) else blk: {
+        const creds = garrett_oauth.credsFor(app, u.id, a) orelse return refuse(res, "Sign in to Agent Garrett first.");
+        var why: []const u8 = "";
+        const v = ask(app, a, creds, LIST, &why) orelse return refuse(res, try res.arena.dupe(u8, why));
+        const items = try marks(a, v);
+        if (items.len == 0) break :blk true;
+        var db: [700]u8 = undefined;
+        const dir = std.fmt.bufPrint(&db, "{s}/u{d}", .{ app.data, u.id }) catch break :blk false;
+        _ = std.Io.Dir.cwd().createDirPathStatus(app.io, dir, .default_dir) catch {};
+        break :blk sentinel_local.keepCleared(app.io, a, path, try sentinel_local.clear(a, sentinel_local.readCleared(app.io, a, path), items, b.up_to));
+    };
+    if (!done) return refuse(res, "The list could not be changed: this app's data folder is not writable.");
+    return res.json(.{ .ok = true }, .{});
+}
+
+/// The service's cases as clearing sees them.
+fn marks(a: std.mem.Allocator, v: std.json.Value) ![]const sentinel_local.CaseMark {
+    var out: std.ArrayListUnmanaged(sentinel_local.CaseMark) = .empty;
+    const list = obj(v, "cases");
+    if (list == .array) for (list.array.items) |c| {
+        const key = keyOf(str(c, "id")) orelse continue;
+        try out.append(a, .{ .key = try a.dupe(u8, &key), .at = int(c, "since", 0), .waiting = flag(c, "waiting") });
+    };
+    return out.items;
 }
 
 /// POST /api/v1/garrett/sentinel/cases {"key":"...","action":"..."}
@@ -424,7 +476,7 @@ test "the cases of the account's computers read as the local ones do, and a word
         "{\"id\":\"not-an-id\",\"name\":\"x\"}," ++
         "{\"id\":\"" ++ id ++ "\",\"name\":\"y\",\"paused\":true,\"waiting\":false,\"pending\":\"stop\"}]}", .{});
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    try renderCases(a, &out, v);
+    try renderCases(a, &out, v, .{});
     const got = try std.json.parseFromSliceLeaky(std.json.Value, a, out.items, .{});
     try tt.expect(flag(got, "ok") and flag(got, "found"));
     const list = obj(got, "cases").array.items;
@@ -444,10 +496,20 @@ test "the cases of the account's computers read as the local ones do, and a word
     try tt.expect(try answerCall(a, str(list[0], "key"), "resolve") == null);
     try tt.expect(try answerCall(a, "0123456789ABCDEF0123456789abcdef", "stop") == null);
     try tt.expect(try answerCall(a, "\",\"_meta", "stop") == null);
+    // Cleared: the one that waits stays, whatever its time, and the answered one goes once the list is cleared again.
+    const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"computers\":2,\"waiting\":1,\"cases\":[" ++
+        "{\"id\":\"" ++ id ++ "\",\"since\":7,\"waiting\":true},{\"id\":\"11111111-89ab-cdef-0123-456789abcdef\",\"since\":9}]}", .{});
+    out.clearRetainingCapacity();
+    try renderCases(a, &out, v2, try sentinel_local.clear(a, .{}, try marks(a, v2), null));
+    const left = try std.json.parseFromSliceLeaky(std.json.Value, a, out.items, .{});
+    try tt.expectEqual(@as(usize, 1), obj(left, "cases").array.items.len);
+    try tt.expect(flag(obj(left, "cases").array.items[0], "waiting"));
+    try tt.expectEqual(@as(i64, 1), int(left, "total", -1));
+    try tt.expectEqual(@as(i64, 1), int(left, "cleared", -1));
     // An account with no computer, and an answer that is not one.
     out.clearRetainingCapacity();
-    try renderCases(a, &out, .null);
-    try tt.expectEqualStrings("{\"ok\":true,\"found\":false,\"waiting\":0,\"cases\":[]}", out.items);
+    try renderCases(a, &out, .null, .{});
+    try tt.expectEqualStrings("{\"ok\":true,\"found\":false,\"waiting\":0,\"cases\":[],\"total\":0,\"cleared\":0}", out.items);
 }
 
 const ORIGIN = "https://agent.example.test";
