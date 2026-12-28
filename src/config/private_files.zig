@@ -6,7 +6,8 @@ pub fn ensureDir(io: std.Io, path: []const u8) !void {
     const permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else @enumFromInt(0o700);
     _ = try std.Io.Dir.cwd().createDirPathStatus(io, path, permissions);
     if (builtin.os.tag != .windows) {
-        const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+        // Linux O_PATH directory handles cannot be used with fchmod.
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
         try dir.setPermissions(io, permissions);
     }
@@ -43,7 +44,7 @@ test "a profile and existing secret files become private regardless of the origi
     std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
     _ = try std.Io.Dir.cwd().createDirPathStatus(io, root, .default_dir);
-    const dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     try dir.setPermissions(io, @enumFromInt(0o755));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "previous local bearer" });
