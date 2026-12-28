@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: GarrettStimpson.AgentGarrett
-PackageVersion: 1.1.72
+PackageVersion: 1.1.73
 InstallerType: inno
 Scope: user
 InstallModes:
@@ -17,14 +17,14 @@ ProductCode: '{A5B0F04F-B3A5-4E11-AE75-E9AEFA19450C}_is1'
 ReleaseDate: 2026-12-14
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/gary23w/agent-garrett/releases/download/v1.1.72/Agent-Garrett-1.1.72-windows-x64-setup.exe
-  InstallerSha256: 1B6FCD8A61597DD5FC059473D1E37C6A0E1421EE40A183F298052B13DC9730F2
+  InstallerUrl: https://github.com/gary23w/agent-garrett/releases/download/v1.1.73/Agent-Garrett-1.1.73-windows-x64-setup.exe
+  InstallerSha256: ED324B95D55E9DAAF672C8CF9518482181D446A171BFF7DDB9272773EAA884AD
   Dependencies:
     PackageDependencies:
     - PackageIdentifier: Microsoft.VCRedist.2015+.x64
 - Architecture: arm64
-  InstallerUrl: https://github.com/gary23w/agent-garrett/releases/download/v1.1.72/Agent-Garrett-1.1.72-windows-arm64-setup.exe
-  InstallerSha256: 6E0075BDD9ECF30CA86C59D4F40B577AE9CDA880CF3C1E627D143B331C516CD5
+  InstallerUrl: https://github.com/gary23w/agent-garrett/releases/download/v1.1.73/Agent-Garrett-1.1.73-windows-arm64-setup.exe
+  InstallerSha256: 62003C42DA1388206C4359519C5FA9D7F0AA07EE19F0DDF2614927A6BE449A8B
   Dependencies:
     PackageDependencies:
     - PackageIdentifier: Microsoft.VCRedist.2015+.arm64
