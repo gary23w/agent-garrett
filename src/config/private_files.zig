@@ -33,6 +33,19 @@ pub fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try restrictFile(io, path);
 }
 
+/// Flush and publish an owned staged file without replacing a destination.
+/// On Linux the open inode can be linked directly, including on filesystems
+/// such as WSL's DrvFS that do not support renameat2(RENAME_NOREPLACE).
+/// The caller still owns the Atomic and must deinit it on every outcome.
+pub fn publishAtomic(io: std.Io, out: *std.Io.File.Atomic) !void {
+    try out.file.sync(io);
+    if (builtin.os.tag == .linux) {
+        try out.file.hardLink(io, out.dir, out.dest_sub_path, .{});
+    } else {
+        try out.link(io);
+    }
+}
+
 test "a profile and existing secret files become private regardless of the original mode" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

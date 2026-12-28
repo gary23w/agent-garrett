@@ -87,7 +87,7 @@ const log = std.log.scoped(.server);
 // THE single source of release identity. scripts/build-official.sh seds this literal out of this file to
 // name every artifact (veil-v<VERSION>-<os>-<arch>.zip, veil-server-v<VERSION>-…), so the binary can never
 // report a version its own bundle disagrees with. Bump it here and the whole release follows.
-const VERSION = "1.1.76";
+const VERSION = "1.1.77";
 
 const ASSET_HTML = @embedFile("index.html");
 const ASSET_JS = @embedFile("workspace.js") ++ "\n" ++ @embedFile("app.js");
@@ -695,7 +695,7 @@ pub fn main(init: std.process.Init) !void {
     else
         false;
     var sup = Supervisor.init(gpa, io, paths.neuron_bin);
-    sup.server_key = crypto.deriveServerKey(gpa, io, init.environ_map, paths.data);
+    sup.server_key = try crypto.deriveServerKey(gpa, io, init.environ_map, paths.data);
     sup.parent_env = init.environ_map;
     sup.ledger = &ledger;
     sup.budget_auth = &auth;
