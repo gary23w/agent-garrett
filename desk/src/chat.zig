@@ -5713,6 +5713,8 @@ pub const Chat = struct {
         var unified = true;
         var cf_default: u8 = 0;
         var use_garrett = false;
+        var rsvp_on = false;
+        var rsvp_wpm: u16 = 260;
         var think_cfg: store_mod.RoleCfg = .{};
         var prompt_cfg: store_mod.RoleCfg = .{};
         {
@@ -5746,6 +5748,8 @@ pub const Chat = struct {
             leftw = s.chat_left_w;
             rightw = s.chat_right_w;
             conh = s.chat_con_h;
+            rsvp_on = s.chat_rsvp;
+            rsvp_wpm = s.chat_rsvp_wpm;
             unified = s.chat_unified;
             use_garrett = s.use_garrett;
             think_cfg = s.chat_think;
@@ -5774,6 +5778,8 @@ pub const Chat = struct {
         // server mode on. A fresh key on each break keeps a bad persisted state from surviving it.
         jb.print(self.gpa, "\",\"left\":{},\"right\":{},\"shell_allow\":{},\"speed\":{},\"srv_brain\":{},\"dyslexia\":{},\"font_scale\":{d},\"font_bold\":{},\"narrator\":{},\"browser_headful\":{},\"fast_reasoning\":{},\"leftw\":{d},\"rightw\":{d},\"conh\":{d}", .{ lopen, ropen, shell_allow, speed, server_chat, dyslexia, font_scale, font_bold, narrator, browser_headful, fast_reasoning, leftw, rightw, conh }) catch return;
         jb.print(self.gpa, ",\"tool_map\":{}", .{tool_map}) catch return;
+        // RSVP in the chat: the checkbox and the reading speed in words a minute.
+        jb.print(self.gpa, ",\"rsvp\":{},\"rsvp_wpm\":{d}", .{ rsvp_on, rsvp_wpm }) catch return;
         // MODEL TRIO: the "use one model for all three" flag + the thinking/prompting role overrides. Role keys
         // are NOT written here — they live in the OS secret store (secrets.zig), keyed by provider slug.
         jb.print(self.gpa, ",\"unified\":{}", .{unified}) catch return;
@@ -5947,6 +5953,11 @@ pub const Chat = struct {
         // console height (absent = keep the default); bounds mirror CHAT_CON_MIN/CHAT_CON_MAX in main.zig
         if (jInt(data, "conh")) |v| {
             if (v >= 120 and v <= 900) s.chat_con_h = @intCast(v);
+        }
+        // RSVP: opt-in (absent = off); a speed outside the range the chat offers keeps the default
+        s.chat_rsvp = std.mem.indexOf(u8, data, "\"rsvp\":true") != null;
+        if (jInt(data, "rsvp_wpm")) |v| {
+            if (v >= 120 and v <= 900) s.chat_rsvp_wpm = @intCast(v);
         }
         // SERVER CHAT is the default and the primary path: the brain runs in the backend and delegates every tool
         // call to THIS client's harness (`veil exec-tool`), so the veil acts on the user's machine while the desk

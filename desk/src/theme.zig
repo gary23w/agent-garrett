@@ -478,6 +478,13 @@ pub fn redMark() Color {
     return if (isDarkPalette()) red else withAlpha(red, 100);
 }
 
+/// Can `red` be told from the text by its colour? Not on the monochrome Light palette, where it is as dark as
+/// the text: a letter marked by colour alone (the RSVP anchor letter) needs another way to stand out there.
+pub fn redHasHue() bool {
+    const other: i32 = @max(@as(i32, red.g), @as(i32, red.b));
+    return @as(i32, red.r) - other >= 60;
+}
+
 test "Light: red reads as text, and a failed mark still differs from a good one" {
     const p = garrett_light_palette;
     // The old pale grey was as light as a disabled control: a label must be darker than the disabled one.
@@ -494,6 +501,17 @@ test "Light: red reads as text, and a failed mark still differs from a good one"
     bg = garrett_dark_palette.bg;
     red = garrett_dark_palette.red;
     try std.testing.expectEqual(garrett_dark_palette.red, redMark());
+}
+
+test "red has a hue on every shipped palette but the black and white Light one" {
+    const was = red;
+    defer red = was;
+    for ([_]Palette{ dark_palette, light_palette, matrix_palette, garrett_dark_palette }) |p| {
+        red = p.red;
+        try std.testing.expect(redHasHue());
+    }
+    red = garrett_light_palette.red;
+    try std.testing.expect(!redHasHue());
 }
 
 // ---- design tokens: ONE spacing/sizing scale for the whole shell ----
@@ -910,6 +928,28 @@ pub fn measureStyledF(s: [:0]const u8, size: i32, kind: FontKind) f32 {
     if (kind == .mono) return measureMonoF(s, size);
     const px = scaledUi(size);
     return rl.measureTextEx(fontForKind(kind), s, px, spacingFor(px)).x;
+}
+
+/// The pixel size textStyled draws `size` at in the face for `kind` (the user's text-size setting applied).
+pub fn styledPx(size: i32, kind: FontKind) f32 {
+    return if (kind == .mono) scaledMono(size) else scaledUi(size);
+}
+
+/// The tracking textStyled puts between two glyphs: what separates a string drawn as two strings.
+pub fn styledGap(size: i32, kind: FontKind) f32 {
+    return if (kind == .mono) 0.5 else spacingFor(scaledUi(size));
+}
+
+/// How far below the top of a line of `kind` its baseline sits, as a share of the pixel size (read from the
+/// face's own 'H'). Text of two sizes shares a baseline when the larger is drawn higher by the difference of
+/// the two pixel sizes times this.
+pub fn baselineFrac(kind: FontKind) f32 {
+    const f = fontForKind(kind);
+    if (f.glyphCount <= 0 or f.baseSize <= 0) return 0.8;
+    const idx: usize = @intCast(std.math.clamp(rl.getGlyphIndex(f, 'H'), 0, f.glyphCount - 1));
+    const top: f32 = @floatFromInt(f.glyphs[idx].offsetY);
+    const frac = (top + f.recs[idx].height) / @as(f32, @floatFromInt(f.baseSize));
+    return std.math.clamp(frac, 0.5, 1.0);
 }
 
 /// Left-aligned label, clipped to max_w px with an ellipsis, for rows that must not overflow.

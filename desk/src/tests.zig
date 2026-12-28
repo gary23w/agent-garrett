@@ -19,6 +19,7 @@ test {
     _ = @import("tray.zig"); // the tray chores' pure parts: the retry schedule, the exe-path compare, the REG_SZ/GUID readers
     _ = @import("main.zig"); // the pure helpers under the drawing: formatters + index wrap
     _ = @import("mdutil.zig");
+    _ = @import("rsvp.zig"); // RSVP in the chat: the anchor letter, the holds, the reading-speed pacer
     _ = @import("nap.zig"); // the non-alertable sleep, and the heartbeats behind the silent-worker lines
     _ = @import("netcli.zig");
     _ = @import("poller.zig"); // the server-reply parsers: user text can't imitate a field

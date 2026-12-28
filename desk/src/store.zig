@@ -381,6 +381,11 @@ pub const Settings = struct {
     // min(280, 42% of the pane) with no way to change it, which is what made the shell unusable: a terminal
     // you cannot make taller than 280px, in a column you cannot widen past 560px, is a peephole.
     chat_con_h: u16 = 280,
+    // RSVP (default off): while a reply types out, the word just finished is drawn larger with its anchor
+    // letter in red, and the typing is paced at chat_rsvp_wpm words a minute instead of at the pace the text
+    // arrives (rsvp.zig). The chat's own checkbox sets it. Persisted as "rsvp" and "rsvp_wpm".
+    chat_rsvp: bool = false,
+    chat_rsvp_wpm: u16 = 260,
     use_garrett: bool = false,
     shell_always_allow: bool = false, // "Bypass" chosen once → the veil's RUN: shell commands skip the approval prompt
     // SPEED MODE (default ON): the chat BUILDS projects itself with its file tools, and casts are quick

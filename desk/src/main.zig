@@ -25,6 +25,7 @@ const llm = @import("llm.zig");
 const tray_mod = @import("tray.zig");
 const catalog = @import("catalog.zig");
 const md = @import("mdutil.zig");
+const rsvp = @import("rsvp.zig"); // RSVP in the chat: the anchored word and the reading-speed pacer
 const watchdog = @import("watchdog.zig");
 const textedit = @import("textedit.zig"); // the text, caret, selection and undo behind every input
 const winplace = @import("winplace.zig"); // where the window was left, and where it can be opened now
@@ -236,6 +237,26 @@ const Ui = struct {
     // draining each batch FASTER than the next arrives made it chunk-pause-chunk; the pacer measures how the
     // text is arriving and types at that pace, so the flow is unbroken at a brisk model's rate and a slow one's.
     reveal: Reveal = .{},
+    // RSVP (rsvp.zig, rsvpFrame): the reading-speed pacers and what they are typing.
+    rv_live: rsvp.Pace = .{}, // the live reply
+    rv_play: rsvp.Pace = .{}, // a committed row being typed out: a reply the reader has not finished, or a replay
+    rv_uid: u32 = 0, // that row (0 = none)
+    rv_manual: bool = false, // the user asked for it (the replay chip): it runs until it is done or they stop it
+    rv_show: usize = 0, // bytes of that row on screen
+    rv_stream: bool = false, // the live pacer owns a reply right now
+    rv_at: usize = 0, // where the answer began in the live reply last frame (after any quoted reasoning)
+    rv_typed: usize = 0, // bytes of the answer typed from the live reply
+    rv_tail: [48]u8 = undefined, // the last of them, to find the place again in the committed message
+    rv_tail_len: usize = 0,
+    rv_typed_t: f64 = -1e9, // when the live reply last had some of its answer on screen
+    rv_live_t: f64 = -1e9, // when a turn was last seen running
+    rv_conv_key: u64 = 0, // the conversation all of this belongs to (0 = RSVP is off)
+    rv_conv_t: f64 = 0, // when it was opened: history that loads right after is not a new reply
+    rv_seen_uid: u32 = 0, // the newest row already accounted for
+    rv_h: f32 = 0, // measured height of the partly typed row
+    rv_h_len: usize = std.math.maxInt(usize),
+    rv_key: u64 = 0, // the anchored word that is growing in, and since when
+    rv_t0: f64 = 0,
     // EXPANDED ROWS (tool calls + reasoning traces), keyed by the stable ChatMsg.uid rather than by row index.
     // Index keying was wrong twice over: the message array shifts under the UI (a reasoning trace is INSERTED
     // before the answer it produced; the 64-slot ring evicts from the front), so an open block popped shut and
@@ -3211,6 +3232,10 @@ fn drawChat(store: *Store, body: t.Rect) void {
     // User-resizable pane widths (defaults seeded to CHAT_LEFT_W/CHAT_RIGHT_W), clamped to sane bounds.
     var left_w_open: f32 = std.math.clamp(@as(f32, @floatFromInt(store.settings.chat_left_w)), CHAT_LEFT_MIN, CHAT_LEFT_MAX);
     var right_w_open: f32 = std.math.clamp(@as(f32, @floatFromInt(store.settings.chat_right_w)), CHAT_RIGHT_MIN, CHAT_RIGHT_MAX);
+    // RSVP (the chat's checkbox): not over a read-only dashboard copy, which has no live reply
+    const rv_on = store.settings.chat_rsvp and !dashboard_open;
+    const rv_wpm = store.settings.chat_rsvp_wpm;
+    const turn_live = store.chat_busy or store.chat_server_turn;
     store.unlock();
 
     // Keep a usable center on narrow windows. When both panes are requested, give the last
@@ -3329,13 +3354,20 @@ fn drawChat(store: *Store, body: t.Rect) void {
     // Sized for the draft-mode worst case: quoted reasoning (4096 + "> " per line) + separator + "— drafting —"
     // header + the quoted 12288-cap reflect draft; quoteInto ellipsizes gracefully if this still overflows.
     var inflight_buf: [18432]u8 = undefined;
-    const inflight_full = buildInflight(&inflight_buf, sreason_buf[0..sreason_n], stream_buf[0..stream_n], stream_draft);
+    var answer_at: usize = 0; // where the answer itself begins in it, after any quoted reasoning
+    const inflight_full = buildInflight(&inflight_buf, sreason_buf[0..sreason_n], stream_buf[0..stream_n], stream_draft, &answer_at);
 
     // SMOOTH REVEAL, paced by latency: show a growing prefix of the received buffer, advancing at the pace the
     // text is arriving (Reveal measures bytes per chunk and seconds between chunks), so a chunk types out over
     // the interval until the next one lands instead of appearing at once and leaving a pause. Resets with the
     // buffer between turns.
-    var reveal = ui.reveal.advance(inflight_full.len, rl.getTime(), rl.getFrameTime());
+    const arrival = ui.reveal.advance(inflight_full.len, rl.getTime(), rl.getFrameTime());
+    // RSVP types at the reader's speed instead (rsvpFrame). The arrival pacer keeps running underneath, so the
+    // reply is where it would have been the moment RSVP is switched off.
+    var reveal = if (rv_on) rsvpFrame(inflight_full, answer_at, arrival, msgs[0..msg_n], active[0..active_n], turn_live, rv_wpm) else off: {
+        rsvpOff();
+        break :off arrival;
+    };
     // never cut a multibyte UTF-8 glyph mid-sequence — back up to the last char boundary at/under the reveal
     while (reveal > 0 and reveal < inflight_full.len and (inflight_full[reveal] & 0xC0) == 0x80) reveal -= 1;
     const inflight = inflight_full[0..reveal];
@@ -4159,7 +4191,218 @@ test "the reveal paces itself to the arrival cadence: a sparse stream types cont
     }
 }
 
-fn buildInflight(buf: []u8, reasoning: []const u8, content: []const u8, draft: bool) []const u8 {
+// ---- RSVP in the chat (rsvp.zig) ------------------------------------------------------------------------
+// With the chat's RSVP box ticked, a reply types out at the reader's speed instead of at the pace it arrives,
+// and the word just finished is drawn larger with its anchor letter in red while the next one is typed. A
+// model finishes a reply long before a reader does, so the typing carries on in the committed message until
+// the reader has caught up; a newer reply takes over from one the reader had not finished. The replay chip
+// on a reply or an open reasoning block types that row again from its start.
+
+/// What renderMsg is drawing for RSVP: nothing special, a text whose last token may still be in the middle of
+/// being typed, or one whose last word is finished. Set only around the draw call for the row being typed.
+const RvDraw = enum { off, live, whole };
+/// Which word of the line renderInline is laying out is the anchored one: none, its last, or the one before
+/// its last (the last is still being typed). Set by renderMsg around that one line.
+const RvMark = enum { none, last, before_last };
+var rv_draw: RvDraw = .off;
+var rv_mark: RvMark = .none;
+
+fn rsvpOn() bool {
+    return ui.rv_conv_key != 0;
+}
+
+/// RSVP is off (or has to start over): nothing is being typed out, every row shows whole.
+fn rsvpOff() void {
+    ui.rv_conv_key = 0;
+    ui.rv_uid = 0;
+    ui.rv_manual = false;
+    ui.rv_stream = false;
+    ui.rv_live.reset();
+    ui.rv_play.reset();
+    ui.rv_typed = 0;
+    ui.rv_tail_len = 0;
+    ui.rv_typed_t = -1e9;
+    ui.rv_live_t = -1e9;
+}
+
+/// RSVP, once a frame while its box is ticked: which text the reading-speed pacers are typing and how much of
+/// it is on screen. Returns the bytes of the live reply `inflight` to show (`arrival` is what the arrival
+/// pacer would show, `answer_at` where the answer begins in it); a committed row being typed out is in
+/// ui.rv_uid and ui.rv_show. `turn_live`: a turn is running in this conversation.
+fn rsvpFrame(inflight: []const u8, answer_at: usize, arrival: usize, msgs: []const store_mod.ChatMsg, active: []const u8, turn_live: bool, wpm: u16) usize {
+    const now = rl.getTime();
+    const dt: f64 = rl.getFrameTime();
+    var conv: u64 = 0xcbf29ce484222325;
+    for (active) |c| conv = (conv ^ c) *% 0x100000001b3;
+    if (conv == 0) conv = 1;
+    var hi: u32 = 0;
+    for (msgs) |*m| hi = @max(hi, m.uid);
+    const fresh = ui.rv_conv_key == 0; // the box was just ticked
+    if (conv != ui.rv_conv_key) {
+        // another conversation, or RSVP just switched on: nothing already on screen is a new reply
+        rsvpOff();
+        ui.rv_conv_key = conv;
+        ui.rv_conv_t = now;
+        ui.rv_seen_uid = hi;
+    }
+    if (turn_live or inflight.len > 0) ui.rv_live_t = now;
+
+    var shown: usize = 0;
+    if (inflight.len > 0) {
+        if (!ui.rv_stream) {
+            // A new live reply. One that was already on screen when the box was ticked carries on from there.
+            ui.rv_stream = true;
+            ui.rv_live.reset();
+            if (fresh) ui.rv_live.pos = @min(arrival, inflight.len);
+            ui.rv_at = answer_at;
+            // the reply the reader had not finished gives way to the new one; a replay they asked for stays
+            if (ui.rv_uid != 0 and !ui.rv_manual) ui.rv_uid = 0;
+        }
+        if (answer_at != ui.rv_at) {
+            // The answer moved inside the live text (the reasoning quoted above it grew, or was committed out
+            // of it). A reader already in the answer keeps their place in it; one still in reasoning that has
+            // left starts at the answer.
+            if (ui.rv_live.pos > ui.rv_at) {
+                ui.rv_live.pos = answer_at + (ui.rv_live.pos - ui.rv_at);
+            } else if (answer_at < ui.rv_at) {
+                ui.rv_live.pos = @min(ui.rv_live.pos, answer_at);
+            }
+            ui.rv_at = answer_at;
+        }
+        shown = ui.rv_live.advance(inflight, wpm, dt, false);
+        // what of the ANSWER is on screen, for the hand-over when it is committed as a message
+        ui.rv_typed = if (shown > answer_at) shown - answer_at else 0;
+        if (ui.rv_typed > 0) {
+            const n = @min(ui.rv_typed, ui.rv_tail.len);
+            @memcpy(ui.rv_tail[0..n], inflight[shown - n .. shown]);
+            ui.rv_tail_len = n;
+            ui.rv_typed_t = now;
+        }
+        if (shown < inflight.len or ui.rv_live.hold > 0) ui.input_active = true; // keep the frame rate up while it types
+    } else if (ui.rv_stream) {
+        ui.rv_stream = false; // the live reply was committed, or dropped
+        ui.rv_live.reset();
+    }
+
+    // New rows. A reply that lands while a turn is running is typed out: from where the live view had got to
+    // when it is that reply, from its start otherwise. Rows that load with a conversation are history.
+    if (hi > ui.rv_seen_uid) {
+        var newest: ?*const store_mod.ChatMsg = null;
+        var user_new = false;
+        for (msgs) |*m| {
+            if (m.uid <= ui.rv_seen_uid) continue;
+            if (m.role == .user) user_new = true;
+            if (m.role != .veil or m.text_len == 0 or toolName(m.textStr()) != null) continue;
+            if (newest == null or m.uid > newest.?.uid) newest = m;
+        }
+        ui.rv_seen_uid = hi;
+        if (user_new and !ui.rv_manual) ui.rv_uid = 0; // the reader has moved on
+        if (newest) |m| {
+            const settled = now - ui.rv_conv_t > 0.75;
+            const replaying = ui.rv_uid != 0 and ui.rv_manual;
+            if (settled and now - ui.rv_live_t < 1.5 and !replaying) {
+                ui.rv_uid = m.uid;
+                ui.rv_manual = false;
+                ui.rv_play.reset();
+                if (now - ui.rv_typed_t < 1.5) ui.rv_play.pos = rsvp.carryOn(m.textStr(), ui.rv_typed, ui.rv_tail[0..ui.rv_tail_len]);
+                ui.rv_show = ui.rv_play.pos;
+                ui.rv_h_len = std.math.maxInt(usize);
+            }
+            ui.rv_typed = 0;
+            ui.rv_tail_len = 0;
+        }
+    }
+
+    // the committed row being typed out
+    if (ui.rv_uid != 0) {
+        var row: ?*const store_mod.ChatMsg = null;
+        for (msgs) |*m| {
+            if (m.uid == ui.rv_uid) {
+                row = m;
+                break;
+            }
+        }
+        if (row) |m| {
+            const text = m.textStr();
+            var n = ui.rv_play.advance(text, wpm, dt, true);
+            if (ui.rv_play.done(text.len)) {
+                ui.rv_uid = 0;
+                ui.rv_manual = false;
+            } else {
+                while (n > 0 and n < text.len and (text[n] & 0xC0) == 0x80) n -= 1; // never cut a glyph in two
+                ui.rv_show = n;
+                ui.input_active = true;
+            }
+        } else {
+            ui.rv_uid = 0; // the row is gone (evicted, another conversation)
+            ui.rv_manual = false;
+        }
+    }
+    return shown;
+}
+
+/// The RSVP replay chip, beside a row's copy chip: types the row out again from its start at the reading
+/// speed. While that runs it reads "stop", which shows the whole row again.
+fn replayChip(x: f32, y: f32, running: bool) bool {
+    const r = t.Rect{ .x = x, .y = y, .width = 46, .height = 17 };
+    const hot = t.hovering(r);
+    t.text(if (running) t.z("stop", .{}) else t.z("replay", .{}), @intFromFloat(x + (if (running) @as(f32, 10) else 4)), @intFromFloat(y + 2), 11, if (hot) t.fg else t.comment);
+    if (hot) t.wantCursor(.pointing_hand);
+    return hot and rl.isMouseButtonPressed(.left);
+}
+
+/// The chat's RSVP controls, at the right end of the title row: the checkbox and, while it is ticked, the
+/// reading speed in words a minute with a step down and a step up (the wheel over it steps too). Returns the
+/// width they took from the title.
+fn drawRsvpControls(store: *Store, row: t.Rect) f32 {
+    store.lock();
+    const on = store.settings.chat_rsvp;
+    const wpm = store.settings.chat_rsvp_wpm;
+    store.unlock();
+    const cb_w: f32 = 34 + @as(f32, @floatFromInt(t.measure("RSVP", 13)));
+    if (row.width < cb_w + 120) return 0; // no room beside a title
+    var new_on = on;
+    var new_wpm: i64 = wpm;
+    var x = row.x + row.width - 8 - cb_w;
+    const cb = t.Rect{ .x = x, .y = row.y + 2, .width = cb_w, .height = row.height - 4 };
+    if (t.checkbox(cb, "RSVP", on)) new_on = !on;
+    if (t.hovering(cb)) t.tip(cb, "Rapid Serial Visual Presentation. Replies type out at your reading speed, and the word just finished is drawn larger with one letter marked for the eye to rest on.");
+    if (on and row.width >= cb_w + 120 + 150) {
+        const bw: f32 = 22;
+        const bh: f32 = @min(22, row.height - 6);
+        const by = row.y + (row.height - bh) / 2;
+        const num_w: f32 = @floatFromInt(t.measure("900 wpm", 12));
+        x -= 12 + bw;
+        const plus = t.Rect{ .x = x, .y = by, .width = bw, .height = bh };
+        x -= 4 + num_w;
+        const num = t.Rect{ .x = x, .y = row.y + 2, .width = num_w, .height = row.height - 4 };
+        x -= 4 + bw;
+        const minus = t.Rect{ .x = x, .y = by, .width = bw, .height = bh };
+        if (t.buttonGhost(minus, "-", t.blue, wpm > rsvp.WPM_MIN)) new_wpm -= rsvp.WPM_STEP;
+        if (t.buttonGhost(plus, "+", t.blue, wpm < rsvp.WPM_MAX)) new_wpm += rsvp.WPM_STEP;
+        const txt = t.z("{d} wpm", .{wpm});
+        const tw: f32 = @floatFromInt(t.measure(txt, 12));
+        t.text(txt, @intFromFloat(num.x + (num_w - tw) / 2), @intFromFloat(row.y + (row.height - t.textH(12)) / 2), 12, t.fg_dim);
+        const all = t.Rect{ .x = minus.x, .y = row.y, .width = plus.x + bw - minus.x, .height = row.height };
+        if (t.hovering(all)) {
+            const wheel = rl.getMouseWheelMove();
+            if (wheel > 0) new_wpm += rsvp.WPM_STEP;
+            if (wheel < 0) new_wpm -= rsvp.WPM_STEP;
+            if (t.hovering(num)) t.tip(num, "Reading speed, in words a minute.");
+        }
+    }
+    const set_wpm = rsvp.clampWpm(new_wpm);
+    if (new_on != on or set_wpm != wpm) {
+        store.lock();
+        store.settings.chat_rsvp = new_on;
+        store.settings.chat_rsvp_wpm = set_wpm;
+        store.unlock();
+        store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", "")); // persist it with the chat settings
+    }
+    return row.x + row.width - x + 10;
+}
+
+fn buildInflight(buf: []u8, reasoning: []const u8, content: []const u8, draft: bool, answer_at: *usize) []const u8 {
     var w: usize = 0;
     if (reasoning.len > 0) {
         w = quoteInto(buf, w, reasoning);
@@ -4171,18 +4414,43 @@ fn buildInflight(buf: []u8, reasoning: []const u8, content: []const u8, draft: b
     // If the reply is streaming a tool call, show a compact "writing <file>…" line instead of the raw escaped
     // JSON body (which is a wall of text until the turn settles and collapses to a chip).
     var tbuf: [160]u8 = undefined;
-    const shown = streamToolLabel(content, &tbuf) orelse content;
+    const tool_label = streamToolLabel(content, &tbuf);
+    const shown = tool_label orelse content;
     if (draft and shown.len > 0) {
         // PRE-FINAL draft: render it as thinking (quoted, under a drafting header), never as answer body —
         // a self-check pass will revise it, and only the final committed message should read as the reply.
         w = quoteInto(buf, w, "— drafting —");
         w = quoteInto(buf, w, shown);
+        answer_at.* = w; // none of a draft is the answer
         return buf[0..w];
     }
     const cn = @min(shown.len, buf.len - w);
+    // the answer starts here; a tool call's one-line placeholder is not one
+    answer_at.* = if (tool_label == null) w else w + cn;
     @memcpy(buf[w .. w + cn], shown[0..cn]);
     w += cn;
     return buf[0..w];
+}
+
+test "the live reply reports where its answer begins: after quoted reasoning, and nowhere in a draft" {
+    var buf: [512]u8 = undefined;
+    var at: usize = 99;
+    // no reasoning: the answer is the whole text
+    var out = buildInflight(&buf, "", "The answer.", false, &at);
+    try std.testing.expectEqual(@as(usize, 0), at);
+    try std.testing.expectEqualStrings("The answer.", out);
+    // reasoning is quoted above it; the answer is what follows
+    out = buildInflight(&buf, "thinking it over", "The answer.", false, &at);
+    try std.testing.expect(at > 0 and at < out.len);
+    try std.testing.expectEqualStrings("The answer.", out[at..]);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..at], "thinking it over") != null);
+    // reasoning alone: nothing of the answer yet
+    out = buildInflight(&buf, "thinking it over", "", false, &at);
+    try std.testing.expectEqual(out.len, at);
+    // a draft is shown as thinking: none of it is the answer
+    out = buildInflight(&buf, "", "A first try.", true, &at);
+    try std.testing.expectEqual(out.len, at);
+    try std.testing.expect(out.len > 0);
 }
 
 fn setChatPaneOpen(store: *Store, left: bool, open: bool) void {
@@ -6244,10 +6512,43 @@ fn renderMsg(view: t.Rect, y0: f32, role: store_mod.ChatRole, text_in: []const u
     const lines = bodyLines(text_, &line_buf);
     const n = lines.len;
 
+    // RSVP (draw pass of the row being typed out): the line that holds the anchored word. It is the last line
+    // with text when that line's last word is finished. While that word is still being typed the anchored word
+    // is the one before it, which is on the line above when the typed word stands alone on its line.
+    var rv_line: usize = std.math.maxInt(usize);
+    var rv_how: RvMark = .none;
+    if (draw and rv_draw != .off) {
+        var last = n;
+        while (last > 0 and std.mem.trim(u8, lines[last - 1], " \r\t").len == 0) last -= 1;
+        if (last > 0) {
+            const whole = rv_draw == .whole or last < n or rsvp.isSpace(text_[text_.len - 1]);
+            if (whole) {
+                rv_line = last - 1;
+                rv_how = .last;
+            } else {
+                var probe: md.Inline = .{};
+                md.parseInline(&probe, inlineSrc(std.mem.trim(u8, lines[last - 1], " \r\t")));
+                if (rsvp.pick(probe.text[0..probe.text_len], true) != null) {
+                    rv_line = last - 1;
+                    rv_how = .before_last;
+                } else {
+                    var prev = last - 1;
+                    while (prev > 0 and std.mem.trim(u8, lines[prev - 1], " \r\t").len == 0) prev -= 1;
+                    if (prev > 0) {
+                        rv_line = prev - 1;
+                        rv_how = .last;
+                    }
+                }
+            }
+        }
+    }
+    defer rv_mark = .none;
+
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const raw = lines[i];
         const tl = std.mem.trim(u8, raw, " \r\t");
+        rv_mark = if (i == rv_line) rv_how else .none;
         // fenced code block — rendered as ONE padded panel (top/bottom + left inset so text never touches the
         // border) with a small copy chip tucked in the top-right corner that only appears while the block is
         // hovered. The whole block is grouped by lookahead to the closing fence so height is exact in both the
@@ -6694,6 +6995,178 @@ fn drawPieceDecorated(il: *const md.Inline, sp: md.Span, z: [:0]const u8, x: f32
     }
 }
 
+/// The part of a prose line the span grammar lays out: without the heading, quote or list marker in front.
+/// renderMsg strips the same markers as it goes; this is for looking at a line's words ahead of that.
+fn inlineSrc(tl: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, tl, "#")) {
+        var h = tl;
+        var lvl: u8 = 0;
+        while (h.len > 0 and h[0] == '#' and lvl < 6) {
+            h = h[1..];
+            lvl += 1;
+        }
+        return std.mem.trimStart(u8, h, " ");
+    }
+    if (std.mem.startsWith(u8, tl, ">")) return std.mem.trimStart(u8, tl[1..], " ");
+    if (std.mem.startsWith(u8, tl, "- ") or std.mem.startsWith(u8, tl, "* ") or std.mem.startsWith(u8, tl, "+ ")) {
+        const src = tl[2..];
+        if (src.len >= 3 and src[0] == '[' and src[2] == ']' and (src.len == 3 or src[3] == ' ') and (src[1] == ' ' or src[1] == 'x' or src[1] == 'X'))
+            return std.mem.trimStart(u8, src[3..], " ");
+        return src;
+    }
+    var k: usize = 0;
+    while (k < tl.len and k < 3 and tl[k] >= '0' and tl[k] <= '9') k += 1;
+    if (k > 0 and k + 1 < tl.len and (tl[k] == '.' or tl[k] == ')') and tl[k + 1] == ' ') return tl[k + 2 ..];
+    return tl;
+}
+
+test "the words of a prose line are read without its heading, quote or list marker" {
+    try std.testing.expectEqualStrings("What I found", inlineSrc("## What I found"));
+    try std.testing.expectEqualStrings("quoted words", inlineSrc("> quoted words"));
+    try std.testing.expectEqualStrings("an item", inlineSrc("- an item"));
+    try std.testing.expectEqualStrings("an item", inlineSrc("* an item"));
+    try std.testing.expectEqualStrings("done already", inlineSrc("- [x] done already"));
+    try std.testing.expectEqualStrings("first step", inlineSrc("1. first step"));
+    try std.testing.expectEqualStrings("tenth step", inlineSrc("10) tenth step"));
+    try std.testing.expectEqualStrings("plain words", inlineSrc("plain words"));
+    try std.testing.expectEqualStrings("3.5 is a number, not a list", inlineSrc("3.5 is a number, not a list"));
+    try std.testing.expectEqualStrings("", inlineSrc(""));
+}
+
+/// RSVP: the pieces of a line that renderInline laid out but did not draw: the anchored word, then whatever
+/// follows it on the line (bare punctuation, the word being typed). drawRsvpHeld draws them once the row is
+/// known, the word larger and the rest pushed aside by what it grew.
+const RvHeld = struct {
+    const Item = struct { off: usize, len: usize, x: f32, y: f32, w: f32, si: usize, mark: bool };
+    items: [12]Item = undefined,
+    n: usize = 0,
+
+    fn add(h: *RvHeld, it: Item) bool {
+        if (h.n >= h.items.len) return false;
+        h.items[h.n] = it;
+        h.n += 1;
+        return true;
+    }
+};
+
+fn rvz(buf: *[260]u8, s: []const u8) [:0]const u8 {
+    const n = @min(s.len, buf.len - 1);
+    @memcpy(buf[0..n], s[0..n]);
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+fn drawHeldPiece(il: *const md.Inline, it: RvHeld.Item, dx: f32, size: i32, line_h: f32, base_color: t.Color, base_kind: t.FontKind) void {
+    const sp = il.spans[it.si];
+    drawPieceDecorated(il, sp, t.zs(il.text[it.off..][0..it.len]), it.x + dx, it.y, it.w, size, line_h, spanColor(sp.style, base_color), spanKind(sp.style, base_kind));
+}
+
+/// Draw what renderInline held back. The anchored word grows from its LEFT edge on its own baseline, so the
+/// text before it never moves and no row re-wraps: the layout is the ordinary one, only these pixels differ.
+/// What follows it on the same row is drawn further right by exactly what the word grew, so nothing is ever
+/// drawn over. Near the right edge the word grows only as far as the room allows. Its anchor letter is red. On a
+/// palette whose red is not a colour (the black and white Light one) the word steps back a tone instead, and
+/// the anchor letter is the darkest letter in it.
+fn drawRsvpHeld(view: t.Rect, il: *const md.Inline, h: *const RvHeld, anchor: rsvp.Range, size: i32, line_h: f32, base_color: t.Color, base_kind: t.FontKind) void {
+    var m: usize = 0; // the anchored word's pieces come first
+    var covered: usize = 0;
+    while (m < h.n and h.items[m].mark) : (m += 1) covered += h.items[m].len;
+    const row_y = h.items[0].y;
+    // only a word that is whole in the list and sits on one row is drawn larger
+    var ok = m > 0 and covered == anchor.end - anchor.start;
+    for (h.items[0..m]) |it| {
+        if (it.y != row_y) ok = false;
+    }
+    // the word as it is drawn (zs folds what the fonts do not carry), and where each piece ends in it
+    var wb: [256]u8 = undefined;
+    var wn: usize = 0;
+    var ends: [12]usize = undefined;
+    if (ok) {
+        for (h.items[0..m], 0..) |it, k| {
+            const folded = t.zs(il.text[it.off..][0..it.len]);
+            if (wn + folded.len > wb.len) {
+                ok = false;
+                break;
+            }
+            @memcpy(wb[wn..][0..folded.len], folded);
+            wn += folded.len;
+            ends[k] = wn;
+        }
+    }
+    ok = ok and rsvp.readable(wb[0..wn]);
+
+    var zb: [260]u8 = undefined;
+    var grow: f32 = 0;
+    if (ok) {
+        var base_w: f32 = 0;
+        for (h.items[0..m]) |it| base_w += it.w;
+        var base_end = h.items[0].x + base_w;
+        for (h.items[m..h.n]) |it| {
+            if (it.y == row_y) base_end = @max(base_end, it.x + it.w);
+        }
+        const room = view.x + view.width - 3 - base_end;
+        // it grows in over GROW_S from the moment it became the anchored word
+        const word_key = std.hash.Wyhash.hash(anchor.start, wb[0..wn]);
+        const now = rl.getTime();
+        if (word_key != ui.rv_key) {
+            ui.rv_key = word_key;
+            ui.rv_t0 = now;
+        }
+        const e = std.math.clamp((now - ui.rv_t0) / rsvp.GROW_S, 0.0, 1.0);
+        const eased = 1.0 - (1.0 - e) * (1.0 - e);
+        const target = rsvp.bigSize(size);
+        var big: i32 = size + @as(i32, @intFromFloat(@round(@as(f64, @floatFromInt(target - size)) * eased)));
+        while (big > size) : (big -= 1) {
+            var big_w: f32 = 0;
+            var from: usize = 0;
+            for (h.items[0..m], 0..) |it, k| {
+                big_w += t.measureStyledF(rvz(&zb, wb[from..ends[k]]), big, spanKind(il.spans[it.si].style, base_kind));
+                from = ends[k];
+            }
+            if (big_w - base_w <= room) {
+                grow = big_w - base_w;
+                break;
+            }
+        }
+        const pv = rsvp.pivot(wb[0..wn]);
+        const pv_end = pv + rsvp.charLen(wb[0..wn], pv);
+        const hue = t.redHasHue();
+        var x = h.items[0].x;
+        var from: usize = 0;
+        for (h.items[0..m], 0..) |it, k| {
+            const to = ends[k];
+            const sp = il.spans[it.si];
+            const kind = spanKind(sp.style, base_kind);
+            const color = spanColor(sp.style, base_color);
+            const px_base = t.styledPx(size, kind);
+            const px_big = t.styledPx(big, kind);
+            const y = row_y - (px_big - px_base) * t.baselineFrac(kind);
+            const tall = line_h * px_big / @max(1, px_base);
+            const pw = t.measureStyledF(rvz(&zb, wb[from..to]), big, kind);
+            if (sp.style.code) t.panel(.{ .x = x - 2, .y = y - 1, .width = pw + 4, .height = tall - 1 }, t.withAlpha(t.bg_hl, 210));
+            // up to three runs: before the anchor letter, the letter itself, after it
+            const cuts = [4]usize{ from, std.math.clamp(pv, from, to), std.math.clamp(pv_end, from, to), to };
+            var cx = x;
+            for (0..3) |run| {
+                const seg = wb[cuts[run]..cuts[run + 1]];
+                if (seg.len == 0) continue;
+                const zt = rvz(&zb, seg);
+                const c = if (run == 1) t.red else if (hue) color else t.fg_dim;
+                t.textStyled(zt, cx, y, big, c, kind);
+                if (kind != .strong and (hue or run == 1)) t.textStyled(zt, cx + 0.35, y, big, c, kind); // a touch of weight
+                cx += t.measureStyledF(zt, big, kind) + t.styledGap(big, kind);
+            }
+            if (sp.style.strike) t.fillRect(@intFromFloat(x - 1), @intFromFloat(y + tall * 0.42), @intFromFloat(pw + 2), 1, t.withAlpha(color, 210));
+            if (sp.style.link) t.fillRect(@intFromFloat(x), @intFromFloat(y + tall - 4), @intFromFloat(pw), 1, t.withAlpha(t.blue, 140));
+            x += pw;
+            from = to;
+        }
+    } else {
+        for (h.items[0..m]) |it| drawHeldPiece(il, it, 0, size, line_h, base_color, base_kind);
+    }
+    for (h.items[m..h.n]) |it| drawHeldPiece(il, it, if (it.y == row_y) grow else 0, size, line_h, base_color, base_kind);
+}
+
 /// Lay out one parsed line (`il`) wrapped into `view`, honoring per-span styles. `first_indent` offsets the
 /// first row (list markers live in that gap), `hang_indent` every wrapped row — the hanging indent that
 /// keeps bullet text aligned under itself. Returns the y after the last row. Measure/draw parity: the one
@@ -6719,6 +7192,10 @@ fn renderInline(view: t.Rect, y0: f32, il: *const md.Inline, size: i32, line_h: 
     var sidx: usize = 0; // monotone span cursor (spans are ordered by offset)
 
     const n = il.text_len;
+    // RSVP: the anchored word of this line and whatever follows it are laid out here and drawn last
+    // (drawRsvpHeld). Draw pass only, and only for the one line renderMsg marked: the layout never changes.
+    const anchor: ?rsvp.Range = if (draw and rv_mark != .none) rsvp.pick(il.text[0..n], rv_mark == .before_last) else null;
+    var kept: RvHeld = .{};
     var pos: usize = 0;
     while (pos < n) {
         const c = il.text[pos];
@@ -6817,7 +7294,12 @@ fn renderInline(view: t.Rect, y0: f32, il: *const md.Inline, size: i32, line_h: 
                     w = t.measureStyledF(z, size, kind);
                 }
                 const shown = inView(view, yy, line_h);
-                if (draw and shown) drawPieceDecorated(il, sp, z, x, yy, w, size, line_h, color, kind);
+                if (draw and shown) {
+                    const off = pe - piece.len; // where this piece starts in the line
+                    const hold_it = if (anchor) |a| off >= a.start else false;
+                    if (!hold_it or !kept.add(.{ .off = off, .len = taken, .x = x, .y = yy, .w = w, .si = sidx, .mark = off < anchor.?.end }))
+                        drawPieceDecorated(il, sp, z, x, yy, w, size, line_h, color, kind);
+                }
                 x += w;
                 line_start = false;
                 const cn = @min(taken, row_text.len - row_len);
@@ -6839,6 +7321,7 @@ fn renderInline(view: t.Rect, y0: f32, il: *const md.Inline, size: i32, line_h: 
         }
         pos = wend;
     }
+    if (kept.n > 0) drawRsvpHeld(view, il, &kept, anchor.?, size, line_h, base_color, base_kind);
     if (row_len > 0 or rows == 0) {
         if (draw) captureSelLine(inView(view, yy, line_h), yy, row_x0, size, false, row_text[0..row_len]);
         yy += line_h;
@@ -7811,7 +8294,8 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const title_h = t.textH(14) + 15;
     const title_row = t.Rect{ .x = r.x, .y = tab_end, .width = r.width, .height = title_h };
     t.panel(title_row, t.bg_dark);
-    t.textClip(conv_title, @intFromFloat(r.x + 14), @intFromFloat(tab_end + 7), 14, t.fg, @intFromFloat(@max(1, r.width - 28)));
+    const rv_ctl_w: f32 = if (read_only) 0 else drawRsvpControls(store, title_row); // the RSVP box and its speed
+    t.textClip(conv_title, @intFromFloat(r.x + 14), @intFromFloat(tab_end + 7), 14, t.fg, @intFromFloat(@max(1, r.width - 28 - rv_ctl_w)));
     const progress_y = tab_end + title_h + 5;
     const progress_h = if (busy or cast_live) drawChatProgress(.{ .x = r.x, .y = progress_y, .width = r.width, .height = 0 }, status) else 0;
     const view_y = progress_y + progress_h;
@@ -7892,9 +8376,37 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
         ui.mh_mono = t.activeMonoUi();
         ui.mh_fp = fp;
     }
+    // RSVP is typing one committed row out (a reply the reader has not finished, or a replay): that row is its
+    // part on screen. A reply still being read takes that part's height, so it grows as the live reply did. A
+    // replay types into the row's own full height, so nothing else in the chat moves while it runs.
+    var rv_i: usize = std.math.maxInt(usize);
+    var rv_grow: usize = std.math.maxInt(usize); // the row whose height is its typed part's
+    var rv_text: []const u8 = "";
+    if (ui.rv_uid != 0) {
+        for (msgs, 0..) |*m, i| {
+            if (m.uid != ui.rv_uid) continue;
+            if ((m.role == .thought or toolName(m.textStr()) != null) and !rowOpen(m.uid)) {
+                ui.rv_uid = 0; // folded to a chip under the replay: nothing left to type
+                ui.rv_manual = false;
+                break;
+            }
+            rv_i = i;
+            // Never less than its first character: a row drawn with no text at all would lose its name for a frame.
+            rv_text = m.textStr()[0..@min(@max(ui.rv_show, rsvp.firstInk(m.textStr())), m.text_len)];
+            if (!ui.rv_manual) {
+                rv_grow = i;
+                if (rv_text.len != ui.rv_h_len or layout_changed) {
+                    ui.rv_h = renderMsg(view, 0, m.role, rv_text, fsz, false, false, m.imgStr());
+                    ui.rv_h_len = rv_text.len;
+                }
+            }
+            break;
+        }
+    }
+    var rv_click: u32 = 0; // a replay chip was clicked on this row (applied after the pass, so one frame agrees with itself)
     // Keep the reading cushion through stream -> committed-message transitions.
     var total: f32 = if (welcome) |w| w.offset(view) + w.content_h + 12 else 14 + MSG_LINE_H;
-    for (msgs, 0..) |_, i| total += ui.mh[i];
+    for (msgs, 0..) |_, i| total += if (i == rv_grow) ui.rv_h else ui.mh[i];
     if (stream.len > 0) {
         // re-measure the live preview only when it actually grew (it only ever grows within a step)
         const stream_fp = std.hash.Wyhash.hash(0, stream);
@@ -7968,7 +8480,7 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     const vbot = view.y + view.height;
     for (msgs, 0..) |*m, i| {
         const y0 = yy;
-        yy = y0 + ui.mh[i]; // cached height (draw + measure share layout, so this matches renderMsg's advance)
+        yy = y0 + (if (i == rv_grow) ui.rv_h else ui.mh[i]); // cached height (draw + measure share layout, so this matches renderMsg's advance)
         cur_sel_msg = std.math.maxInt(usize); // default: don't capture (tool chips etc. aren't selectable prose)
         // CULL: a message fully above or below the viewport costs nothing — skip the word-wrap+draw entirely.
         // This is the big win on long scrollback (render ~a screenful, not the whole history, every frame).
@@ -7978,7 +8490,9 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             // live) and nothing but the user's own click on the header collapses it. Excluded from the model's
             // history, so leaving it open costs nothing but screen.
             if (rowOpen(m.uid)) {
-                _ = renderMsg(view, y0, m.role, m.textStr(), fsz, true, false, m.imgStr());
+                rv_draw = if (i != rv_i) .off else if (rv_text.len >= m.text_len) .whole else .live;
+                _ = renderMsg(view, y0, m.role, if (i == rv_i) rv_text else m.textStr(), fsz, true, false, m.imgStr());
+                rv_draw = .off;
                 // copy chip: flush RIGHT and only while the row is hovered (a reasoning block has no token-cost
                 // label to its right, so a mid-row chip would read as floating).
                 if (t.hovering(t.Rect{ .x = view.x + 2, .y = y0, .width = view.width - 4, .height = yy - y0 }) and t.hovering(view)) {
@@ -7986,6 +8500,8 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
                         copyToClipboard(m.textStr());
                         markCopied();
                     }
+                    // RSVP: type this reasoning out again at the reading speed
+                    if (rsvpOn() and m.text_len > 0 and replayChip(view.x + view.width - 110, y0 + 3, i == rv_i)) rv_click = m.uid;
                 }
                 const hdr = t.Rect{ .x = view.x + 2, .y = y0, .width = view.width - 132, .height = 20 };
                 if (t.hovering(hdr) and t.hovering(view) and rl.isMouseButtonPressed(.left)) rowToggleByUser(m.uid, false);
@@ -8019,15 +8535,20 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             continue;
         }
         cur_sel_msg = i; // capture THIS message's text-line geometry for selection
+        if (i == rv_i) cur_sel_msg = std.math.maxInt(usize); // typed out by RSVP: it changes every frame, like the live reply
         cur_sel_char0 = 0;
         const mrect = t.Rect{ .x = view.x + 2, .y = y0 - 4, .width = view.width - 8, .height = yy - y0 };
-        _ = renderMsg(view, y0, m.role, m.textStr(), fsz, true, false, m.imgStr());
+        rv_draw = if (i != rv_i) .off else if (rv_text.len >= m.text_len) .whole else .live;
+        _ = renderMsg(view, y0, m.role, if (i == rv_i) rv_text else m.textStr(), fsz, true, false, m.imgStr());
+        rv_draw = .off;
         // whole-message copy chip on hover (beside the role label)
         if (m.text_len > 0 and t.hovering(mrect) and t.hovering(view)) {
             if (copyChip(view.x + view.width - 60, y0)) {
                 copyToClipboard(m.textStr());
                 markCopied();
             }
+            // RSVP: type this reply out again at the reading speed
+            if (rsvpOn() and m.role == .veil and replayChip(view.x + view.width - 110, y0, i == rv_i)) rv_click = m.uid;
         }
     }
     cur_sel_msg = std.math.maxInt(usize); // the streaming/cast-live rows change every frame — not selectable
@@ -8037,7 +8558,9 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
             ui.live_len_prev = stream.len;
             ui.live_change_t = rl.getTime();
         }
+        rv_draw = if (rsvpOn()) .live else .off; // the live reply: its last token may still be on its way
         yy = renderMsg(view, yy, .veil, stream, fsz, true, true, "");
+        rv_draw = .off;
     }
     if (cast_live) yy = renderCastLive(view, yy, status, true);
     const staged_starter = if (welcome) |w| w.draw(view, store) else false;
@@ -8064,6 +8587,22 @@ fn drawChatCenter(store: *Store, r: t.Rect, tabs: t.Rect, msgs: []const store_mo
     }
     drawSelection();
     rl.endScissorMode();
+    // RSVP replay chip: a click on the row being typed stops it (the whole row shows again); on any other row
+    // it types that row from its start.
+    if (rv_click != 0) {
+        ui.sel_msg = null; // the chip owns its press: no selection starts under it, none is left on a row that restarts
+        ui.sel_dragging = false;
+        if (ui.rv_uid == rv_click) {
+            ui.rv_uid = 0;
+            ui.rv_manual = false;
+        } else {
+            ui.rv_uid = rv_click;
+            ui.rv_manual = true;
+            ui.rv_show = 0;
+            ui.rv_play.reset();
+            ui.rv_h_len = std.math.maxInt(usize);
+        }
+    }
 
     // floating "scroll to bottom": small, minimal, semi-transparent — only while scrolled away from the bottom.
     // Drawn OUTSIDE the scissor so it floats above the messages; click snaps to the bottom + re-arms sticky
