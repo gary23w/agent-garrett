@@ -18,13 +18,15 @@
 //! Each file becomes `{name}.gsealed` beside it. File and folder names stay readable; contents do not.
 //!
 //! NOTHING IS OVERWRITTEN. A file is removed only after its sealed (or opened) copy was written whole and
-//! renamed into place. Where both a file and its sealed copy exist (a turn wrote to a chat after it was
+//! published without replacing an existing file. Where both a file and its sealed copy exist (a turn wrote to a chat after it was
 //! sealed, a delete was refused), both are left as they are and the pass says so in the log.
 //!
 //! Until the service answers a data key for an account, no public half is recorded for it and nothing of
 //! its is sealed: a service without the tool leaves every file as it is.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const private_files = @import("private_files.zig");
 const http = @import("../gateway/http.zig");
 const vthread = @import("../threads.zig"); // every thread: small Windows stack commit + a name
 const garrett = @import("../worker/garrett.zig"); // rpc: the one MCP call
@@ -111,6 +113,10 @@ fn exists(io: std.Io, path: []const u8) bool {
 
 pub const FileError = error{ Exists, NotSealed, WrongKey, Io, OutOfMemory };
 
+fn publishFile(io: std.Io, out: *std.Io.File.Atomic) FileError!void {
+    private_files.publishAtomic(io, out) catch |e| return if (e == error.PathAlreadyExists) error.Exists else error.Io;
+}
+
 /// Seal `path` to `public` as `path ++ SUFFIX`, then remove `path`. With a sealed copy already there,
 /// nothing is touched (error.Exists).
 pub fn sealFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, public: [32]u8) FileError!void {
@@ -118,8 +124,6 @@ pub fn sealFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, public: [3
     const dest = try std.fmt.allocPrint(gpa, "{s}{s}", .{ path, SUFFIX });
     defer gpa.free(dest);
     if (exists(io, dest)) return error.Exists;
-    const part = try std.fmt.allocPrint(gpa, "{s}{s}", .{ path, PART_SEAL });
-    defer gpa.free(part);
 
     const st = cwd.statFile(io, path, .{}) catch return error.Io;
     const mtime_s: i64 = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s));
@@ -138,11 +142,12 @@ pub fn sealFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, public: [3
     @memcpy(head[MAGIC.len + WRAPPED ..][0..16], &prefix);
     std.mem.writeInt(i64, head[MAGIC.len + WRAPPED + 16 ..][0..8], mtime_s, .little);
 
+    var out = cwd.createFileAtomic(io, dest, .{
+        .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600),
+    }) catch return error.Io;
+    defer out.deinit(io);
     {
-        const out = cwd.createFile(io, part, .{ .truncate = true }) catch return error.Io;
-        defer out.close(io);
-        errdefer cwd.deleteFile(io, part) catch {};
-        out.writePositionalAll(io, &head, 0) catch return error.Io;
+        out.file.writePositionalAll(io, &head, 0) catch return error.Io;
         const plain = try gpa.alloc(u8, CHUNK);
         defer gpa.free(plain);
         defer std.crypto.secureZero(u8, plain);
@@ -160,7 +165,7 @@ pub fn sealFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, public: [3
             var tag: [Aead.tag_length]u8 = undefined;
             Aead.encrypt(boxed[0..n], &tag, plain[0..n], &adFor(index, last, mtime_s), nonceFor(prefix, index), file_key);
             @memcpy(boxed[n..][0..Aead.tag_length], &tag);
-            out.writePositionalAll(io, boxed[0 .. n + Aead.tag_length], w) catch return error.Io;
+            out.file.writePositionalAll(io, boxed[0 .. n + Aead.tag_length], w) catch return error.Io;
             w += n + Aead.tag_length;
             if (last) break;
         }
@@ -168,10 +173,7 @@ pub fn sealFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, public: [3
         const after = cwd.statFile(io, path, .{}) catch return error.Io;
         if (after.size != at or after.mtime.nanoseconds != st.mtime.nanoseconds) return error.Io;
     }
-    cwd.rename(part, cwd, dest, io) catch {
-        cwd.deleteFile(io, part) catch {};
-        return error.Io;
-    };
+    try publishFile(io, &out);
     src.close(io);
     src_open = false;
     // The sealed copy is whole and in place. A refused delete leaves both; the next pass reports it.
@@ -185,8 +187,6 @@ pub fn openFile(io: std.Io, gpa: std.mem.Allocator, sealed: []const u8, kp: X255
     const cwd = std.Io.Dir.cwd();
     const dest = sealed[0 .. sealed.len - SUFFIX.len];
     if (exists(io, dest)) return error.Exists;
-    const part = try std.fmt.allocPrint(gpa, "{s}{s}", .{ dest, PART_OPEN });
-    defer gpa.free(part);
 
     const src = cwd.openFile(io, sealed, .{}) catch return error.Io;
     var src_open = true;
@@ -202,10 +202,11 @@ pub fn openFile(io: std.Io, gpa: std.mem.Allocator, sealed: []const u8, kp: X255
     const prefix: [16]u8 = head[MAGIC.len + WRAPPED ..][0..16].*;
     const mtime_s = std.mem.readInt(i64, head[MAGIC.len + WRAPPED + 16 ..][0..8], .little);
 
+    var out = cwd.createFileAtomic(io, dest, .{
+        .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600),
+    }) catch return error.Io;
+    defer out.deinit(io);
     {
-        const out = cwd.createFile(io, part, .{ .truncate = true }) catch return error.Io;
-        defer out.close(io);
-        errdefer cwd.deleteFile(io, part) catch {};
         const boxed = try gpa.alloc(u8, CHUNK + Aead.tag_length);
         defer gpa.free(boxed);
         const plain = try gpa.alloc(u8, CHUNK);
@@ -226,17 +227,14 @@ pub fn openFile(io: std.Io, gpa: std.mem.Allocator, sealed: []const u8, kp: X255
             if (last and n == CHUNK) return error.NotSealed;
             const tag: [Aead.tag_length]u8 = boxed[n..][0..Aead.tag_length].*;
             Aead.decrypt(plain[0..n], boxed[0..n], tag, &adFor(index, last, mtime_s), nonceFor(prefix, index), file_key) catch return error.WrongKey;
-            out.writePositionalAll(io, plain[0..n], w) catch return error.Io;
+            out.file.writePositionalAll(io, plain[0..n], w) catch return error.Io;
             w += n;
             if (last) break;
         }
         // The chat list orders by a file's time, so an opened chat keeps the time it had.
-        out.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, mtime_s) * std.time.ns_per_s } } }) catch {};
+        out.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, mtime_s) * std.time.ns_per_s } } }) catch {};
     }
-    cwd.rename(part, cwd, dest, io) catch {
-        cwd.deleteFile(io, part) catch {};
-        return error.Io;
-    };
+    try publishFile(io, &out);
     src.close(io);
     src_open = false;
     cwd.deleteFile(io, sealed) catch |e| log.warn("opened, but the sealed copy could not be removed ({t}): {s}", .{ e, sealed });
@@ -561,6 +559,23 @@ fn runSweep(job: Job) void {
 
 const tt = std.testing;
 
+fn testHardLink(io: std.Io, old: []const u8, new: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        // Zig 0.16's Dir.hardLink is not implemented on Windows. Keep the
+        // real alias fixture instead of dropping its assertions on NTFS.
+        const win = struct {
+            extern "kernel32" fn CreateHardLinkW(new_name: [*:0]const u16, old_name: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) i32;
+        };
+        const old_w = try std.unicode.utf8ToUtf16LeAllocZ(tt.allocator, old);
+        defer tt.allocator.free(old_w);
+        const new_w = try std.unicode.utf8ToUtf16LeAllocZ(tt.allocator, new);
+        defer tt.allocator.free(new_w);
+        if (win.CreateHardLinkW(new_w, old_w, null) == 0) return error.HardLinkFixtureFailed;
+    } else {
+        try std.Io.Dir.cwd().hardLink(old, .cwd(), new, io, .{});
+    }
+}
+
 fn neverLive(_: std.Io, _: []const u8) bool {
     return false;
 }
@@ -654,6 +669,106 @@ test "a sealed file that was cut, or changed, does not open, and nothing is ever
     const kept_sealed = try cwd.readFileAlloc(io, path ++ SUFFIX, a, .limited(1 << 20));
     defer a.free(kept_sealed);
     try tt.expectEqualSlices(u8, whole, kept_sealed);
+}
+
+test "sealing and opening leave existing part files and their hard-linked targets untouched" {
+    const io = tt.io;
+    const a = tt.allocator;
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-seal-hardlink-parts-tmp";
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/work");
+    const path = root ++ "/work/note.txt";
+    const target = root ++ "/outside-workspace.txt";
+    const marker = "an unrelated synthetic record";
+    const body = "the workspace document";
+    const kp = try X25519.KeyPair.generateDeterministic(@splat(7));
+    try cwd.writeFile(io, .{ .sub_path = path, .data = body });
+    try cwd.writeFile(io, .{ .sub_path = target, .data = marker });
+    try testHardLink(io, target, path ++ PART_SEAL);
+    try testHardLink(io, target, path ++ PART_OPEN);
+    try sealFile(io, a, path, kp.public_key);
+    try openFile(io, a, path ++ SUFFIX, kp);
+    for ([_][]const u8{ target, path ++ PART_SEAL, path ++ PART_OPEN }) |name| {
+        const kept = try cwd.readFileAlloc(io, name, a, .limited(4096));
+        defer a.free(kept);
+        try tt.expectEqualStrings(marker, kept);
+    }
+    const back = try cwd.readFileAlloc(io, path, a, .limited(4096));
+    defer a.free(back);
+    try tt.expectEqualStrings(body, back);
+}
+
+test "workspace part symlinks cannot redirect sealed or opened output" {
+    const io = tt.io;
+    const a = tt.allocator;
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-seal-symlink-parts-tmp";
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/work");
+    const path = root ++ "/work/note.txt";
+    const target = root ++ "/outside-workspace.txt";
+    const marker = "an unrelated synthetic record";
+    const body = "the workspace document";
+    const kp = try X25519.KeyPair.generateDeterministic(@splat(7));
+    try cwd.writeFile(io, .{ .sub_path = path, .data = body });
+    try cwd.writeFile(io, .{ .sub_path = target, .data = marker });
+    cwd.symLink(io, "../outside-workspace.txt", path ++ PART_SEAL, .{}) catch |e| {
+        if (builtin.os.tag == .windows and (e == error.PermissionDenied or e == error.AccessDenied)) return error.SkipZigTest;
+        return e;
+    };
+    try cwd.symLink(io, "../outside-workspace.txt", path ++ PART_OPEN, .{});
+    try sealFile(io, a, path, kp.public_key);
+    try openFile(io, a, path ++ SUFFIX, kp);
+    const kept = try cwd.readFileAlloc(io, target, a, .limited(4096));
+    defer a.free(kept);
+    try tt.expectEqualStrings(marker, kept);
+    const back = try cwd.readFileAlloc(io, path, a, .limited(4096));
+    defer a.free(back);
+    try tt.expectEqualStrings(body, back);
+}
+
+test "a destination created during output staging wins without being replaced" {
+    const io = tt.io;
+    const a = tt.allocator;
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-seal-publication-race-tmp";
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root);
+    for ([_][]const u8{ root ++ "/note.txt", root ++ "/note.txt" ++ SUFFIX }) |dest| {
+        var out = try cwd.createFileAtomic(io, dest, .{
+            .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600),
+        });
+        defer out.deinit(io);
+        try out.file.writeStreamingAll(io, "a staged conversion");
+        try cwd.writeFile(io, .{ .sub_path = dest, .data = "a newly arrived original" });
+        try tt.expectError(error.Exists, publishFile(io, &out));
+        const kept = try cwd.readFileAlloc(io, dest, a, .limited(4096));
+        defer a.free(kept);
+        try tt.expectEqualStrings("a newly arrived original", kept);
+    }
+}
+
+test "sealed and opened files are private regardless of the source mode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = tt.io;
+    const a = tt.allocator;
+    const cwd = std.Io.Dir.cwd();
+    const root = "zig-seal-private-output-tmp";
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root);
+    const path = root ++ "/note.txt";
+    try cwd.writeFile(io, .{ .sub_path = path, .data = "a synthetic workspace document" });
+    const src = try cwd.openFile(io, path, .{});
+    try src.setPermissions(io, @enumFromInt(0o644));
+    src.close(io);
+    const kp = try X25519.KeyPair.generateDeterministic(@splat(7));
+    try sealFile(io, a, path, kp.public_key);
+    const boxed = try cwd.statFile(io, path ++ SUFFIX, .{});
+    try tt.expectEqual(@as(u32, 0o600), @as(u32, @intCast(@intFromEnum(boxed.permissions))) & 0o777);
+    try openFile(io, a, path ++ SUFFIX, kp);
+    const opened = try cwd.statFile(io, path, .{});
+    try tt.expectEqual(@as(u32, 0o600), @as(u32, @intCast(@intFromEnum(opened.permissions))) & 0o777);
 }
 
 test "a pass seals the other account's chat and workspace, leaves this account's, and the owner gets them back" {
