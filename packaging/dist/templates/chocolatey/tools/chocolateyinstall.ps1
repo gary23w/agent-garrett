@@ -3,11 +3,11 @@ $cpu = (Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Contr
 switch ($cpu) {
     'AMD64' {
         $arch = 'x64'
-        $digest = 'cdcbfc0f33c63dda3a3729e87db2ea8f55fc8f1ac6c7548b8571d800c5e21a5b'
+        $digest = '909b1136e08c0d81540fa964dec25337cc597568cb537be5e08343f2b58dc8dc'
     }
     'ARM64' {
         $arch = 'arm64'
-        $digest = 'b36cbf235dbc400cc0e2ec43f907a9172a5e681cc1bdcfe4af971ddcfff21597'
+        $digest = '023e890fb44b823b59759002c7a1335ffbdbb2627f1d4e4861aedf70e94d9a82'
     }
     default { throw 'Agent Garrett requires an x64 or ARM64 device.' }
 }
@@ -18,7 +18,7 @@ if ((Test-Path -LiteralPath $key) -and !$env:ChocolateyPreviousPackageVersion) {
 $packageArgs = @{
     packageName = $env:ChocolateyPackageName
     fileType = 'exe'
-    url = "https://github.com/gary23w/agent-garrett/releases/download/v1.1.75/Agent-Garrett-1.1.75-windows-$arch-setup.exe"
+    url = "https://github.com/gary23w/agent-garrett/releases/download/v1.1.76/Agent-Garrett-1.1.76-windows-$arch-setup.exe"
     checksum = $digest
     checksumType = 'sha256'
     silentArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
