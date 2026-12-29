@@ -201,8 +201,9 @@ class TransactionTest(unittest.TestCase):
 
 class ReleaseTest(unittest.TestCase):
     def test_a_stale_draft_never_replaces_a_newer_latest(self):
-        draft = publish.Release(publish.LINUX, "v1.1.9", "abc", {"id": 7, "assets": {"pkg": "sha256:abc"}})
-        responses = [{"object": {"type": "commit", "sha": "abc"}}, {"draft": True}, {"tag_name": "v1.1.10"}]
+        commit = "a" * 40
+        draft = publish.Release(publish.LINUX, "v1.1.9", commit, {"id": 7, "assets": {"pkg": "sha256:abc"}})
+        responses = [{"object": {"type": "commit", "sha": commit}}, {"draft": True}, {"tag_name": "v1.1.10"}]
         with (patch.object(publish, "api", side_effect=responses), patch.object(draft, "inspect"),
               patch.object(publish, "output") as command, self.assertRaisesRegex(RuntimeError, "newer")):
             draft.promote()
@@ -244,6 +245,128 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(promote.call_count, 2)
                 self.assertEqual([c.args[1] for c in advance.call_args_list],
                                  [publish.DESKTOP, publish.LINUX, "scoop-agent-garrett", "homebrew-tap"])
+
+
+class TagTest(unittest.TestCase):
+    def setUp(self):
+        self.commit = "a" * 40
+        self.tag = "v2.0.0"
+        self.release = publish.Release(publish.LINUX, self.tag, self.commit,
+                                       {"id": 7, "assets": {"pkg": "sha256:abc"}})
+        self.record = {"id": 7, "target_commitish": self.commit, "tag_name": self.tag,
+                       "author": {"login": publish.OWNER}, "name": "Agent Garrett", "body": "",
+                       "draft": False, "prerelease": False,
+                       "assets": [{"name": "pkg", "digest": "sha256:abc", "state": "uploaded",
+                                   "uploader": {"login": publish.OWNER}}]}
+        self.ref_path = "git/ref/tags/" + self.tag
+        self.responses = {self.ref_path: {"object": {"type": "commit", "sha": self.commit}},
+                          "releases/7": self.record, "releases/latest": self.record}
+        self.api = self.enterContext(patch.object(publish, "api", side_effect=self.respond))
+        self.command = self.enterContext(patch.object(publish, "output"))
+
+    def respond(self, repo, path):
+        self.assertEqual(repo, publish.LINUX)
+        self.assertIn(path, self.responses, "An unexpected request must not reach the provider")
+        return self.responses[path]
+
+    def chain(self, count):
+        tags = [f"{index + 1:040x}" for index in range(count)]
+        self.responses[self.ref_path] = {"object": {"type": "tag", "sha": tags[0]}}
+        for index, sha in enumerate(tags):
+            target = ({"type": "tag", "sha": tags[index + 1]} if index + 1 < count
+                      else {"type": "commit", "sha": self.commit})
+            self.responses["git/tags/" + sha] = {"sha": sha, "object": target}
+        return tags
+
+    def assert_refused_before_release(self):
+        with self.assertRaises(RuntimeError):
+            self.release.preflight()
+        self.assertFalse(any(call.args[1].startswith("releases/") for call in self.api.call_args_list))
+        self.command.assert_not_called()
+
+    def test_lightweight_tag_uses_the_reviewed_commit(self):
+        self.assertIs(self.release.preflight(), self.record)
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         [self.ref_path, "releases/7", "releases/latest"])
+        self.command.assert_not_called()
+
+    def test_annotated_tag_preserves_release_and_asset_checks(self):
+        tags = self.chain(1)
+        self.assertIs(self.release.preflight(), self.record)
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         [self.ref_path, "git/tags/" + tags[0], "releases/7", "releases/latest"])
+        self.record["assets"][0]["digest"] = "different"
+        with self.assertRaisesRegex(RuntimeError, "release files"):
+            self.release.preflight()
+        self.command.assert_not_called()
+
+    def test_nested_annotated_tags_reach_only_the_reviewed_commit(self):
+        tags = self.chain(3)
+        self.assertIs(self.release.preflight(), self.record)
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         [self.ref_path] + ["git/tags/" + sha for sha in tags]
+                         + ["releases/7", "releases/latest"])
+        self.command.assert_not_called()
+
+    def test_wrong_terminal_commit_cannot_inspect_or_promote_a_release(self):
+        for count in (0, 1):
+            with self.subTest(annotated=count):
+                if count:
+                    tags = self.chain(count)
+                    self.responses["git/tags/" + tags[-1]]["object"]["sha"] = "b" * 40
+                else:
+                    self.responses[self.ref_path] = {"object": {"type": "commit", "sha": "b" * 40}}
+                self.api.reset_mock()
+                self.assert_refused_before_release()
+
+    def test_fetched_tag_object_must_match_the_requested_identity(self):
+        tags = self.chain(1)
+        self.responses["git/tags/" + tags[0]]["sha"] = "b" * 40
+        self.assert_refused_before_release()
+
+    def test_a_tag_cycle_is_rejected_before_refetching(self):
+        tags = self.chain(2)
+        self.responses["git/tags/" + tags[-1]]["object"] = {"type": "tag", "sha": tags[0]}
+        self.assert_refused_before_release()
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         [self.ref_path] + ["git/tags/" + sha for sha in tags])
+
+    def test_eight_tag_objects_are_allowed(self):
+        self.chain(8)
+        self.assertIs(self.release.preflight(), self.record)
+        self.assertEqual(sum(call.args[1].startswith("git/tags/") for call in self.api.call_args_list), 8)
+
+    def test_a_ninth_tag_object_is_not_requested(self):
+        tags = self.chain(9)
+        self.assert_refused_before_release()
+        self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                         [self.ref_path] + ["git/tags/" + sha for sha in tags[:8]])
+
+    def test_malformed_or_unsupported_reference_objects_are_rejected(self):
+        for value in (None, [], "tag", {}, {"type": "tree", "sha": self.commit},
+                      {"type": "blob", "sha": self.commit}, {"type": "unknown", "sha": self.commit},
+                      {"type": "commit", "sha": "../other"}, {"type": "tag", "sha": "b" * 39},
+                      {"type": "commit", "sha": None}):
+            with self.subTest(value=value):
+                self.responses[self.ref_path] = {"object": value}
+                self.api.reset_mock()
+                self.assert_refused_before_release()
+
+    def test_malformed_reference_responses_are_rejected(self):
+        for value in (None, [], "tag", {}):
+            with self.subTest(value=value):
+                self.responses[self.ref_path] = value
+                self.api.reset_mock()
+                self.assert_refused_before_release()
+
+    def test_malformed_fetched_tag_responses_are_rejected(self):
+        for value in (None, [], "tag", {}, {"sha": "b" * 40},
+                      {"sha": "0" * 39 + "1", "object": None}):
+            with self.subTest(value=value):
+                tags = self.chain(1)
+                self.responses["git/tags/" + tags[0]] = value
+                self.api.reset_mock()
+                self.assert_refused_before_release()
 
 
 if __name__ == "__main__":
