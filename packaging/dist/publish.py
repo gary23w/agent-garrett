@@ -27,6 +27,27 @@ def api(repo, path):
     return json.loads(output("gh", "api", f"repos/{OWNER}/{repo}/{path}"))
 
 
+def tag_commit(repo, tag):
+    """Resolve a lightweight tag or at most eight annotated tag objects."""
+    ref = api(repo, "git/ref/tags/" + tag)
+    require(isinstance(ref, dict), f"Invalid tag reference for {repo}")
+    obj, seen = ref.get("object"), set()
+    for depth in range(9):
+        require(isinstance(obj, dict), f"Invalid tag object for {repo}")
+        kind, sha = obj.get("type"), obj.get("sha")
+        require(kind in ("commit", "tag") and isinstance(sha, str)
+                and re.fullmatch("[0-9a-f]{40}", sha), f"Invalid tag object for {repo}")
+        if kind == "commit":
+            return sha
+        require(depth < 8 and sha not in seen, f"Tag chain is cyclic or too deep for {repo}")
+        seen.add(sha)
+        record = api(repo, "git/tags/" + sha)
+        require(isinstance(record, dict) and record.get("sha") == sha,
+                f"Unexpected tag object identity for {repo}")
+        obj = record.get("object")
+    raise RuntimeError(f"Tag chain is too deep for {repo}")
+
+
 def git(directory, *args):
     return output("git", "-C", directory, *args)
 
@@ -91,8 +112,7 @@ class Release:
                     f"Unexpected asset sizes for {self.repo}")
 
     def preflight(self):
-        ref = api(self.repo, "git/ref/tags/" + self.tag)["object"]
-        require(ref["type"] == "commit" and ref["sha"] == self.head, f"Wrong tag for {self.repo}")
+        require(tag_commit(self.repo, self.tag) == self.head, f"Wrong tag for {self.repo}")
         release = api(self.repo, f"releases/{self.number}")
         self.inspect(release, allow_draft=True)
         if release["draft"]:
