@@ -192,9 +192,7 @@ test "title bar hover follows the pointer and only a matching release clicks" {
 const InnerTab = enum { console, details, files };
 const DdKind = enum { none, provider, model, style, minutes, stack, mode, chat_provider, chat_byok, chat_model, think_provider, think_byok, think_model, prompt_provider, prompt_byok, prompt_model, sched_model, chat_role };
 
-/// catalog.providers index of Cloudflare Workers AI — the on-login default (applyCfConnectedDefault)
-/// writes it into chat_byok. Comptime so a catalog edit that drops the
-/// provider fails the build here instead of silently retargeting the login's one-click default.
+/// A catalog edit must never silently retarget the Workers AI switch.
 const WORKERS_AI_IDX: u8 = blk: {
     for (catalog.providers, 0..) |p, i| {
         if (std.mem.eql(u8, p.key, "workers-ai")) break :blk @intCast(i);
@@ -313,6 +311,7 @@ const Ui = struct {
     // Settings: chat model provider fields
     s_model: Field = .{},
     s_url: Field = .{},
+    clear_keys_confirm: bool = false,
     s_ckey: Field = .{},
     s_garrett: Field = .{}, // transient dashboard key, never persisted in desktop settings
     web_page: enum { logins, registration, connection } = .logins,
@@ -576,8 +575,6 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     var store = Store{};
     seedSettings(&store, gpa, io, data_dir, attach);
     store.family_on = familyEnvOn(gpa);
-    if (data_dir != null) updater.start();
-    defer if (data_dir != null) updater.finish();
     ui.d_name.len = seedName(&ui.d_name.buf);
 
     var poller = poller_mod.Poller{ .io = io, .gpa = gpa, .store = &store };
@@ -667,6 +664,15 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
     rl.setWindowIcon(icon);
     rl.unloadImage(icon);
 
+    if (data_dir != null) updater.start(rl.getWindowHandle());
+    var clean_quit = false;
+    defer if (data_dir != null) {
+        store.lock();
+        const automatic = store.settings_loaded and store.settings.auto_update;
+        store.unlock();
+        updater.finish(automatic and clean_quit);
+    };
+
     var tray: tray_mod.Tray = .{};
     tray.init(garrett_setup.product);
     defer tray.deinit();
@@ -731,6 +737,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
             break;
         }
         if (ui.close_req) {
+            clean_quit = true;
             exitReason(&store, "ui.close_req (tray Quit / File>Quit)");
             break;
         }
@@ -752,11 +759,13 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
             if (tray.canHide()) {
                 hideDesk(&store, &tray, gpa);
             } else {
+                clean_quit = true;
                 exitReason(&store, "close gesture with no tray icon to return to");
                 break;
             }
         }
         store.lock();
+        const auto_updates = store.settings_loaded and store.settings.auto_update;
         const online0 = store.server_online;
         const busy0 = store.chat_busy;
         const dys0 = store.settings.dyslexia;
@@ -772,6 +781,9 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
             store.goto_conv_len = 0;
         }
         store.unlock();
+        if (data_dir != null and updater.tick(updateTime(), auto_updates)) {
+            store.pushNotif("Agent Garrett update available", if (updater.isStore()) "Open Dashboard to update through Microsoft Store." else "Open Dashboard for release notes and update options.", 1);
+        }
         if (goto_len > 0) {
             store.pushChatCmd(store_mod.mkChatCmd(.select_conv, goto_buf[0..goto_len], ""));
             setTab(.chat);
@@ -1042,7 +1054,7 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
             nap.ms(HIDDEN_SLEEP_MS); // NOT io.sleep: the UI thread must never park on the runtime (nap.zig)
             continue;
         }
-        // Locked until the Agent Garrett sign-in: no page is drawn, and the keyboard reaches the sign-in field only.
+        // Show the splash until the server confirms a sign-in or local mode.
         const locked = appLocked(&store);
         if (locked and inAppSettings() and !ui.web_refresh) {
             resetWebForm();
@@ -1050,7 +1062,6 @@ pub fn runApp(data_dir: ?[]const u8, attach: ?AttachTarget) !void {
         }
         if (locked and ui.focus != .s_garrett) ui.focus = .none;
         handleKeys(&store);
-        applyCfConnectedDefault(&store);
 
         // DROP-TO-ATTACH: a file dropped onto the Chat tab becomes the next send's image attachment (v1 = one
         // image). isFileDropped is per-frame global state, so poll it here (not focus-gated); the FilePathList is
@@ -1737,6 +1748,10 @@ fn seedName(buf: []u8) usize {
 
 fn seedSettings(store: *Store, gpa: std.mem.Allocator, io: std.Io, pinned: ?[]const u8, attach: ?AttachTarget) void {
     seedChatDefaults(store);
+    if (builtin.os.tag == .linux) {
+        store.mesh_os = std.c.getenv("MESHTOR_GARRETT_SOCKET") != null or
+            if (std.Io.Dir.cwd().access(io, "/usr/local/lib/meshtor/garrett_tools.py", .{})) true else |_| false;
+    }
     if (std.c.getenv("NL_TOOL_MAP")) |p| {
         const value = std.mem.span(p);
         store.settings.tool_map = value.len > 0 and value[0] != '0' and !std.ascii.eqlIgnoreCase(value, "off");
@@ -1957,6 +1972,7 @@ fn pumpTray(store: *Store, tray: *tray_mod.Tray, gpa: std.mem.Allocator) void {
 /// the switch, that keypress also queued a character; swallow it so "2" doesn't type a literal '2' into the
 /// input it just focused.
 fn setTab(tabv: Tab) void {
+    if (ui.tab == .settings and tabv != .settings) discardModelKeys();
     if (inAppSettings() and tabv != .settings) {
         resetWebForm();
         ui.web_refresh = true;
@@ -2401,7 +2417,7 @@ fn drawTabbar(store: *Store) void {
     const sw: f32 = @floatFromInt(rl.getScreenWidth());
     t.fillRect(0, TITLE_H, @intFromFloat(sw), TAB_H, t.bg_dark);
     t.hline(0, TITLE_H + TAB_H - 1, @intFromFloat(sw), t.border);
-    const labels = [_][:0]const u8{ "Dashboard", "Chat", "Tasks", "Swarm", waitingLabel("Settings", sentinelWaiting(store)) };
+    const labels = [_][:0]const u8{ if (updater.recommended()) "Dashboard (update)" else "Dashboard", "Chat", "Tasks", "Swarm", waitingLabel("Settings", sentinelWaiting(store)) };
     const tabs = [_]Tab{ .dashboard, .chat, .scheduled, .swarm, .settings };
     var widths: [labels.len]f32 = undefined;
     for (labels, 0..) |label, i| widths[i] = t.tabW(label);
@@ -2424,6 +2440,7 @@ fn drawTabbar(store: *Store) void {
 
 // -------------------------------------------------------------------------------- Settings > App
 
+const credits_page = 7;
 const app_page = 6;
 const agent_page = 5;
 const web_rows = 6;
@@ -2433,6 +2450,7 @@ fn inAppSettings() bool {
 }
 
 fn selectSettingsPage(page: usize) void {
+    if (ui.settings_page == 1 and page != 1) discardModelKeys();
     if (ui.settings_page == app_page and page != app_page) resetWebForm();
     if (page == app_page and ui.settings_page != app_page) ui.web_refresh = true;
     if (page == agent_page and ui.settings_page != agent_page) ui.agent_enter = true;
@@ -2708,13 +2726,127 @@ fn drawAppSettings(store: *Store, x: f32, top: f32, w: f32) f32 {
 
 // -------------------------------------------------------------------------------- dashboard
 
+fn updateTime() i64 {
+    return @intFromFloat(@max(0, rl.getTime()));
+}
+
+fn openUpdateLink(store: *Store, url: []const u8) void {
+    if (!store.tryPushCmd(store_mod.mkCmd(.open_url, "", url)))
+        store.pushNotif("Link not opened", "The app is busy. Please try again.", 2);
+}
+
+fn drawDesktopConnection(store: *Store, x: f32, top: f32, width: f32) f32 {
+    store.lock();
+    const mesh = store.mesh_os;
+    const state = store.desktop_check;
+    const online = store.server_online and store.settings.token_len != 0;
+    store.unlock();
+    var y = settingSection(x, top, width, if (mesh) "MESHTOR OS" else "NEOVIM");
+    const guide: [:0]const u8 = if (mesh)
+        "Choose desktop and browser access in the MeshTor launcher. Enable code editing there to work in Neovim. Review edits and save with :w. Stop control ends access."
+    else
+        "Open a file in Neovim on this device or another one. For another device, forward its loopback port 7101 privately over SSH. Keep the editor off the public network.";
+    y += textWrapped(guide, x, y, 13, t.fg, width) + 8;
+    if (!mesh) {
+        const launch: [:0]const u8 = if (builtin.os.tag == .windows)
+            "$env:GARRETT_NVIM='127.0.0.1:7101'; .\\garrett.exe --desk"
+        else
+            "GARRETT_NVIM=127.0.0.1:7101 garrett --desk";
+        y += textWrapped("Run the editor command in your project. Replace example.txt with your file. Quit Garrett, then run the Garrett command with nvim on your PATH. You decide when to save edits.", x, y, 12, t.fg_dim, width) + 10;
+        var buttons = AccountButtons{ .x = x, .y = y, .width = width };
+        if (appAction(&buttons, "Copy editor command", t.blue, true, .tonal)) {
+            copyToClipboard("nvim --listen 127.0.0.1:7101 example.txt");
+            store.pushNotif("Editor command copied", "Run it on the device with your file.", 1);
+        }
+        if (appAction(&buttons, "Copy Garrett command", t.blue, true, .tonal)) {
+            copyToClipboard(launch);
+            store.pushNotif("Garrett command copied", if (builtin.os.tag == .windows) "Run in PowerShell from the Garrett folder." else "Run in a terminal on this device.", 1);
+        }
+        y = buttons.y + t.BTN_MD + t.GAP;
+    }
+    const label: [:0]const u8 = if (state == .checking) "Checking..." else if (mesh) "Test MeshTor control" else "Test Neovim";
+    var row = AccountButtons{ .x = x, .y = y, .width = width };
+    if (appAction(&row, label, t.blue, online and state != .checking, .solid)) {
+        store.lock();
+        store.desktop_check = .checking;
+        store.unlock();
+        if (!store.tryPushCmd(store_mod.mkCmd(.check_desktop, "", ""))) {
+            store.lock();
+            store.desktop_check = .idle;
+            store.unlock();
+            store.pushNotif("Check not started", "Try again in a moment.", 2);
+        }
+    }
+    y = row.y + t.BTN_MD + t.GAP;
+    const status: [:0]const u8 = if (!online) "Waiting for the local server." else switch (state) {
+        .idle, .checking => "",
+        .connected => if (mesh) "Desktop control responded. Tor is ready." else "Neovim responded. Ask Garrett to read a visible buffer.",
+        .waiting_for_tor => "Desktop control responded. Tor is still connecting.",
+        .empty_editor => "Neovim responded. Open a file in a visible window.",
+        .unavailable => if (mesh) "Control unavailable. Check access in the MeshTor launcher." else "No response. Check the listener, private forwarding and GARRETT_NVIM on the server.",
+    };
+    if (status.len > 0) y += textWrapped(status, x, y, 13, if (state == .connected) t.green else t.fg_dim, width) + 6;
+    return y + t.GAP;
+}
+
+fn drawUpdatePanel(store: *Store, x: f32, y: f32, width: f32) f32 {
+    const action = updater.action();
+    const latest = updater.latest();
+    const current = updater.version();
+    const managed = updater.isStore();
+    const title: [:0]const u8 = if (latest.len != 0)
+        t.z("Update recommended   v{s}  to  {s}", .{ current, latest })
+    else if (managed and updater.recommended())
+        "Update recommended in Microsoft Store"
+    else if (current.len != 0)
+        t.z("Agent Garrett  v{s}", .{current})
+    else
+        "Agent Garrett";
+    const link: [:0]const u8 = if (managed) "Store listing" else "Release notes";
+    const bw = t.btnW(action.label, t.BTN_MD);
+    const lw = t.btnW(link, t.BTN_MD);
+    const pad: f32 = 12;
+    const inner = @max(1, width - 2 * pad);
+    const right = bw + lw + 8;
+    const stacked = inner < right + 390;
+    const tw = if (stacked) inner else inner - right - pad;
+    const left = x + pad;
+    const top = y + pad;
+    const split = inner < right;
+    const buttons_h = t.BTN_MD + (if (split) t.BTN_MD + 6 else 0);
+    const line = top + t.textH(14) + 5;
+    t.hline(@intFromFloat(x), @intFromFloat(y), @intFromFloat(width), if (updater.recommended()) t.blue else t.border);
+    t.textClip(title, @intFromFloat(left), @intFromFloat(top), 14, t.heading(), @intFromFloat(tw));
+    const bottom = line + textWrapped(updater.status(), left, line, 12, t.fg_dim, tw);
+    const bx = if (stacked) left else x + width - pad - right;
+    const by = if (stacked) bottom + 8 else top;
+    if (t.buttonSolid(.{ .x = bx, .y = by, .width = @min(inner, bw), .height = t.BTN_MD }, action.label, t.blue, action.does != .nothing)) switch (action.does) {
+        .check => updater.manualCheck(updateTime()),
+        .install => updater.installNow(),
+        .store => openUpdateLink(store, updater.STORE_UPDATES),
+        .downloads => openUpdateLink(store, updater.DOWNLOADS),
+        .nothing => {},
+    };
+    const more = t.Rect{ .x = if (split) left else bx + bw + 8, .y = if (split) by + t.BTN_MD + 6 else by, .width = @min(inner, lw), .height = t.BTN_MD };
+    if (t.button(more, link, t.blue, true)) openUpdateLink(store, if (managed) updater.STORE_PAGE else updater.RELEASES);
+    const end = @max(bottom, by + buttons_h) + pad;
+    t.hline(@intFromFloat(x), @intFromFloat(end), @intFromFloat(width), t.border);
+    return end + t.GAP;
+}
+
 fn drawDashboard(store: *Store, body: t.Rect) void {
     const pad: f32 = t.PAD;
     var y: f32 = body.y + pad;
     const x: f32 = body.x + pad;
     const colw: f32 = body.width - pad * 2;
     t.text(t.z("Dashboard", .{}), @intFromFloat(x), @intFromFloat(y), 20, t.heading());
-    y += 38;
+    const uw = t.btnW("Updates", t.rowH());
+    if (colw >= uw + 160 and t.buttonGhost(.{ .x = x + colw - uw, .y = y, .width = uw, .height = t.rowH() }, "Updates", t.blue, true)) {
+        setTab(.settings);
+        selectSettingsPage(4);
+    }
+    y += @max(38, t.rowH() + 6);
+    if (updater.recommended()) y = drawUpdatePanel(store, x, y, colw);
 
     store.lock();
     const online = store.server_online;
@@ -2810,43 +2942,14 @@ fn refreshMemStat() void {
     }
 }
 
-/// Consume the poller's pending→connected Cloudflare flag: the ONE moment a login this session landed.
-/// Defaults the chat onto Workers AI (the user asked for exactly this by logging in) following the "Use
-/// built-in for chat" write pattern — settings under lock, then .save_settings + a toast outside it.
-/// The model is the live list's first entry when the poller has already fetched it, else the catalog's
-/// bootstrap default; either way the Settings dropdown swaps to the live list as it lands.
-fn applyCfConnectedDefault(store: *Store) void {
-    var model: [96]u8 = undefined;
-    var model_len: usize = 0;
-    {
-        store.lock();
-        defer store.unlock();
-        if (!store.cf_just_connected) return;
-        store.cf_just_connected = false;
-        const mid: []const u8 = if (store.cf_model_count > 0)
-            store.cf_models[0][0..store.cf_model_lens[0]]
-        else
-            catalog.defaults.cf_model;
-        const s = &store.settings;
-        // A login is the Cloudflare default's switch: the box in Settings > Models reads checked from here on.
-        applyCfDefaultLocked(store, mid);
-        model_len = s.chat_model_len;
-        @memcpy(model[0..model_len], s.chat_model[0..model_len]);
-    }
-    store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
-    var body: [128]u8 = undefined;
-    const msg = std.fmt.bufPrint(&body, "{s} - switch any time in Settings", .{model[0..model_len]}) catch "switch any time in Settings";
-    store.pushNotif("Chat: Workers AI", msg, 1);
-}
-
 /// THE CLOUDFLARE DEFAULT, applied (caller holds the store lock): chat on Workers AI through the login, one model
 /// for every role. `model` replaces the chat model when given; with null, a model that is already a Workers AI one
 /// (`@cf/...`) is kept and any other is replaced by the live list's first entry, else the catalog's default.
 fn applyCfDefaultLocked(store: *Store, model: ?[]const u8) void {
     const s = &store.settings;
     s.cf_default = 1;
-    s.chat_kind = 1;
-    s.chat_byok = WORKERS_AI_IDX;
+    s.setKindFor(0, 1);
+    s.setByokFor(0, WORKERS_AI_IDX);
     s.chat_unified = true;
     const keep = model == null and std.mem.startsWith(u8, s.chat_model[0..s.chat_model_len], "@cf/");
     if (keep) return;
@@ -4583,7 +4686,7 @@ fn drawModelsHint(store: *Store, p: *const @TypeOf(catalog.providers[0]), x: f32
         const n = store.cf_model_count;
         store.unlock();
         if (connected and n > 0) {
-            t.text(t.z("{d} models - live from your Cloudflare account", .{n}), @intFromFloat(x), @intFromFloat(y), 11, CF_ORANGE);
+            t.text(t.z("{d} live models plus the catalog", .{n}), @intFromFloat(x), @intFromFloat(y), 11, CF_ORANGE);
             return;
         }
     }
@@ -4599,10 +4702,6 @@ fn agoStr(buf: []u8, secs: i64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}d ago", .{@divTrunc(s, 86400)}) catch "recently";
 }
 
-/// PUBLIC URL (CLOUDFLARE TUNNEL) — the rows under a connected login in Settings: the switch, one line
-/// of state, and the URL in its own box with Copy / Open. The server owns every decision (owner-only,
-/// registration closed, provisioning through the account); this only shows the snapshot and sends the
-/// flip. The switch is disabled while a flip is in flight so it cannot be double-sent.
 const GarrettSnap = struct {
     seen: bool = false,
     managed: bool = false,
@@ -4664,7 +4763,6 @@ fn drawSignIn(store: *Store) void {
         t.text(t.z("Checking your sign-in...", .{}), @intFromFloat(x), @intFromFloat(y), 14, t.fg_dim);
         return;
     }
-    y = helpPara("Sign in to open your workspace.", x, y, colw) + t.GAP;
     y = drawBrowserSignIn(store, x, y, colw);
     if (g.err_len > 0) y = helpPara(g.errStr(), x, y, colw);
     // Signed out, Settings is not reachable, and a program the sentinel froze still waits for its owner.
@@ -4676,21 +4774,31 @@ fn drawSignIn(store: *Store) void {
     _ = drawSentinelCases(store, local.rows[0 .. local.n - local.settled().len], x, y, colw, .here);
 }
 
-/// The browser sign-in: one button, and what it is waiting for. Returns the y below.
+/// The splash offers local mode too. In Settings the user is already in local mode.
 fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    store.lock();
+    const pending = store.garrett_login_pending;
+    const mode = store.mode;
+    store.unlock();
+    const why = modeLocked(mode);
     var y = y0;
-    const pending = blk: {
-        store.lock();
-        defer store.unlock();
-        break :blk store.garrett_login_pending;
-    };
-    const label = t.z("Sign in with Agent Garrett", .{});
+    if (!mode.private) {
+        const intro = if (why == null) "Sign in through your browser or use your own model without a Garrett account." else "Sign in to open your workspace.";
+        y = helpPara(intro, x, y, colw) + t.GAP;
+    }
+    const label = "Sign in with Agent Garrett";
     const bh: f32 = 40;
     const bw = @min(colw, t.btnW(label, bh) + 28);
     // Enabled while pending too: a browser tab that was closed never reports back, and a second click
     // simply opens a fresh sign-in.
     if (t.buttonSolid(.{ .x = x, .y = y, .width = bw, .height = bh }, label, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_login, "", ""));
     y += bh + t.GAP;
+    if (!mode.private) {
+        if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, "Local mode", t.blue, why == null)) requestMode(store, true);
+        y += bh + t.GAP;
+        y = helpPara(why orelse "Choose your model or switch back in Settings > Models.", x, y, colw) + t.GAP;
+        if (!pending) return y;
+    }
     return helpPara(if (pending) "Waiting for the sign-in in your browser... (click again to retry)" else "Opens Agent Garrett in your browser. Nothing to copy or paste.", x, y, colw) + t.GAP;
 }
 
@@ -4709,24 +4817,65 @@ fn privateMode(store: *Store) bool {
 /// until the server has answered for every change sent; from then on its answer is.
 var route_view: inference.Routing = .{};
 var route_sent: u32 = 0;
-var route_at: f64 = 0;
+var route_rejected = false;
 
 fn routingSnap(store: *Store) inference.Routing {
     store.lock();
     defer store.unlock();
-    if (route_sent == store.routing_done) return store.routing;
-    if (rl.getTime() - route_at < 90) return route_view;
-    route_sent = store.routing_done; // an answer that never came: back to what the server last said
-    return store.routing;
+    return if (route_sent == store.routing_done) store.routing else route_view;
 }
 
-/// Send one change, and show `after` meanwhile.
 fn changeRouting(store: *Store, after: *const inference.Routing, what: []const u8, value: []const u8) void {
+    switch (store.queueRouting(store_mod.mkCmd(.garrett_routing, what, value))) {
+        .queued => route_sent +%= 1,
+        .replaced => {},
+        .full => {
+            route_rejected = true;
+            store.pushNotif("Model stack unchanged", "The app is busy. Please try again.", 2);
+            return;
+        },
+    }
+    route_rejected = false;
     route_view = after.*;
-    route_sent +%= 1;
-    route_at = rl.getTime();
-    store.pushCmd(store_mod.mkCmd(.garrett_routing, what, value));
     ui.input_active = true;
+}
+
+test "rapid role edits keep the newest complete table, preserve renames and leave no phantom save on a full queue" {
+    const s = try std.testing.allocator.create(Store);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    const old = route_view;
+    const sent = route_sent;
+    const rejected = route_rejected;
+    const active = ui.input_active;
+    defer {
+        route_view = old;
+        route_sent = sent;
+        route_rejected = rejected;
+        ui.input_active = active;
+    }
+    route_sent = 0;
+    var r: inference.Routing = .{ .read = true };
+    setModel(s, &r, null, "first");
+    setModel(s, &r, .thinking, "second");
+    setModel(s, &r, .prompting, "third");
+    try std.testing.expectEqual(@as(u32, 1), route_sent);
+    try std.testing.expectEqualStrings("first\nsecond\nthird", s.popCmd().?.textStr());
+    try std.testing.expectEqualStrings("second", routingSnap(s).chosen.get(.thinking));
+    saveStack(s, &r, "Personal", "");
+    saveStack(s, &r, "Work", "Personal");
+    setModel(s, &r, .thinking, "fourth");
+    setModel(s, &r, .thinking, "fifth");
+    try std.testing.expectEqual(@as(u32, 4), route_sent);
+    try std.testing.expectEqualStrings("Personal\n\nfirst\nsecond\nthird", s.popCmd().?.textStr());
+    try std.testing.expectEqualStrings("Work\nPersonal\nfirst\nsecond\nthird", s.popCmd().?.textStr());
+    try std.testing.expectEqualStrings("Work\nWork\nfirst\nfifth\nthird", s.popCmd().?.textStr());
+    s.routing_done = route_sent;
+    s.routing = r;
+    while (s.tryPushCmd(store_mod.mkCmd(.refresh_now, "", ""))) {}
+    setModel(s, &r, .thinking, "lost");
+    try std.testing.expectEqual(route_sent, s.routing_done);
+    try std.testing.expectEqualStrings("fifth", routingSnap(s).chosen.get(.thinking));
 }
 
 /// The hosted models a turn started now runs on, for a label.
@@ -4931,8 +5080,8 @@ const ChoiceRow = struct {
     }
     fn choice(self: *ChoiceRow, label: [:0]const u8, w: f32, on: bool) bool {
         const r = self.next(w);
-        if (!on) t.panel(r, t.bg_dark);
-        return t.tab(r, label, on);
+        if (r.width < t.btnW(label, r.height)) return t.tab(r, label, on);
+        return t.buttonEx(r, label, t.blue, true, if (on) .solid else .tonal);
     }
     fn bottom(self: *const ChoiceRow) f32 {
         return self.y + t.rowH();
@@ -4948,35 +5097,55 @@ test "choices keep to their row's width and go on below" {
     try std.testing.expectEqual(@as(f32, 300), row.next(900).width);
 }
 
-/// The models in use, one line for each kind of request, every model on it a click away.
+/// Each model is shown once. Role buttons stay in the same columns even
+/// when a preset becomes a custom mix or the server reports limited access.
 fn drawStackModels(store: *Store, r: *inference.Routing, x: f32, y0: f32, colw: f32) f32 {
+    const pad: f32 = 10;
+    const gap: f32 = 6;
+    const inner = @max(1, colw - pad * 2);
+    const bh = t.rowH();
+    const min_btn = @max(t.btnW("All roles", bh), t.btnW("Prompting", bh));
+    const compact = inner < min_btn * 4 + gap * 3 + 210;
+    const columns: usize = if (!compact or inner >= min_btn * 4 + gap * 3) 4 else if (inner >= min_btn * 2 + gap) 2 else 1;
+    const ncols: f32 = @floatFromInt(columns);
+    const rows: f32 = @floatFromInt(4 / columns);
+    const bw = if (compact) @max(1, (inner + gap) / ncols - gap) else @min(min_btn + 14, (inner - 210 + gap) / 4 - gap);
+    const name_w = if (compact) inner else inner - (bw + gap) * 4 - 10;
+    const name_h = t.textH(14) + 4 + t.textH(11);
+    const controls_h = (bh + gap) * rows - gap;
+    const h = 2 * pad + (if (compact) name_h + pad + controls_h else @max(name_h, controls_h));
     var y = y0;
-    var w: f32 = 0; // one width for all, so the same model stands in the same column on every line
-    for (r.all()) |*m| w = @max(w, t.tabW(t.z("{s}", .{m.id.str()})) + 8);
-    for (0..1 + inference.ROLES.len) |k| {
-        const role: ?inference.Role = if (k == 0) null else inference.ROLES[k - 1];
-        const name = if (role) |one| one.name() else "Everything";
-        const what = if (role) |one| one.does() else "One model for all three below.";
-        t.text(name, @intFromFloat(x), @intFromFloat(y), 13, t.fg);
-        const nw: f32 = @floatFromInt(t.measure(name, 13));
-        t.textClip(what, @intFromFloat(x + nw + 14), @intFromFloat(y + t.textH(13) - t.textH(11)), 11, t.comment, @intFromFloat(@max(1, colw - nw - 14)));
-        y += t.textH(13) + 8;
-        const now = if (role) |one| r.chosen.get(one) else r.chosen.same();
-        var row = ChoiceRow{ .x = x, .y = y, .width = colw };
-        for (0..r.n_models) |i| {
-            const m = r.list[i];
-            const on = std.mem.eql(u8, m.id.str(), now);
-            const spot = row.next(w);
-            if (!on) t.panel(spot, t.bg_dark);
-            const hit = t.tab(spot, t.z("{s}", .{m.id.str()}), on);
-            if (!m.available) t.hline(@intFromFloat(spot.x + 12), @intFromFloat(spot.y + spot.height / 2), @intFromFloat(@max(1, spot.width - 24)), t.comment);
-            if (hit and !on) {
-                if (m.available) setModel(store, r, role, m.id.str()) else store.pushNotif(m.id.str(), if (m.note.len > 0) m.note.str() else "This model is not available to your account.", 2);
-            }
+    for (r.all()) |*m| {
+        const id = m.id.str();
+        var used: usize = 0;
+        for (inference.ROLES) |role| {
+            if (std.mem.eql(u8, id, r.chosen.get(role))) used += 1;
         }
-        y = row.bottom() + 6;
-        if (now.len > 0 and role != null and !r.offered(now)) y = helpPara(t.z("{s} is not offered right now. Until it is, this runs on {s}.", .{ now, GENERAL_MODEL }), x, y, colw) + 4;
-        y += t.GAP;
+        const box = t.Rect{ .x = x, .y = y, .width = colw, .height = h };
+        const active = used > 0;
+        t.panelBordered(box, if (active) t.bg_dark else t.bg, if (active) t.blue else t.border);
+        const left = x + pad;
+        const ty = y + (if (compact) pad else (h - name_h) / 2);
+        t.textClip(id, @intFromFloat(left), @intFromFloat(ty), 14, if (active) t.heading() else t.fg, @intFromFloat(name_w));
+        const note: []const u8 = if (m.note.len > 0) m.note.str() else if (!r.offered(id)) "Uses General until available" else if (used == 3) "All three roles" else if (used > 0) t.z("{d} of 3 roles", .{used}) else "Select a role";
+        t.textClip(note, @intFromFloat(left), @intFromFloat(ty + t.textH(14) + 4), 11, if (active and !r.offered(id)) t.orange else t.comment, @intFromFloat(name_w));
+        const bx = if (compact) left else x + colw - pad - 4 * (bw + gap) + gap;
+        const by = if (compact) ty + name_h + pad else y + (h - bh) / 2;
+        for (0..4) |k| {
+            const role: ?inference.Role = if (k == 0) null else inference.ROLES[k - 1];
+            const label = if (role) |one| one.name() else "All roles";
+            const on = if (role) |one| std.mem.eql(u8, r.chosen.get(one), id) else used == 3;
+            const spot = t.Rect{
+                .x = bx + @as(f32, @floatFromInt(k % columns)) * (bw + gap),
+                .y = by + @as(f32, @floatFromInt(k / columns)) * (bh + gap),
+                .width = bw,
+                .height = bh,
+            };
+            const hit = if (bw < t.btnW(label, bh)) t.tab(spot, label, on) else t.buttonEx(spot, label, if (k == 0) t.green else t.blue, true, if (on) .solid else .tonal);
+            if (t.hovering(spot)) t.tip(spot, if (role) |one| one.does() else "Use this model for coding, thinking and prompting.");
+            if (hit and !on) setModel(store, r, role, id);
+        }
+        y += h + 8;
     }
     return y;
 }
@@ -5009,32 +5178,46 @@ fn hostedModelField(store: *Store, x: f32, y0: f32, w: f32) f32 {
 fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     var r = routingSnap(store);
     var y = settingSection(x, y0, colw, "MODEL STACKS");
-    y = helpPara("A stack says which model does what in your chats, tasks and swarms. Pick one, or click a model to change it. Every click is saved and counts from your next message.", x, y, colw) + t.GAP;
     if (!r.read) {
         y = helpPara("Reading your models from the local server...", x, y, colw) + t.GAP;
     } else {
+        store.lock();
+        const pending = route_sent != store.routing_done;
+        const failed = route_rejected or store.routing_failed;
+        store.unlock();
+        const status: [:0]const u8 = if (pending) "Saving..." else if (failed) "Save failed" else if (route_sent > 0) "Saved" else "Autosave on";
+        const sw: f32 = @floatFromInt(t.measure(status, 12));
+        if (colw > sw + 140) t.text(status, @intFromFloat(x + colw - sw), @intFromFloat(y0 + 12), 12, if (pending) t.blue else if (failed) t.red else t.green);
         var row = ChoiceRow{ .x = x, .y = y, .width = colw };
         for (0..r.count()) |i| {
             const at = stackAt(&r, i);
-            if (row.choice(at.label, t.tabW(at.label) + 12, at.in_use)) useStack(store, &r, i);
+            if (row.choice(at.label, t.btnW(at.label, t.rowH()) + 6, at.in_use)) {
+                if (!at.in_use) ui.focus = .none;
+                useStack(store, &r, i);
+            }
         }
         const own = r.unnamed();
         const full = r.n_stacks == inference.Routing.STACKS;
-        if (own) _ = row.choice("Your own mix", t.tabW("Your own mix") + 12, true);
-        // It stands in the row, not below it: the first click on a model makes a mix, and the models must not move then.
-        if (!full or own) {
-            const new: [:0]const u8 = if (own) "Save as a stack" else "+ New stack";
-            if (t.buttonGhost(row.next(t.btnW(new, t.rowH()) + 8), new, t.blue, !full)) newStack(store, &r);
+        const new: [:0]const u8 = if (own) "+ Save mix" else "+ New stack";
+        const nw = @max(t.btnW("+ New stack", t.rowH()), t.btnW("+ Save mix", t.rowH()));
+        if (t.button(row.next(nw), new, t.green, !full)) newStack(store, &r);
+        y = row.bottom() + 12;
+        if (r.stack.len > 0) {
+            y = drawStackName(store, &r, x, y, colw);
+        } else {
+            ui.stacks.follow("");
+            if (ui.focus == .s_stack) ui.focus = .none;
+            const top = y;
+            t.text(if (own) "Custom mix" else "Assign models", @intFromFloat(x), @intFromFloat(y), 14, t.heading());
+            y = helpPara(if (own and full) "Delete a stack to save this mix under a name." else if (own) "Your changes apply to the next message. Save this mix to name it and use it again." else "Pick a role beside a model, or choose All roles. Your changes apply to the next message.", x, y + t.textH(14) + 6, colw);
+            y = @max(y + t.GAP, top + t.labelH() + t.FIELD_H + 6 + t.GAP);
         }
-        y = row.bottom() + t.GAP * 2;
-        if (own and full) y = helpPara("You have as many stacks as there can be. Delete one to save this.", x, y, colw) + t.GAP;
-        if (r.stack.len > 0) y = drawStackName(store, &r, x, y, colw);
         y = drawStackModels(store, &r, x, y, colw);
-        if (!r.known) y = helpPara(t.z("Agent Garrett could not be asked which models your account can use. Until it answers, everything runs on {s}.", .{GENERAL_MODEL}), x, y, colw) + t.GAP;
-        for (r.all()) |*m| {
-            if (m.available and m.note.len == 0) continue;
-            y = helpPara(t.z("{s}: {s}{s}", .{ m.id.str(), if (m.available) "" else "not available. ", m.note.str() }), x, y, colw) + 4;
+        var desc: [224]u8 = undefined;
+        if (!r.chosen.eql(&r.in_use)) {
+            y = helpPara("Your selection is kept. Roles without access use the general model until access is available.", x, y, colw) + 4;
         }
+        y = helpPara(t.z("Next message uses {s}.", .{r.in_use.describe(&desc)}), x, y, colw) + t.GAP;
         const see = "Usage and billing";
         if (t.button(.{ .x = x, .y = y, .width = t.btnW(see, t.BTN_MD) + 20, .height = t.BTN_MD }, see, t.blue, true)) openUsage(store);
         y += t.BTN_MD + t.GAP * 2;
@@ -5049,18 +5232,19 @@ fn drawGarrettModels(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 
 /// Settings > Models in private mode (shown as local mode), above the provider settings: what it means, and what was found to run on.
 fn drawPrivateMode(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    var y = settingSection(x, y0, colw, "LOCAL MODE IS ON");
+    modeRow(store, x, &y, t.btnW("local mode: OFF", 32));
+    return helpPara("This computer remembers your mode and models. Chats and swarms use the provider below. Tasks keep their own model. Account services and signed-in tools can still contact Agent Garrett.", x, y, colw) + t.GAP;
+}
+
+fn drawModelDiscovery(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     store.lock();
     const found = store.sources;
     const busy = store.sources_busy;
     const cf_on = store.cf_oauth_connected;
     const set = store.settings;
     store.unlock();
-    var y = settingSection(x, y0, colw, "LOCAL MODE IS ON");
-    y = helpPara("Chats and swarms send their model requests to the model you choose below, not to Agent Garrett. A task uses the model it was saved with. Signing in, your usage and account details, and the tools of a signed-in account still reach Agent Garrett.", x, y, colw) + 6;
-    y = helpPara("Chats made in local mode show only in local mode. What the app remembers is shared by both modes, and so is any chat of your account that you continue here. Your tasks are shared too: after you switch back, they run on Agent Garrett.", x, y, colw) + t.GAP;
-    modeRow(store, x, &y, t.btnW("local mode: OFF", 32));
-
-    y = settingSection(x, y, colw, "MODELS FOUND HERE");
+    var y = settingSection(x, y0, colw, "MODELS FOUND HERE");
     const again: [:0]const u8 = if (busy) "Looking..." else "Look again";
     if (t.button(.{ .x = x, .y = y, .width = t.btnW("Look again", t.BTN_MD) + 20, .height = t.BTN_MD }, again, t.blue, !busy)) {
         store.lock();
@@ -5104,6 +5288,7 @@ fn drawPrivateMode(store: *Store, x: f32, y0: f32, colw: f32) f32 {
 
 /// Run the chat, and the swarms and tasks that follow it, on a model found here.
 fn useSource(store: *Store, s: *const inference.Sources.Source, model: []const u8) void {
+    discardModelKeys();
     store.lock();
     if (s.kind == .cloudflare) applyCfDefaultLocked(store, null) else inference.seat(&store.settings, s, model);
     store.unlock();
@@ -5903,99 +6088,6 @@ fn drawGarrettRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     }
     y = helpPara("Your plan, deployed agents, persistent memory, API keys, and agent settings stay in Garrett. Signing out here does not delete cloud agents or cancel billing. Website and identity protection keep running with the app closed on eligible plans.", x, y, colw) + t.GAP;
     if (g.err_len > 0) y = helpPara(g.errStr(), x, y, colw) + t.GAP;
-    return y;
-}
-
-fn drawCfTunnelRows(store: *Store, x: f32, y0: f32, colw: f32) f32 {
-    var y = y0;
-    var seen = false;
-    var on = false;
-    var live = false;
-    var busy = false;
-    var admin = false;
-    var access = false;
-    var published = false;
-    var sb: [24]u8 = undefined;
-    var sn: usize = 0;
-    var ub: [200]u8 = undefined;
-    var un: usize = 0;
-    var eb: [160]u8 = undefined;
-    var en: usize = 0;
-    var use_domain = false;
-    {
-        store.lock();
-        defer store.unlock();
-        seen = store.cf_tun_seen;
-        on = store.cf_tun_on;
-        live = store.cf_tun_live;
-        busy = store.cf_tun_busy;
-        admin = store.cf_tun_admin;
-        access = store.cf_tun_access;
-        published = store.cf_tun_published;
-        use_domain = store.cf_tun_use_domain;
-        sn = @min(store.cf_tun_state_len, sb.len);
-        @memcpy(sb[0..sn], store.cf_tun_state[0..sn]);
-        un = @min(store.cf_tun_url_len, ub.len);
-        @memcpy(ub[0..un], store.cf_tun_url[0..un]);
-        en = @min(store.cf_tun_err_len, eb.len);
-        @memcpy(eb[0..en], store.cf_tun_err[0..en]);
-    }
-    flabel(x, y, "PUBLIC URL (CLOUDFLARE TUNNEL)");
-    y += 16;
-    if (!seen) {
-        t.text(t.z("checking...", .{}), @intFromFloat(x), @intFromFloat(y + 6), 12, t.comment);
-        return y + 30;
-    }
-    const is_on = on or live or busy;
-    const sw_label: [:0]const u8 = if (is_on) "Close tunnel" else "Tunnel unavailable";
-    const sw = t.btnW(sw_label, t.BTN_MD);
-    const sw_color = if (live) t.green else if (busy) t.orange else t.fg_dim;
-    if (t.button(.{ .x = x, .y = y, .width = sw, .height = t.BTN_MD }, sw_label, sw_color, admin and is_on and !busy)) {
-        store.pushCmd(store_mod.mkCmd(.cf_tunnel_off, "", ""));
-    }
-    const line: [:0]const u8 = if (!admin)
-        t.z("Only the administrator can manage public access.", .{})
-    else if (live and access)
-        t.z("live - only your Cloudflare email can open it (Access)", .{})
-    else if (live and !use_domain)
-        t.z("live - a confidential address only you are shown; this app's login is the gate", .{})
-    else if (live)
-        t.z("live - protected by this app's login", .{})
-    else if (busy and std.mem.eql(u8, sb[0..sn], "publishing"))
-        t.z("registered - waiting for Cloudflare to publish the address (a few seconds)...", .{})
-    else if (busy)
-        t.z("{s}...", .{sb[0..sn]})
-    else if (en > 0)
-        t.z("{s}", .{eb[0..en]})
-    else
-        t.z("Off. New public tunnels are unavailable.", .{});
-    const line_color = if (en > 0 and !live and !busy) t.red else t.comment;
-    t.textClip(line, @intFromFloat(x + sw + 12), @intFromFloat(y + 8), 12, line_color, @intFromFloat(colw - sw - 12));
-    y += t.BTN_MD + 8;
-    const cl = t.z("Copy", .{});
-    const cw = t.btnW(cl, t.BTN_MD);
-    const ol = t.z("Open", .{});
-    const ow = t.btnW(ol, t.BTN_MD);
-    const box = t.Rect{ .x = x, .y = y, .width = colw - cw - ow - 2 * t.GAP, .height = t.FIELD_H };
-    t.panelBordered(box, t.bg, t.border);
-    if (un > 0)
-        t.textClip(t.z("{s}", .{ub[0..un]}), @intFromFloat(box.x + 8), @intFromFloat(box.y + (box.height - 12) / 2), 12, CF_ORANGE, @intFromFloat(box.width - 16))
-    else
-        t.text(t.z("no url yet", .{}), @intFromFloat(box.x + 8), @intFromFloat(box.y + (box.height - 12) / 2), 12, t.comment);
-    if (t.button(.{ .x = box.x + box.width + t.GAP, .y = y, .width = cw, .height = t.BTN_MD }, cl, t.blue, un > 0)) {
-        var cb: [201]u8 = undefined;
-        @memcpy(cb[0..un], ub[0..un]);
-        cb[un] = 0;
-        rl.setClipboardText(cb[0..un :0]);
-    }
-    if (t.button(.{ .x = box.x + box.width + t.GAP + cw + t.GAP, .y = y, .width = ow, .height = t.BTN_MD }, ol, t.blue, un > 0)) {
-        store.pushCmd(store_mod.mkCmd(.open_url, "", ub[0..un]));
-    }
-    y += t.FIELD_H + 8;
-    if (live and !published) {
-        t.textClip(t.z("Cloudflare's resolver has not published this address yet - give it a minute before opening it", .{}), @intFromFloat(x), @intFromFloat(y), 11, t.orange, @intFromFloat(colw));
-        y += 16;
-    }
     return y;
 }
 
@@ -12183,15 +12275,46 @@ test "the mode switch says why it cannot be used" {
     try std.testing.expect(std.mem.startsWith(u8, modeLocked(.{}).?, "Not available"));
 }
 
-/// The switch between the two ways the app can run, a row like any other. The local server holds the mode and remembers
-/// it, so the row follows its last answer, never the click alone.
+/// Both the splash and Settings wait for the server to accept and remember the change.
+fn requestMode(store: *Store, private: bool) void {
+    discardModelKeys();
+    if (!store.tryPushCmd(store_mod.mkCmd(.garrett_mode, if (private) "private" else "hosted", "")))
+        store.pushNotif("Mode unchanged", "The app is busy. Try again in a moment.", 2);
+}
+
 fn modeRow(store: *Store, x: f32, y: *f32, w: f32) void {
     store.lock();
     const m = store.mode;
     store.unlock();
     const why = modeLocked(m);
     const what = why orelse if (m.private) "chats run on your own models. turn it off to go back to Agent Garrett." else "chats run on Agent Garrett. turn it on to run them on your own models.";
-    if (settingRowIf(x, y, w, if (m.private) "local mode: ON" else "local mode: OFF", m.private, what, why == null)) store.pushCmd(store_mod.mkCmd(.garrett_mode, if (m.private) "hosted" else "private", ""));
+    if (settingRowIf(x, y, w, if (m.private) "local mode: ON" else "local mode: OFF", m.private, what, why == null)) requestMode(store, !m.private);
+}
+
+test "Local mode opens the workspace on confirmation and switching back requires a Garrett sign-in" {
+    const s = try std.testing.allocator.create(Store);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{ .garrett_seen = true, .mode = .{ .known = true, .can_change = true } };
+    try std.testing.expect(appLocked(s));
+    requestMode(s, true);
+    const local = s.popCmd().?;
+    try std.testing.expectEqual(store_mod.CmdKind.garrett_mode, local.kind);
+    try std.testing.expectEqualStrings("private", local.idStr());
+    try std.testing.expect(appLocked(s)); // a failed request must leave the splash in place
+
+    for ([_]bool{ false, true }) |signed_in| {
+        s.mode.private = true;
+        s.garrett_managed = true;
+        s.garrett_deployed = signed_in;
+        try std.testing.expect(!appLocked(s));
+        requestMode(s, false);
+        const hosted = s.popCmd().?;
+        try std.testing.expectEqual(store_mod.CmdKind.garrett_mode, hosted.kind);
+        try std.testing.expectEqualStrings("hosted", hosted.idStr());
+        try std.testing.expect(!appLocked(s));
+        s.mode.private = false;
+        try std.testing.expectEqual(!signed_in, appLocked(s));
+    }
 }
 
 fn datasetOn(store: *Store) bool {
@@ -12255,6 +12378,37 @@ test "how long a recording has run is said in the largest units that fit" {
     try std.testing.expectEqualStrings("2 d 4 h", spanText(&b, 2 * 86400 + 4 * 3600 + 59));
 }
 
+const project_url = "https://github.com/gary23w/agent-garrett";
+const credit_links = [_]struct { label: [:0]const u8, description: []const u8, url: []const u8 }{
+    .{ .label = "Star on GitHub", .description = "Open the repository and select Star to bookmark Agent Garrett.", .url = project_url },
+    .{ .label = "Join Discord", .description = "Meet other users, ask questions and share your setup.", .url = "https://discord.gg/UkYYtJtE49" },
+    .{ .label = "Contribute", .description = "Report a bug, suggest an improvement or find an open issue to work on.", .url = project_url ++ "/issues" },
+};
+
+fn drawCredits(store: *Store, x: f32, y0: f32, colw: f32) f32 {
+    var y = settingSection(x, y0, colw, "PROJECT CREDITS");
+    t.drawMark(x + 22, y + 22, 22, false);
+    t.textClip("Agent Garrett", @intFromFloat(x + 58), @intFromFloat(y), 20, t.heading(), @intFromFloat(@max(1, colw - 58)));
+    const byline_y = y + t.textH(20) + 5;
+    y = @max(y + 48, byline_y + textWrapped("Built by gary23w and the open source community.", x + 58, byline_y, 13, t.fg_dim, @max(1, colw - 58))) + 16;
+    y = settingSection(x, y, colw, "GET INVOLVED");
+    var w: f32 = 0;
+    for (credit_links) |link| w = @max(w, t.btnW(link.label, t.BTN_MD) + 16);
+    const stacked = colw < w + 240;
+    for (credit_links, 0..) |link, i| {
+        const box = t.Rect{ .x = x, .y = y, .width = @min(w, colw), .height = t.BTN_MD };
+        if (t.buttonEx(box, link.label, t.blue, true, if (i == 0) .solid else .tonal)) {
+            if (!store.tryPushCmd(store_mod.mkCmd(.open_url, "", link.url)))
+                store.pushNotif("Link not opened", "The app is busy. Please try again.", 2);
+        }
+        if (t.hovering(box)) t.tip(box, link.url);
+        const inset = if (stacked) 0 else w + 16;
+        const top = if (stacked) y + t.BTN_MD + 8 else y + (t.BTN_MD - t.textH(13)) / 2;
+        y = @max(y + t.BTN_MD, top + textWrapped(link.description, x + inset, top, 13, t.fg_dim, @max(1, colw - inset))) + 16;
+    }
+    return helpPara("Links open in your browser. The desktop harness is released under the MIT License.", x, y, colw);
+}
+
 fn drawSettings(store: *Store, frame: t.Rect) void {
     const pad: f32 = t.PAD;
     const colw = @max(1, @min(frame.width - pad * 2, 800));
@@ -12262,7 +12416,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     ui.settings_colw = colw;
     t.text(t.z("Settings", .{}), @intFromFloat(x), @intFromFloat(frame.y + t.PAD), 24, t.heading());
     t.textClip("Make Agent Garrett feel like yours.", @intFromFloat(x), @intFromFloat(frame.y + t.PAD + t.textH(24) + t.GAP), 13, t.fg_dim, @intFromFloat(colw));
-    const pages = [_][:0]const u8{ "General", "Models", "Connection", if (datasetOn(store)) "Data (recording)" else "Data", "Updates", waitingLabel("Agent", sentinelWaiting(store)), "App" };
+    const pages = [_][:0]const u8{ "General", "Models", "Connection", if (datasetOn(store)) "Data (recording)" else "Data", "Updates", waitingLabel("Agent", sentinelWaiting(store)), "App", "Credits" };
     t.setBlockClicks(ui.open_dd != .none);
     var nx = x;
     var ny = frame.y + t.PAD + t.textH(24) + t.GAP + t.textH(13) + t.GAP;
@@ -12306,16 +12460,10 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     var y: f32 = body.y + 8 - ui.settings_scroll;
     if (ui.settings_page == app_page) y = drawAppSettings(store, x, y, @max(1, colw - 14));
     if (ui.settings_page == agent_page) y = drawAgentPage(store, x, y, colw);
+    if (ui.settings_page == credits_page) y = drawCredits(store, x, y, colw);
     if (ui.settings_page == 4) {
         y = settingSection(x, y, colw, "APP UPDATES");
-        y += @as(f32, @floatFromInt(drawMemText(updater.status(), x, y, 12, t.fg, colw))) * 16 + 12;
-        const update = updater.action();
-        if (t.button(.{ .x = x, .y = y, .width = @max(180, t.btnW(update.label, t.BTN_MD)), .height = t.BTN_MD }, update.label, t.red, update.does != .nothing)) switch (update.does) {
-            .check, .install => updater.launch(update.does == .install),
-            .store => store.pushCmd(store_mod.mkCmd(.open_url, "", updater.STORE_UPDATES)),
-            .nothing => {},
-        };
-        y += t.BTN_MD + 20;
+        y = drawUpdatePanel(store, x, y, colw);
     }
     store.lock();
     const dd = store.settings.dataDir();
@@ -12328,6 +12476,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     @memcpy(hostb[0..hostn], store.settings.host[0..hostn]);
     const settings_loaded = store.settings_loaded;
     const tok_n = store.settings.token_len;
+    const auto_on = store.settings.auto_update;
     const notify_on = store.settings.notify;
     const speed_on = store.settings.speed_mode;
     const dys_on = store.settings.dyslexia;
@@ -12391,6 +12540,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                 @memcpy(s.host[0..hn2], hs[0..hn2]);
                 s.host_len = @intCast(hn2);
                 if (p >= 1) s.port = p; // 0/garbage = keep the current port rather than saving a dead target
+                store.desktop_check = .idle;
                 s.target_pinned = false; // a target the user typed is theirs: persisted like any other from here on
                 store.unlock();
                 store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
@@ -12422,6 +12572,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         y += 42; // clear the 34px field + gap
         if (tok_n > 0) t.text(t.z("connected - a token is set ({d} chars, auto-loaded from the server)", .{tok_n}), @intFromFloat(x), @intFromFloat(y), 12, t.green);
         y += 34;
+        y = drawDesktopConnection(store, x, y, colw);
     }
     if (ui.settings_page == 0) {
         // TEXT SIZE label (also feeds the shared chip width below). A global draw-time scale (90/100/112/125%);
@@ -12435,6 +12586,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         // ONE chip width for every toggle, so the column is flush and all descriptions align. (Each toggle used to
         // size itself, which left a ragged left edge and descriptions starting at eight different x positions.)
         var tog_w: f32 = 0;
+        tog_w = @max(tog_w, t.btnW("Auto update: OFF", 32));
         tog_w = @max(tog_w, t.btnW(t.z("notifications: OFF", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("speed mode: OFF", .{}), 32));
         tog_w = @max(tog_w, t.btnW(t.z("dyslexia mode: OFF", .{}), 32));
@@ -12446,6 +12598,27 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         tog_w = @max(tog_w, t.btnW(t.z("tool map: OFF", .{}), 32));
         tog_w = @max(tog_w, t.btnW("local mode: OFF", 32));
         tog_w = @max(tog_w, t.btnW(size_name, 32));
+
+        y = settingSection(x, y, colw, "UPDATES");
+        const update_text: [:0]const u8 = if (updater.isStore())
+            "Check Microsoft Store while Garrett is open. Windows manages installation."
+        else if (updater.phase.load(.acquire) == .disabled)
+            "Use Settings > Updates for downloads."
+        else if (updater.checksOnly())
+            "Check at startup and every six hours. Dashboard will let you know when to update this installation."
+        else
+            "Check at startup and every six hours. Download verified updates and install on Quit. See Dashboard to restart sooner.";
+        if (settingRowIf(x, &y, tog_w, if (auto_on) "Auto update: ON" else "Auto update: OFF", auto_on, update_text, settings_loaded)) {
+            store.lock();
+            store.settings.auto_update = !auto_on;
+            store.unlock();
+            if (!store.tryPushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""))) {
+                store.lock();
+                store.settings.auto_update = auto_on;
+                store.unlock();
+                store.pushNotif("Auto update unchanged", "The app is busy. Try again in a moment.", 2);
+            }
+        }
 
         // ---- APPEARANCE & ACCESSIBILITY -------------------------------------------------------------------
         y = settingSection(x, y, colw, "APPEARANCE & ACCESSIBILITY");
@@ -12551,43 +12724,11 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     if (ui.settings_page == 1) y = if (private) drawPrivateMode(store, x, y, colw) else drawGarrettModels(store, x, y, colw);
     if (private and ui.settings_page == 1) {
         y = settingSection(x, y, colw, "CHAT MODEL");
-        t.text(t.z("the Chat tab talks through this provider - its swarm casts use it too", .{}), @intFromFloat(x), @intFromFloat(y), 11, t.comment);
-        y += 20;
-
-        // CHAT ENGINE: the server brain (default + recommended) vs the retired local fallback. IMPORTANT COPY
-        // LESSON: in client mode the SERVER brain STILL runs every tool on THIS machine (delegation) — the old
-        // label sold "tools in your environment" as the LOCAL option's advantage, which misled the user into
-        // opting out of the server path right after it became the primary one.
-        {
-            const cur = blk_ce: {
-                store.lock();
-                defer store.unlock();
-                break :blk_ce store.settings.server_chat;
-            };
-            // Full-row hit area: the label sits well past the 18px box, so a 22px-wide rect made only the tiny box
-            // clickable — clicking the label did nothing, which read as a "stuck" / policy-blocked switch.
-            // CONTRACT: t.checkbox returns TRUE ON CLICK (the caller flips), NOT the new value. The previous
-            // shape here (`nv = t.checkbox(...); if (nv != cur)`) treated the click flag as the value — so every
-            // UN-clicked frame with the box CHECKED saw nv(false) != cur(true) and FORCED server_chat off:
-            // opening Settings silently killed server mode, and turning it on lasted exactly one frame. That
-            // was the whole "cannot click the input on or off / stuck in client mode" bug.
-            if (t.checkbox(.{ .x = x, .y = y, .width = colw, .height = 22 }, t.z("Use server chat (recommended)", .{}), cur)) {
-                const nv = !cur;
-                store.lock();
-                store.settings.server_chat = nv;
-                store.unlock();
-                store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
-                store.pushNotif(if (nv) "Chat: server brain" else "Chat: local fallback engine", if (nv) "the brain runs in the backend; every tool still executes on this machine" else "the RETIRED local engine - use only if the server is unreachable", if (nv) 1 else 0);
-            }
-            y += 30;
-            y = helpPara("Tools run on this machine. Turn this off only to use the legacy local fallback.", x, y, colw) + 16;
-        }
         const half = (colw - 10) / 2;
 
         // THE CLOUDFLARE DEFAULT (Settings.cf_default) and the custom setup beside it. On, the chat runs on Workers AI
         // through the Cloudflare login with one model for every role, and this page shows that model and the login
-        // only. Off is a custom setup: a provider, an account and a key, and per-role models. A login made in this
-        // desk turns it on (applyCfConnectedDefault); not decided yet, it reads on for a chat already on Workers AI.
+        // only. Logging in alone never replaces a selected model.
         var unified = true;
         var cf_on = false;
         {
@@ -12601,6 +12742,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
         // (coding) model so each panel starts identical, then the user tunes them; saveSettings' loadKey then loads
         // each role's key. The Cloudflare default is one model by definition, so the box is held while it is on.
         if (t.checkboxEx(.{ .x = x, .y = y, .width = colw, .height = 22 }, t.z("Use one model for every role", .{}), unified or cf_on, !cf_on, "The Cloudflare default uses one model for every role. Turn it off below for a custom setup: your own provider, key and per-role models.")) {
+            discardModelKeys();
             const nv = !unified;
             store.lock();
             store.settings.chat_unified = nv;
@@ -12612,18 +12754,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
             store.pushNotif(if (nv) "One model for everything" else "Per-role models", if (nv) "coding, thinking and prompting all use the model below, unless your server publishes its own" else "thinking + prompting start on the coding model; pick a provider below to override either", 1);
         }
         y += 30;
-        if (t.checkbox(.{ .x = x, .y = y, .width = colw, .height = 22 }, t.z("Use Cloudflare Workers AI (default)", .{}), cf_on)) {
-            store.lock();
-            if (cf_on) store.settings.cf_default = 2 else applyCfDefaultLocked(store, null);
-            store.unlock();
-            store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
-            store.pushNotif(if (cf_on) "Custom model setup" else "Chat: Cloudflare Workers AI", if (cf_on) "choose a provider, a key and per-role models below" else "one Workers AI model for every role, through your Cloudflare login", 1);
-        }
-        y += 30;
-        y = helpPara(if (cf_on)
-            "On: the chat runs on your Cloudflare login with one Workers AI model for every role, and there is nothing else to set up. Logging in with Cloudflare turns this on. Turn it off for a custom setup."
-        else
-            "Off: a custom setup. Choose any provider below, Cloudflare included, with your own key and per-role models.", x, y, colw) + 12;
+        if (cf_on) y = helpPara("All roles use Workers AI. To choose another provider, turn off the Cloudflare option below.", x, y, colw) + t.GAP;
         if (cf_on) {
             const model_disp: []const u8 = if (cmn > 0) cmb[0..cmn] else "(pick a model)";
             selector(.{ .x = x, .y = y, .width = half, .height = 48 }, t.z("MODEL", .{}), model_disp, .chat_model);
@@ -12672,6 +12803,10 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                 if (t.buttonSolid(.{ .x = x, .y = y, .width = t.btnW(sem_label, t.BTN_MD), .height = t.BTN_MD }, sem_label, t.blue, true)) {
                     store.lock();
                     const s = &store.settings;
+                    if (!std.mem.eql(u8, ui.s_url.str(), s.chatBase())) {
+                        s.clearKeyFor(0);
+                        wipeModelKey(&ui.s_ckey);
+                    }
                     const mn = @min(ui.s_model.len, s.chat_model.len);
                     @memcpy(s.chat_model[0..mn], ui.s_model.buf[0..mn]);
                     s.chat_model_len = @intCast(mn);
@@ -12706,7 +12841,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                     ui.focus = .none;
                 }
                 y += 58;
-                const hint = if (ol_n > 0) t.z("{d} models installed on this machine", .{ol_n}) else t.z("Ollama not reachable - showing common models", .{});
+                const hint = if (ol_n > 0) t.z("{d} installed models plus the catalog", .{ol_n}) else t.z("Ollama not detected. Showing the full catalog.", .{});
                 t.text(hint, @intFromFloat(x), @intFromFloat(y), 11, t.comment);
                 y += 20;
             } else {
@@ -12716,6 +12851,26 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                 y += 58;
             }
         }
+
+        if (!cf_on) {
+            if (chat_kind != 0)
+                y = drawModelKey(store, x, y, colw, 0, chat_kind, chat_byok, cmb[0..cmn], chat_key_n != 0, &ui.s_ckey, .s_ckey);
+            if (!unified) {
+                y = chatRolePanel(store, x, y, colw, half, ol_n, 1, "THINKING MODEL", "Plans work and summarizes long conversations.", .think_provider, .think_byok, .think_model, &ui.s_tkey, .s_tkey);
+                y = chatRolePanel(store, x, y, colw, half, ol_n, 2, "PROMPTING MODEL", "Chooses the next step.", .prompt_provider, .prompt_byok, .prompt_model, &ui.s_pkey, .s_pkey);
+            }
+        }
+        y = drawClearModelKeys(store, x, y, colw);
+        y = settingSection(x, y, colw, "CLOUDFLARE");
+        if (t.checkbox(.{ .x = x, .y = y, .width = colw, .height = 22 }, t.z("Use my Cloudflare login for every role", .{}), cf_on)) {
+            discardModelKeys();
+            store.lock();
+            if (cf_on) store.settings.cf_default = 2 else applyCfDefaultLocked(store, null);
+            store.unlock();
+            store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
+            store.pushNotif(if (cf_on) "Custom model setup" else "Chat: Cloudflare Workers AI", if (cf_on) "choose a provider, a key and per-role models below" else "one Workers AI model for every role, through your Cloudflare login", 1);
+        }
+        y += 30;
 
         // LOG IN WITH CLOUDFLARE (OAuth) — one browser grant buys Workers AI, the live model list, and the
         // R2 chat backup; the token lives server-side and auto-refreshes. Drawn ALWAYS, like the web app's
@@ -12784,7 +12939,6 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                     store.pushCmd(store_mod.mkCmd(.oauth_cf_logout, "", ""));
                 }
                 y += 44;
-                y = drawCfTunnelRows(store, x, y, colw);
             } else if (block_len > 0) {
                 // The server moved off the port its OAuth redirect names (src/main.zig): a button here would end on
                 // Cloudflare's own error page, so say why and what to do instead.
@@ -12835,29 +12989,38 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
                 }
                 y += 44;
             }
-
-            // API key (BYOK only — local needs none, custom uses this too)
-            if (chat_kind != 0) {
-                const key_hint: [:0]const u8 = if (chat_kind == 1 and std.mem.eql(u8, catalog.providers[@min(chat_byok, catalog.providers.len - 1)].key, "huggingface")) t.z("hf_... (a Hugging Face fine-grained token with Inference Providers access)", .{}) else if (chat_kind == 1 and catalog.providers[@min(chat_byok, catalog.providers.len - 1)].needs_account) t.z("your Cloudflare API token (Workers AI)", .{}) else t.z("API KEY (stored in the OS-protected local store, never plaintext)", .{});
-                flabel(x, y, key_hint);
-                y += 14;
-                const sk_label = t.z("Save key", .{});
-                const skw = t.btnW(sk_label, t.BTN_MD);
-                textField(.{ .x = x, .y = y, .width = colw - 240, .height = t.FIELD_H }, &ui.s_ckey, ui.focus == .s_ckey, "sk-...", .s_ckey);
-                if (t.button(.{ .x = x + colw - 240 + t.GAP, .y = y, .width = skw, .height = t.BTN_MD }, sk_label, t.blue, ui.s_ckey.len > 0)) {
-                    store.pushChatCmd(store_mod.mkChatCmd(.save_key, "", ui.s_ckey.str()));
-                    ui.s_ckey.clear();
-                    ui.focus = .none;
-                }
-                if (chat_key_n > 0) t.text(t.z("key set ({d} chars)", .{chat_key_n}), @intFromFloat(x + colw - 240 + t.GAP + skw + 12), @intFromFloat(y + 10), 12, t.green);
-                y += 48;
-            }
-            // MODEL TRIO: the thinking + prompting override panels — shown only when the user split the models out.
-            if (!unified) {
-                y = chatRolePanel(store, x, y, colw, half, ol_n, 1, "THINKING MODEL", "sets the plan, the bar for done, and what survives compaction", .think_provider, .think_byok, .think_model, &ui.s_tkey, .s_tkey, "think");
-                y = chatRolePanel(store, x, y, colw, half, ol_n, 2, "PROMPTING MODEL", "writes the next instruction each step — small context, go cheap", .prompt_provider, .prompt_byok, .prompt_model, &ui.s_pkey, .s_pkey, "prompt");
-            }
         }
+        y = drawModelDiscovery(store, x, y, colw);
+        y = settingSection(x, y, colw, "CHAT ENGINE");
+        // CHAT ENGINE: the server brain (default + recommended) vs the retired local fallback. IMPORTANT COPY
+        // LESSON: in client mode the SERVER brain STILL runs every tool on THIS machine (delegation) — the old
+        // label sold "tools in your environment" as the LOCAL option's advantage, which misled the user into
+        // opting out of the server path right after it became the primary one.
+        {
+            const cur = blk_ce: {
+                store.lock();
+                defer store.unlock();
+                break :blk_ce store.settings.server_chat;
+            };
+            // Full-row hit area: the label sits well past the 18px box, so a 22px-wide rect made only the tiny box
+            // clickable — clicking the label did nothing, which read as a "stuck" / policy-blocked switch.
+            // CONTRACT: t.checkbox returns TRUE ON CLICK (the caller flips), NOT the new value. The previous
+            // shape here (`nv = t.checkbox(...); if (nv != cur)`) treated the click flag as the value — so every
+            // UN-clicked frame with the box CHECKED saw nv(false) != cur(true) and FORCED server_chat off:
+            // opening Settings silently killed server mode, and turning it on lasted exactly one frame. That
+            // was the whole "cannot click the input on or off / stuck in client mode" bug.
+            if (t.checkbox(.{ .x = x, .y = y, .width = colw, .height = 22 }, t.z("Use server chat (recommended)", .{}), cur)) {
+                const nv = !cur;
+                store.lock();
+                store.settings.server_chat = nv;
+                store.unlock();
+                store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", ""));
+                store.pushNotif(if (nv) "Chat: server brain" else "Chat: local fallback engine", if (nv) "the brain runs in the backend; every tool still executes on this machine" else "the RETIRED local engine - use only if the server is unreachable", if (nv) 1 else 0);
+            }
+            y += 30;
+            y = helpPara("Tools run on this machine. Turn this off only to use the legacy local fallback.", x, y, colw) + 16;
+        }
+        y = helpPara("Local chats appear only in local mode. Both modes share memory and tasks. When you switch back, tasks use Agent Garrett.", x, y, colw);
         y += 8;
     }
     if (ui.settings_page == 3) {
@@ -12868,8 +13031,10 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
     ui.settings_h = (y + 24 + ui.settings_scroll) - body.y;
     rl.endScissorMode();
     t.setInteractionClip(null);
-    if (ui.settings_page == app_page) {
-        ui.settings_scroll = vScrollbar(body, ui.settings_h + 24, ui.settings_scroll, &ui.settings_drag, &ui.settings_grab);
+    if (ui.settings_page == app_page or ui.settings_page == 1 or ui.settings_page == credits_page) {
+        var scroll_view = body;
+        if (ui.settings_page != app_page) scroll_view.width += 14;
+        ui.settings_scroll = vScrollbar(scroll_view, ui.settings_h + 24, ui.settings_scroll, &ui.settings_drag, &ui.settings_grab);
     } else ui.settings_drag = false;
 
     // draw the open chat dropdown LAST so its option list sits on top of the fields below it (and outside
@@ -12881,7 +13046,7 @@ fn drawSettings(store: *Store, frame: t.Rect) void {
 
 /// The catalog provider indices usable as a BYOK cloud chat provider: needs a key AND a real https base
 /// (skips ollama/local, cloudflare-resolved, and mock). Fills `out`, returns the count.
-fn byokProviderList(out: *[16]usize) usize {
+fn byokProviderList(out: *[catalog.providers.len]usize) usize {
     var n: usize = 0;
     for (catalog.providers, 0..) |p, i| {
         if (n >= out.len) break;
@@ -12896,7 +13061,7 @@ fn byokProviderList(out: *[16]usize) usize {
 /// Render one MODEL-TRIO override role's provider/model/key controls (thinking or prompting) below the base
 /// (coding) block, reusing the same selector/textField widgets via the role's own DdKinds + key Field. Returns
 /// the new y. Supports Local + BYOK (a custom endpoint stays a coding-only option). role is 1 (thinking) or 2.
-fn chatRolePanel(store: *Store, x: f32, y_in: f32, colw: f32, half: f32, ol_n: usize, role: u8, title: [:0]const u8, sub: [:0]const u8, dd_prov: DdKind, dd_byok: DdKind, dd_model: DdKind, key_field: *Ui.Field, key_focus: Ui.Focus, save_role: [:0]const u8) f32 {
+fn chatRolePanel(store: *Store, x: f32, y_in: f32, colw: f32, half: f32, ol_n: usize, role: u8, title: [:0]const u8, sub: [:0]const u8, dd_prov: DdKind, dd_byok: DdKind, dd_model: DdKind, key_field: *Ui.Field, key_focus: Ui.Focus) f32 {
     var y = y_in;
     var kind: u8 = 0;
     var byok: u8 = 0;
@@ -12947,26 +13112,98 @@ fn chatRolePanel(store: *Store, x: f32, y_in: f32, colw: f32, half: f32, ol_n: u
         const p = &catalog.providers[@min(byok, catalog.providers.len - 1)];
         drawModelsHint(store, p, x + half + 10, y + 18);
     } else if (kind == 0) {
-        const hint = if (ol_n > 0) t.z("{d} models installed on this machine", .{ol_n}) else t.z("Ollama not reachable - showing common models", .{});
+        const hint = if (ol_n > 0) t.z("{d} installed models plus the catalog", .{ol_n}) else t.z("Ollama not detected. Showing the full catalog.", .{});
         t.text(hint, @intFromFloat(x + half + 10), @intFromFloat(y + 18), 11, t.comment);
     }
     y += 58;
-    // API KEY (BYOK only) — saved under THIS role's provider slug (shared with any role on the same provider)
-    if (kind == 1) {
-        flabel(x, y, t.z("API KEY (stored in the OS-protected local store, never plaintext)", .{}));
-        y += 14;
-        const sk_label = t.z("Save key", .{});
-        const skw = t.btnW(sk_label, t.BTN_MD);
-        textField(.{ .x = x, .y = y, .width = colw - 240, .height = t.FIELD_H }, key_field, ui.focus == key_focus, "sk-...", key_focus);
-        if (t.button(.{ .x = x + colw - 240 + t.GAP, .y = y, .width = skw, .height = t.BTN_MD }, sk_label, t.blue, key_field.len > 0)) {
-            store.pushChatCmd(store_mod.mkChatCmd(.save_key, save_role, key_field.str()));
-            key_field.clear();
-            ui.focus = .none;
-        }
-        if (keyn > 0) t.text(t.z("key set ({d} chars)", .{keyn}), @intFromFloat(x + colw - 240 + t.GAP + skw + 12), @intFromFloat(y + 10), 12, t.green);
-        y += 48;
-    }
+    if (kind == 1) return drawModelKey(store, x, y, colw, role, kind, byok, modelbuf[0..model_n], keyn != 0, key_field, key_focus);
     return y;
+}
+
+fn wipeModelKey(f: *Ui.Field) void {
+    std.crypto.secureZero(u8, &f.buf);
+    f.clear();
+}
+
+fn discardModelKeys() void {
+    for ([_]*Ui.Field{ &ui.s_ckey, &ui.s_tkey, &ui.s_pkey }) |f| wipeModelKey(f);
+    ui.clear_keys_confirm = false;
+    switch (ui.focus) {
+        .s_ckey, .s_tkey, .s_pkey => ui.focus = .none,
+        else => {},
+    }
+}
+
+fn drawModelKey(store: *Store, x: f32, y0: f32, w: f32, role: u8, kind: u8, byok: u8, model: []const u8, saved: bool, f: *Ui.Field, focus: Ui.Focus) f32 {
+    const p = &catalog.providers[@min(byok, catalog.providers.len - 1)];
+    const provider = if (kind == 2) "Custom endpoint" else if (std.mem.eql(u8, p.key, "openai")) "OpenAI" else p.label;
+    const title = t.z("{s} {s}", .{ provider, if (kind == 1 and p.needs_account) "API token" else "API key" });
+    var slot: [40]u8 = undefined;
+    store.lock();
+    const s = &store.settings;
+    const ready = kind == s.kindFor(role) and byok == s.byokFor(role) and
+        (kind != 2 or std.mem.eql(u8, ui.s_url.str(), s.chatBase()));
+    const slug = chat_mod.roleKeySlug(&slot, s, role);
+    store.unlock();
+    const label = if (saved) "Replace key" else "Save key";
+    const bw = t.btnW(label, t.FIELD_H) + 12;
+    const narrow = w < bw + 200;
+    const pad: f32 = 12;
+    const inner = @max(1, w - 2 * pad);
+    var y = y0 + pad;
+    const top = y + t.textH(13) + 8;
+    const bottom = top + t.FIELD_H + (if (narrow) t.FIELD_H + 6 else 0) + pad;
+    const panel = t.Rect{ .x = x, .y = y0, .width = w, .height = bottom - y0 };
+    t.panelBordered(panel, t.bg_dark, if (ui.focus == focus) t.blue else t.border);
+    const status: [:0]const u8 = if (saved) "Saved" else "Unsaved";
+    const status_w: f32 = @floatFromInt(t.measure(status, 12));
+    t.textClip(t.z("{s}  /  {s}", .{ title, model }), @intFromFloat(x + pad), @intFromFloat(y), 13, t.fg, @intFromFloat(@max(1, inner - status_w - 8)));
+    t.text(status, @intFromFloat(x + w - pad - status_w), @intFromFloat(y), 12, if (saved) t.green else t.comment);
+    const fw = if (narrow) inner else inner - bw - 8;
+    const hint = if (saved) t.z("Paste a new {s} to replace it", .{title}) else t.z("Paste your {s} here", .{title});
+    const input = t.Rect{ .x = x + pad, .y = top, .width = fw, .height = t.FIELD_H };
+    if (ready and slug.len > 0) {
+        textField(input, f, ui.focus == focus, hint, focus);
+    } else {
+        t.textClip("Save your endpoint first.", @intFromFloat(input.x), @intFromFloat(top + 8), 13, t.comment, @intFromFloat(fw));
+    }
+    const key = std.mem.trim(u8, f.str(), " \r\n\t");
+    const valid = ready and slug.len > 0 and key.len > 0 and key.len <= s.chat_key.len;
+    const action = t.Rect{ .x = if (narrow) x + pad else input.x + fw + 8, .y = if (narrow) top + t.FIELD_H + 6 else top, .width = @min(bw, inner), .height = t.FIELD_H };
+    const click = t.buttonSolid(action, label, t.blue, valid);
+    if (valid and (click or (ui.focus == focus and rl.isKeyPressed(.enter)))) {
+        if (store.tryPushChatCmd(store_mod.mkChatCmd(.save_key, slug, key))) {
+            wipeModelKey(f);
+            ui.focus = .none;
+            ui.clear_keys_confirm = false;
+        } else store.pushNotif("Key not saved", "The app is busy. Please try again.", 2);
+    }
+    y = bottom + 6;
+    if (key.len > s.chat_key.len) y = helpPara("This key is too long. The limit is 192 bytes.", x, y, w) + 6;
+    if (kind == 1 and std.mem.eql(u8, p.key, "huggingface")) y = helpPara("Use a fine-grained token with Inference Providers access.", x, y, w) + 6;
+    return y + 6;
+}
+
+fn drawClearModelKeys(store: *Store, x: f32, y0: f32, w: f32) f32 {
+    var y = y0;
+    if (ui.clear_keys_confirm) {
+        y = helpPara("Remove all saved model API keys from this computer, including custom endpoints? Your account logins will stay connected.", x, y, w) + 8;
+        var row = ChoiceRow{ .x = x, .y = y, .width = w };
+        if (t.buttonSolid(row.next(t.btnW("Confirm clear", t.rowH())), "Confirm clear", t.red, true)) {
+            if (store.tryPushChatCmd(store_mod.mkChatCmd(.clear_model_keys, "", ""))) {
+                discardModelKeys();
+            } else store.pushNotif("Keys not cleared", "The app is busy. Please try again.", 2);
+        }
+        if (t.button(row.next(t.btnW("Cancel", t.rowH())), "Cancel", t.blue, true)) ui.clear_keys_confirm = false;
+        return row.bottom() + 12;
+    }
+    const bw = @min(w, t.btnW("Clear all keys", t.BTN_MD) + 10);
+    if (t.button(.{ .x = x, .y = y, .width = bw, .height = t.BTN_MD }, "Clear all keys", t.red, true))
+        ui.clear_keys_confirm = true;
+    const stacked = w < bw + 260;
+    const dx = if (stacked) 0 else bw + 14;
+    const end = helpPara("Model API keys are saved on this computer and shared by roles using the same provider.", x + dx, y + (if (stacked) t.BTN_MD + 6 else 6), @max(1, w - dx));
+    return @max(y + t.BTN_MD, end) + 12;
 }
 
 fn setChatModel(store: *Store, role: u8, model: []const u8) void {
@@ -12978,6 +13215,25 @@ fn setChatModel(store: *Store, role: u8, model: []const u8) void {
 /// Caller MUST hold store.lock(). Copies `model` into the given trio role's model field (0 base/coding).
 fn setChatModelLocked(store: *Store, role: u8, model: []const u8) void {
     store.settings.setModelFor(role, model);
+}
+
+/// Keep the selected model visible across discovery changes, followed by
+/// live results and the full catalog. Names point into the caller's snapshot.
+fn addModelChoice(labels: [][]const u8, count: *usize, name: []const u8) void {
+    if (name.len == 0) return;
+    for (labels[0..count.*]) |id| if (std.mem.eql(u8, id, name)) return;
+    labels[count.*] = name;
+    count.* += 1;
+}
+
+test "current, discovered and catalog models are all selectable without duplicate rows" {
+    var labels: [4][]const u8 = undefined;
+    var count: usize = 0;
+    for ([_][]const u8{ "my-saved", "live", "my-saved", "", "catalog", "live" }) |id| addModelChoice(&labels, &count, id);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqualStrings("my-saved", labels[0]);
+    try std.testing.expectEqualStrings("live", labels[1]);
+    try std.testing.expectEqualStrings("catalog", labels[2]);
 }
 
 /// Render + apply the open chat dropdown (PROVIDER / CLOUD PROVIDER / MODEL) on top of the Settings form, for
@@ -13000,6 +13256,7 @@ fn flushChatDropdown(store: *Store) void {
     };
     // snapshot the state the list needs (for the ROLE that owns the open dropdown)
     store.lock();
+    const already_set = store.settings.roleSet(role);
     const kind = store.settings.kindFor(role);
     const byok = store.settings.byokFor(role);
     var models: [store_mod.MAX_OLLAMA_MODELS]store_mod.OllamaModel = undefined;
@@ -13017,10 +13274,10 @@ fn flushChatDropdown(store: *Store) void {
     @memcpy(cf_lens[0..cf_n], store.cf_model_lens[0..cf_n]);
     store.unlock();
 
-    var labels: [catalog.CHAT_MENU_ROWS][]const u8 = undefined;
+    var labels: [catalog.CHAT_MENU_ROWS + @max(store_mod.MAX_CF_MODELS, store_mod.MAX_OLLAMA_MODELS) + 1][]const u8 = undefined;
     var count: usize = 0;
     var current: usize = 0;
-    var byok_idx: [16]usize = undefined;
+    var byok_idx: [catalog.providers.len]usize = undefined;
     var byok_n: usize = 0;
 
     switch (which) {
@@ -13040,35 +13297,30 @@ fn flushChatDropdown(store: *Store) void {
             count = byok_n;
         },
         .model => {
-            if (kind == 0 and ol_n > 0) {
-                for (0..ol_n) |i| {
-                    labels[i] = models[i].nameStr();
-                    if (std.mem.eql(u8, labels[i], cur_model[0..cur_model_n])) current = i;
-                }
-                count = ol_n;
-            } else {
-                const prov = if (kind == 1) &catalog.providers[@min(byok, catalog.providers.len - 1)] else &catalog.providers[2]; // 2 = ollama
-                // Cloudflare: prefer the LIVE model list fetched from the account (the catalog changes fast).
-                if (kind == 1 and prov.needs_account and cf_n > 0) {
-                    for (0..cf_n) |i| {
-                        if (i >= labels.len) break;
-                        labels[i] = cf_models[i][0..cf_lens[i]];
-                        if (std.mem.eql(u8, labels[i], cur_model[0..cur_model_n])) current = i;
-                        count += 1;
-                    }
-                } else {
-                    for (prov.models, 0..) |m, i| {
-                        if (i >= labels.len) break;
-                        labels[i] = m.id;
-                        if (std.mem.eql(u8, m.id, cur_model[0..cur_model_n])) current = i;
-                        count += 1;
-                    }
-                }
+            addModelChoice(&labels, &count, cur_model[0..cur_model_n]);
+            const prov = if (kind == 1) &catalog.providers[@min(byok, catalog.providers.len - 1)] else &catalog.providers[2];
+            if (kind == 0) {
+                for (0..ol_n) |i| addModelChoice(&labels, &count, models[i].nameStr());
+            } else if (prov.needs_account) {
+                for (0..cf_n) |i| addModelChoice(&labels, &count, cf_models[i][0..cf_lens[i]]);
             }
+            if (kind != 2) for (prov.models) |m| addModelChoice(&labels, &count, m.id);
         },
     }
 
     const chosen = drawList(ui.dd_rect, labels[0..count], current) orelse return;
+    ui.open_dd = .none;
+    if (already_set and chosen == current) return;
+    if (which != .model) {
+        const field = switch (role) {
+            1 => &ui.s_tkey,
+            2 => &ui.s_pkey,
+            else => &ui.s_ckey,
+        };
+        wipeModelKey(field);
+        ui.clear_keys_confirm = false;
+        ui.focus = .none;
+    }
     // Switching provider re-selects a valid default model so no role can point a cloud provider at a local
     // model (the "BYOK breaks" trap). All model strings below are either catalog-static or slices into the
     // STACK-local `models` snapshot — never a slice into the shared Store held past an unlock. Provider+model
@@ -13077,18 +13329,29 @@ fn flushChatDropdown(store: *Store) void {
         .provider => {
             const newkind: u8 = @intCast(chosen);
             store.lock();
+            store.settings.cf_default = 2;
             store.settings.setKindFor(role, newkind);
+            if (role == 0 and (kind == 2 or newkind == 2)) {
+                // Ollama and custom servers must never inherit each other's address.
+                store.settings.chat_base_len = 0;
+                ui.s_url.clear();
+                if (newkind == 2) {
+                    ui.s_model.clear();
+                    store.settings.setModelFor(0, "");
+                }
+            }
             if (newkind == 0) {
                 setChatModelLocked(store, role, if (ol_n > 0) models[0].nameStr() else catalog.defaults.local_model);
             } else if (newkind == 1) {
                 const p = &catalog.providers[@min(byok, catalog.providers.len - 1)];
                 if (p.needs_account and cf_n > 0) setChatModelLocked(store, role, cf_models[0][0..cf_lens[0]]) else if (p.models.len > 0) setChatModelLocked(store, role, p.models[0].id);
-            } // custom (2) keeps its typed model
+            }
             store.unlock();
         },
         .byok => {
             const newbyok: u8 = @intCast(byok_idx[chosen]);
             store.lock();
+            store.settings.cf_default = 2;
             store.settings.setByokFor(role, newbyok);
             const p = &catalog.providers[newbyok];
             if (p.needs_account and cf_n > 0) setChatModelLocked(store, role, cf_models[0][0..cf_lens[0]]) else if (p.models.len > 0) setChatModelLocked(store, role, p.models[0].id);
@@ -13096,8 +13359,8 @@ fn flushChatDropdown(store: *Store) void {
         },
         .model => setChatModel(store, role, labels[chosen]),
     }
-    store.pushChatCmd(store_mod.mkChatCmd(.save_settings, "", "")); // apply live + persist
-    ui.open_dd = .none;
+    if (!store.tryPushChatCmd(store_mod.mkChatCmd(.save_settings, "", "")))
+        store.pushNotif("Model not saved", "The app is busy. Select the model again in a moment.", 2);
 }
 
 // -------------------------------------------------------------------------------- shared widgets
@@ -13309,7 +13572,10 @@ fn textField(r: t.Rect, f: *Ui.Field, focused: bool, placeholder: [:0]const u8, 
     if (t.hovering(r) and ui.open_dd == .none) t.wantCursor(.ibeam);
     f.clampCur();
     const mask: [textedit.CAP]u8 = @splat('*');
-    const shown = if (which == .s_garrett or which == .web_password) mask[0..f.len] else f.str();
+    const shown = switch (which) {
+        .s_garrett, .web_password, .s_ckey, .s_tkey, .s_pkey => mask[0..f.len],
+        else => f.str(),
+    };
     const inner_x: i32 = @intFromFloat(r.x + 10);
     const inner_y: i32 = @intFromFloat(r.y + (r.height - t.textH(13)) / 2);
     const inner_w = @max(1, r.width - 20);

@@ -143,7 +143,7 @@ pub const Routing = struct {
     stack: Name = .{},
     stacks: [STACKS]Style = [_]Style{.{}} ** STACKS,
     n_stacks: usize = 0,
-    list: [8]Model = [_]Model{.{}} ** 8,
+    list: [12]Model = [_]Model{.{}} ** 12, // eight service models plus the four built-in choices
     n_models: usize = 0,
 
     /// What the server keeps for one user (src/config/garrett_routing.zig STACKS_MAX, NAME_MAX).
@@ -167,7 +167,7 @@ pub const Routing = struct {
             styles: []const Named = &.{},
             stack: []const u8 = "",
             stacks: []const Named = &.{},
-            models: []const struct { id: []const u8 = "", available: bool = false, note: []const u8 = "" } = &.{},
+            models: []const struct { id: []const u8 = "", available: bool = true, note: []const u8 = "" } = &.{},
         };
         const p = read(Wire, gpa, body) orelse return .{};
         defer p.deinit();
@@ -289,13 +289,14 @@ pub const Routing = struct {
         for (r.saved()) |*s| if (std.ascii.eqlIgnoreCase(s.name.str(), n)) return "You already have a stack with that name.";
         return if (was.len == 0 and r.n_stacks == STACKS) "You have as many stacks as there can be. Delete one first." else null;
     }
-    /// Whether this account is offered every model of `table`. With no answer from the service nothing is ruled out.
+    /// Whether this account is offered every model of `table`. Without a catalog the server uses General.
     pub fn offers(r: *const Routing, table: *const Table) bool {
         for (ROLES) |role| if (!r.offered(table.get(role))) return false;
         return true;
     }
     pub fn offered(r: *const Routing, label: []const u8) bool {
-        if (!r.known) return true;
+        if (std.mem.eql(u8, label, GENERAL)) return true;
+        if (!r.known) return false;
         for (r.all()) |*m| if (m.available and std.mem.eql(u8, m.id.str(), label)) return true;
         return false;
     }
@@ -435,7 +436,7 @@ pub fn seat(s: *store_mod.Settings, from: *const Sources.Source, model: []const 
     const base = from.base.str();
     s.cf_default = 2;
     s.chat_base_len = 0;
-    s.chat_key_len = 0; // the last address's; saving the settings loads the one kept for this address (chat.zig loadKey)
+    s.clearKeyFor(0); // the last address's; saving the settings loads the one kept for this address (chat.zig loadKey)
     if (from.kind == .key) {
         for (catalog.providers, 0..) |p, i| if (std.mem.eql(u8, p.label, from.name.str())) {
             s.chat_kind = 1;
@@ -471,6 +472,16 @@ test "the mode is private only when the server says so" {
         const m = Mode.parse(tt.allocator, body);
         try tt.expect(!m.known and !m.private and !m.can_change);
     }
+}
+
+test "missing availability implies access and explicit restrictions still use the runtime fallback" {
+    var r = Routing.parse(std.testing.allocator,
+        \\{"ok":true,"known":true,"coding":"a","models":[{"id":"a"},{"id":"b","available":false}]}
+    );
+    try std.testing.expect(r.offered("a"));
+    try std.testing.expect(!r.offered("b"));
+    r.known = false;
+    try std.testing.expect(!r.offered("a") and r.offered(GENERAL));
 }
 
 test "the routing table says which model answers for which role" {

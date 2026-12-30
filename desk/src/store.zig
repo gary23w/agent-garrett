@@ -26,7 +26,8 @@ const SpinLock = struct {
 const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, dataset_start, dataset_stop, cf_tunnel_off, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, sentinel_clear, garrett_remove };
+pub const DesktopCheck = enum { idle, checking, connected, waiting_for_tor, empty_editor, unavailable };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, check_desktop, dataset_start, dataset_stop, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, sentinel_clear, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -340,6 +341,7 @@ pub const Settings = struct {
     token: [128]u8 = [_]u8{0} ** 128,
     token_len: u8 = 0,
     token_manual: bool = false, // user pasted+saved a token → don't auto-sync over it
+    auto_update: bool = true,
     notify: bool = false,
     theme: u8 = 1, // LEGACY 0 dark / 1 light / 2 matrix — kept only to migrate a pre-workspace settings file
     // The active theme's id (e.g. "dark", "matrix", or a user theme's slug). This SUPERSEDES `theme`: the
@@ -368,8 +370,7 @@ pub const Settings = struct {
     chat_prompt: RoleCfg = .{},
     // CLOUDFLARE DEFAULT (Settings > Models): chat on Workers AI through the Cloudflare login with one model for
     // every role, and no provider, account or key fields to fill. 0 = not decided yet (on when the chat already
-    // runs on Workers AI as one model), 1 = on, 2 = off (a custom setup). A Cloudflare login made in this desk
-    // turns it on. Persisted as "cf_default".
+    // runs on Workers AI as one model), 1 = on, 2 = off (a custom setup). Persisted as "cf_default".
     cf_default: u8 = 0,
     // chat pane collapse state (persisted with the chat settings)
     chat_left_open: bool = true,
@@ -500,8 +501,23 @@ pub const Settings = struct {
             else => s.chat_key_len,
         };
     }
+    pub fn clearKeyFor(s: *Settings, role: u8) void {
+        const key = switch (role) {
+            1 => &s.chat_think.key,
+            2 => &s.chat_prompt.key,
+            else => &s.chat_key,
+        };
+        std.crypto.secureZero(u8, key);
+        switch (role) {
+            1 => s.chat_think.key_len = 0,
+            2 => s.chat_prompt.key_len = 0,
+            else => s.chat_key_len = 0,
+        }
+    }
+
     /// Set a role's provider kind, marking an override role (1/2) as configured (`set`).
     pub fn setKindFor(s: *Settings, role: u8, v: u8) void {
+        if (s.kindFor(role) != v) s.clearKeyFor(role);
         switch (role) {
             1 => {
                 s.chat_think.kind = v;
@@ -515,6 +531,7 @@ pub const Settings = struct {
         }
     }
     pub fn setByokFor(s: *Settings, role: u8, v: u8) void {
+        if (s.byokFor(role) != v) s.clearKeyFor(role);
         switch (role) {
             1 => {
                 s.chat_think.byok = v;
@@ -927,7 +944,7 @@ pub const LlmModelRow = struct {
 /// One local day of activity (the 14-day bars). `day` = local epoch-day from the server.
 pub const LlmDay = struct { day: i64 = 0, tin: u64 = 0, tout: u64 = 0, calls: u64 = 0 };
 
-pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, toggle_dashboard, preview_dashboard, relist_convs, stop_cast, save_settings, save_key, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
+pub const ChatCmdKind = enum { none, send, steer_turn, new_conv, branch_conv, select_conv, rename_conv, delete_conv, toggle_dashboard, preview_dashboard, relist_convs, stop_cast, save_settings, save_key, clear_model_keys, console_run, console_cancel, loop_kick, stop_turn, chat_open_file, chat_open_folder, forget_mem, console_approve, console_deny, prop_accept, prop_reject, set_github_pat, set_github_user, task_cancel };
 
 // ---- SUB-CHAT id convention (LOCAL TWIN of the server's chat/paths.zig branchParts/branchRoot — kept
 // verbatim so the two mappings can never drift). A sub-chat's conv id is "<parent>__s<N>" (N = 1..5):
@@ -1129,6 +1146,8 @@ pub const Store = struct {
 
     // --- server / fleet (poller writes) ---
     server_online: bool = false,
+    mesh_os: bool = false,
+    desktop_check: DesktopCheck = .idle,
     web: webapp.State = .{},
     web_request: webapp.Request = undefined,
     // True once the chat thread finished loadSettings (whether or not a settings file existed) — the
@@ -1321,10 +1340,6 @@ pub const Store = struct {
     // redirect names, src/main.zig); the Settings login row shows it in place of the button. Empty otherwise.
     cf_oauth_blocked: [320]u8 = undefined,
     cf_oauth_blocked_len: usize = 0,
-    // Set by the poller EXACTLY on the pending→connected transition (a login this session landing);
-    // the UI thread consumes it once per frame loop: defaults the chat onto Workers AI + toasts.
-    // Never set on a mere boot with an existing connection — that would override a user's later choice.
-    cf_just_connected: bool = false,
     // Live Workers AI model list, fetched from the connected account (the catalog changes fast). The model
     // dropdown uses these for the Cloudflare provider when non-empty; empty → catalog defaults.
     cf_models: [MAX_CF_MODELS][96]u8 = undefined,
@@ -1340,25 +1355,6 @@ pub const Store = struct {
     cf_r2_files: u64 = 0,
     cf_r2_err: [96]u8 = undefined,
     cf_r2_err_len: usize = 0,
-    // --- Cloudflare Tunnel (poller writes from GET /oauth/cloudflare/tunnel; the Settings card reads).
-    // The switch position the server reports, whether cloudflared has a registered connection, whether a
-    // flip is in flight, whether THIS login may flip it (server owner), the public URL, and the last error.
-    cf_tun_seen: bool = false,
-    cf_tun_on: bool = false,
-    cf_tun_live: bool = false,
-    cf_tun_busy: bool = false,
-    cf_tun_admin: bool = false,
-    cf_tun_access: bool = false,
-    cf_tun_published: bool = false,
-    cf_tun_use_domain: bool = false,
-    cf_tun_want_host: [128]u8 = undefined,
-    cf_tun_want_host_len: usize = 0,
-    cf_tun_state: [24]u8 = undefined,
-    cf_tun_state_len: usize = 0,
-    cf_tun_url: [200]u8 = undefined,
-    cf_tun_url_len: usize = 0,
-    cf_tun_err: [160]u8 = undefined,
-    cf_tun_err_len: usize = 0,
     // --- Agent Garrett (the poller writes from GET /api/v1/garrett/connection while connected; the Settings card, the
     // tot and swarm deploy forms and the chat composer read): deployed or not, its address, a deploy or removal in
     // flight, and the last refusal in the server's words.
@@ -1373,6 +1369,7 @@ pub const Store = struct {
     sentinel_watch: bool = false, // Settings raises it every frame it draws that sentinel; the poller reads and lowers it each tick
     mode: inference.Mode = .{}, // hosted or private, as last read (poller.refreshMode)
     routing: inference.Routing = .{}, // the hosted models by role, as last read (poller.refreshRouting)
+    routing_failed: bool = false,
     routing_done: u32 = 0, // how many changes to it the poller has finished with, made or refused (main.changeRouting)
     history: inference.History = .{}, // hosted requests by day, for the account in garrett_acct (poller.refreshUsage)
     sources: inference.Sources = .{}, // what could serve a model here; looked for when asked (poller.refreshSources)
@@ -1478,10 +1475,42 @@ pub const Store = struct {
     /// UI thread: enqueue a command for the poller. Drops silently if the ring is full (poller is ~1s
     /// behind at worst; a dropped duplicate say/refresh is harmless).
     pub fn pushCmd(s: *Store, c: Command) void {
+        _ = s.tryPushCmd(c);
+    }
+
+    pub fn tryPushCmd(s: *Store, c: Command) bool {
         log.trace("store.pushCmd kind={t} id={s}", .{ c.kind, c.idStr() });
         s.lock();
         defer s.unlock();
-        _ = s.pushCmdLocked(c);
+        return s.pushCmdLocked(c);
+    }
+
+    /// Consecutive edits of one table contain every role. Only send the newest
+    /// version while it is still queued. Preserve creates, renames and deletes.
+    pub fn queueRouting(s: *Store, c: Command) enum { queued, replaced, full } {
+        s.lock();
+        defer s.unlock();
+        if (s.cmd_head != s.cmd_tail) {
+            const prev = &s.cmds[(s.cmd_head + CMD_RING - 1) % CMD_RING];
+            if (prev.kind == .garrett_routing and std.mem.eql(u8, prev.idStr(), c.idStr())) {
+                const id = c.idStr();
+                const merge = std.mem.eql(u8, id, "roles") or std.mem.eql(u8, id, "style") or
+                    std.mem.eql(u8, id, "stack") or (std.mem.eql(u8, id, "save") and sameStackEdit(prev.textStr(), c.textStr()));
+                if (merge) {
+                    prev.* = c;
+                    return .replaced;
+                }
+            }
+        }
+        return if (s.pushCmdLocked(c)) .queued else .full;
+    }
+
+    fn sameStackEdit(a: []const u8, b: []const u8) bool {
+        var x = std.mem.splitScalar(u8, a, '\n');
+        var y = std.mem.splitScalar(u8, b, '\n');
+        const name = x.next() orelse return false;
+        return name.len > 0 and std.mem.eql(u8, name, x.next() orelse return false) and
+            std.mem.eql(u8, name, y.next() orelse return false) and std.mem.eql(u8, name, y.next() orelse return false);
     }
 
     fn pushCmdLocked(s: *Store, c: Command) bool {
@@ -1558,15 +1587,22 @@ pub const Store = struct {
 
     /// UI thread: enqueue a command for the chat thread. Same drop-when-full discipline as pushCmd.
     pub fn pushChatCmd(s: *Store, c: ChatCommand) void {
+        _ = s.tryPushChatCmd(c);
+    }
+
+    pub fn tryPushChatCmd(s: *Store, c: ChatCommand) bool {
         log.trace("store.pushChatCmd kind={t} id={s}", .{ c.kind, c.idStr() });
         s.lock();
         defer s.unlock();
         if ((s.chat_cmd_head + 1) % CHAT_CMD_RING == s.chat_cmd_tail) {
             log.trace("store.pushChatCmd DROPPED (ring full)", .{});
-            return;
+            return false;
         }
+        if (c.kind == .save_settings and s.chat_cmd_head != s.chat_cmd_tail and
+            s.chat_cmds[(s.chat_cmd_head + CHAT_CMD_RING - 1) % CHAT_CMD_RING].kind == .save_settings) return true;
         s.chat_cmds[s.chat_cmd_head] = c;
         s.chat_cmd_head = (s.chat_cmd_head + 1) % CHAT_CMD_RING;
+        return true;
     }
 
     /// Record one completed LLM call's performance sample (chat worker → Metrics tab), interning `model` together
@@ -1686,6 +1722,7 @@ pub const Store = struct {
         defer s.unlock();
         if (s.chat_cmd_tail == s.chat_cmd_head) return null;
         const c = s.chat_cmds[s.chat_cmd_tail];
+        if (c.kind == .save_key) std.crypto.secureZero(u8, &s.chat_cmds[s.chat_cmd_tail].text);
         s.chat_cmd_tail = (s.chat_cmd_tail + 1) % CHAT_CMD_RING;
         log.trace("store.popChatCmd kind={t} id={s}", .{ c.kind, c.idStr() });
         return c;

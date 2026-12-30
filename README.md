@@ -1,6 +1,6 @@
 # Agent Garrett
 
-The Agent Garrett desktop app runs tools on your computer. Regular chats, scheduled tasks and
+The Agent Garrett desktop app runs tools on your computer. By default, chats, scheduled tasks and
 swarms use your hosted account. Prompts, saved facts and tool results can reach the hosted model.
 
 ## Privacy choices
@@ -40,7 +40,10 @@ The app is one program, `garrett`. It starts a local server bound to your comput
 desktop window on top of it.
 
 - **Sign-in** happens in your browser. The app keeps credentials to use your account and its local API.
-- **Desktop chat uses hosted inference.** Requests count against your allowance and credits.
+- **Hosted chat** counts against your allowance and credits.
+- **Local mode** lets you use your own model server or provider without a Garrett account. Choose
+  **Local mode** on the sign-in screen, then pick your model in **Settings > Models**. The app remembers
+  this choice. Turn off local mode there to return to hosted chat. If you're signed out, the sign-in screen returns.
 - **Tools run locally.** Their results can be sent to the model. Files a chat writes land in its
   working folder.
 - **Hosted chat requires an active plan.** Without one, or with the allowance and credits used up, the chat
@@ -62,6 +65,69 @@ Windows users can get Garrett from the [Microsoft Store](https://apps.microsoft.
 - **iPhone, iPad, Android and ChromeOS** — [Install the web app](https://agent.garrettstimpson.ca/install) for chat and the dashboard. Local tools run in the desktop app.
 
 Close the running app before updating and keep using the same installer. Back up your profile before changing channels. Windows Store, Setup, Scoop, portable ZIPs and Flatpak keep separate profiles. Linux packages outside Flatpak, the Mac app and Homebrew use `~/.local/share/garrett/data` by default.
+
+### Updates
+
+**Settings > General > Auto update** is on by default. Garrett checks at startup
+and every six hours while it runs, including in the tray. **Dashboard > Updates**
+shows your version and a manual check. When a newer release is available, the
+Dashboard recommends the update and links to release notes or the Store.
+
+- A writable official bundle downloads the matching app and engine in the
+  background. Garrett verifies their sizes, SHA-256 digests and the app version.
+  Choose **Update & restart** to install immediately, or **Quit** to install
+  without reopening. Hiding the window keeps the current session running.
+- Microsoft Store installs check with the Store. Use **Open Microsoft Store** for
+  updates. Windows handles installation according to your Store settings.
+- For a system package, read-only image or unmarked build, follow the Dashboard
+  recommendation and use the original installer or system updater.
+
+Turning off Auto update stops Garrett's automatic checks and downloads. It also
+prevents installation on quit. You can still check manually.
+
+### MeshTor OS
+
+In the MeshTor launcher, enable desktop and browser tools for the session.
+Choose the separate Neovim option if you want to edit code. In Garrett,
+**Settings > Connection > Test MeshTor control** checks desktop access and Tor
+readiness. Try asking Garrett to list applications, launch an app, tile two
+windows, or read a page in a dedicated MeshTor Web tab.
+
+The launcher controls access and handles sign-in. Browser tools use dedicated
+tabs. The editor opens files in `~/Projects/Garrett`. Review edits in Neovim
+and save with `:w`. **Stop control** ends access through the MeshTor bridge.
+Quit Garrett to end the rest of the harness. Hosted models may receive tool
+results, including code and page text.
+
+### Neovim on this device or another device
+
+Outside MeshTor OS, you can share a running editor with Garrett for a session.
+Use a current Neovim with `--remote-expr` on the Garrett host. The editor can
+run on any device with Neovim and a private connection to the host.
+
+1. On the editor device, run `nvim --listen 127.0.0.1:7101 example.txt` with
+   your file name. Keep the listener on loopback. Anyone with access to
+   Neovim RPC can control the editor.
+2. For a separate device with SSH access, run
+   `ssh -N -L 127.0.0.1:7101:127.0.0.1:7101 user@device` on the Garrett host.
+   Substitute your SSH destination and keep the connection open. Skip this
+   step if both apps run on the same computer.
+3. Quit any running Garrett server. On Linux or macOS, start it with
+   `GARRETT_NVIM=127.0.0.1:7101 garrett --desk`. In Windows PowerShell,
+   run `$env:GARRETT_NVIM='127.0.0.1:7101'` and then `.\garrett.exe --desk`
+   from the Garrett folder. Use your installed executable name if it differs.
+   Local Unix socket paths and Windows named pipes also work.
+4. Choose **Settings > Connection > Test Neovim**. Ask Garrett to read a
+   visible file or suggest an edit. Garrett checks the buffer revision before
+   replacing lines and leaves the changes unsaved. Review them and save with
+   `:w`. Close the private connection or quit the editor to disconnect.
+   To start Garrett without this connection, unset `GARRETT_NVIM` first.
+
+### Credits
+
+**Settings > Credits** links to the [project](https://github.com/gary23w/agent-garrett)
+where you can star it, [Discord](https://discord.gg/UkYYtJtE49) and
+[open issues](https://github.com/gary23w/agent-garrett/issues) where you can contribute.
 
 ### Moving from nl-veil
 
@@ -92,7 +158,7 @@ The installer verifies the downloaded package, adds **Agent Garrett** to your ap
 You can also download a zip from the
 [latest release](https://github.com/gary23w/agent-garrett/releases/latest), unpack it, and run `garrett`.
 
-Then choose **Sign in with Agent Garrett** in Settings.
+On the opening screen, choose **Sign in with Agent Garrett** or **Local mode**.
 
 ## Build from source
 
@@ -117,7 +183,7 @@ The checks use Zig 0.16.0, Python 3 and, when available, Node.js for the web con
 
 Run the full check locally on Windows, macOS and Linux, each on x86-64 and ARM64. It builds both executables and runs the server, catalog and desktop suites. Use a separate checkout for each concurrent run because some tests use fixed temporary directories.
 
-Run `scripts/smoke-release.py` once with `--server` and once with `--app` to check the executable and Neuron architectures, load the console and sign in with a disposable local profile. The full check puts the server in `server/bin` and the desktop app in `bin` under `$TMPDIR/nlveil-check-out` (default `/tmp/nlveil-check-out`) or `$env:LOCALAPPDATA\zig-nlveil\check-out` on Windows. Use a fresh output directory for each run. For example, on Linux x64 with Xvfb installed, run the following commands from the repository root.
+Run `scripts/smoke-release.py` once with `--server` and once with `--app` to check the executable and Neuron architectures, load the console and sign in with a disposable local profile. The full check puts the server in `server/bin` and the desktop app in `bin` under `$TMPDIR/nlveil-check-out` (default `/tmp/nlveil-check-out`) or `$env:LOCALAPPDATA\zig-nlveil\check-out` on Windows. Use a fresh output directory for each run. For example, on Linux x64 with Xvfb installed, run the following commands from the repository root. Add `--neovim` with `nvim` on your PATH to test a disposable editor, including an unsaved edit and a rejected stale revision. The app check exercises both update paths on private copies of the executables.
 
 ```sh
 prefix="${TMPDIR:-/tmp}/nlveil-check-out"

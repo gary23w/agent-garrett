@@ -5,7 +5,7 @@
 //! steps and drives a swarm's housekeeping. The service offers more than one labelled model and charges each request
 //! what it used, so which label answers for which role is the owner's lever on what their account is spent on.
 //!
-//!   GET  /api/v1/garrett/routing   the table, the styles, and the labels this account may use
+//!   GET  /api/v1/garrett/routing   the table, the styles, and the selectable labels and their current availability
 //!   POST /api/v1/garrett/routing   {"style":"economy"} or any of {"coding":"...","thinking":"...","prompting":"..."}
 //!                                  {"stack":"Night work"}                    use a stack the owner saved
 //!                                  {"save":"Night work","coding":"...",...}  save one and use it; "was" names the one it replaces
@@ -30,6 +30,14 @@ const App = http.App;
 const GENERAL = garrett_model.MODEL;
 /// The economy model: fewer credits for the same tokens.
 const ECONOMY = "cyber-router-2";
+
+/// A choice can outlive the last catalog fetch or the account's current access.
+/// Only inUse decides which model may actually receive a request.
+const builtins = [_][]const u8{ GENERAL, "cyber-general-2", ECONOMY, "cyber-advanced-2" };
+fn selectable(label: []const u8, list: ?*const garrett_model.Models) bool {
+    for (builtins) |id| if (std.mem.eql(u8, label, id)) return true;
+    return if (list) |models| models.find(label) != null else false;
+}
 
 pub const Label = struct {
     buf: [garrett_model.LABEL_MAX]u8 = undefined,
@@ -312,15 +320,11 @@ pub fn routing(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             const same = if (had) |i| @field(has.list[i].table, role).eql(l.str()) else false;
             const set = !same and (b.style.len > 0 or b.stack.len > 0 or @field(b, role).len > 0);
             if (set and !l.eql(GENERAL)) {
-                const models = list orelse return http.badReq(res, if (!app.hosted())
-                    "This server is in local mode. Switch back to Agent Garrett to change which of its models you use."
-                else if (!garrett_oauth.signedIn(app, u.id))
-                    "Sign in to Agent Garrett to choose which models you use."
-                else
-                    "Agent Garrett could not be asked which models your account can use. Try again.");
-                if (!models.offers(l.str())) {
-                    return http.badReq(res, try std.fmt.allocPrint(res.arena, "{s} is not offered right now.", .{l.str()}));
+                if (list == null) {
+                    if (!app.hosted()) return http.badReq(res, "Switch back to Agent Garrett to choose hosted models.");
+                    if (!garrett_oauth.signedIn(app, u.id)) return http.badReq(res, "Sign in to Agent Garrett to choose hosted models.");
                 }
+                if (!selectable(l.str(), if (list) |*models| models else null)) return http.badReq(res, "unknown model");
             }
         }
         var after = has;
@@ -344,7 +348,11 @@ fn show(app: *App, uid: u64, res: *httpz.Response, list: ?garrett_model.Models) 
     var shown: std.ArrayListUnmanaged(Shown) = .empty;
     if (list) |*l| {
         for (l.all()) |*m| try shown.append(res.arena, .{ .id = try res.arena.dupe(u8, m.id()), .available = m.available, .note = try res.arena.dupe(u8, m.note()) });
-    } else try shown.append(res.arena, .{ .id = GENERAL, .available = true, .note = "" });
+    }
+    for (builtins) |id| {
+        if (list) |*l| if (l.find(id) != null) continue;
+        try shown.append(res.arena, .{ .id = id, .available = std.mem.eql(u8, id, GENERAL), .note = "" });
+    }
     const styles = std.enums.values(Style);
     const Made = struct { name: []const u8, coding: []const u8, thinking: []const u8, prompting: []const u8 };
     const saved = try res.arena.alloc(Made, k.n);
@@ -433,7 +441,7 @@ test "the table is kept per user, and a role runs on the general model while its
     try tt.expect(trio(&ta.app, uid, a) == null);
 }
 
-test "the routing route sets a style or one role, and refuses a model the account is not offered" {
+test "routing saves catalog preferences, enforces access at inference and rejects unknown labels" {
     const gpa = tt.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = http.testEnviron() });
     defer threaded.deinit();
@@ -453,7 +461,8 @@ test "the routing route sets a style or one role, and refuses a model the accoun
 
     const Case = struct { style: []const u8 = "", prompting: []const u8 = "", status: u16, shown: []const u8 = "", prompt_on: []const u8 = "" };
     for ([_]Case{
-        .{ .prompting = "cyber-advanced-2", .status = 400 },
+        .{ .prompting = "cyber-advanced-2", .status = 200, .shown = "custom", .prompt_on = "cyber-advanced-2" },
+        .{ .prompting = "cyber-unknown-9", .status = 400 },
         .{ .prompting = "bad label", .status = 400 },
         .{ .style = "turbo", .status = 400 },
         .{ .style = "economy", .status = 200, .shown = "economy", .prompt_on = ECONOMY },
@@ -471,7 +480,10 @@ test "the routing route sets a style or one role, and refuses a model the accoun
         const got = (try web.getJson()).object;
         try tt.expectEqualStrings(c.shown, got.get("style").?.string);
         try tt.expectEqualStrings(c.prompt_on, got.get("prompting").?.string);
-        try tt.expectEqual(@as(usize, 2), got.get("models").?.array.items.len);
+        try tt.expectEqual(builtins.len, got.get("models").?.array.items.len);
+        const actual = if (std.mem.eql(u8, c.prompt_on, "cyber-advanced-2")) GENERAL else c.prompt_on;
+        try tt.expectEqualStrings(actual, got.get("in_use").?.object.get("prompting").?.string);
+        try tt.expectEqualStrings(actual, inUse(&ta.app, uid).prompting.str());
         // what each style sets, so no client repeats the table
         const styles = got.get("styles").?.array.items;
         try tt.expectEqual(std.enums.values(Style).len, styles.len);
@@ -492,7 +504,7 @@ test "the routing route sets a style or one role, and refuses a model the accoun
         .{ .ask = .{ .save = "--all" }, .status = 400 },
         .{ .ask = .{ .save = "a \"quoted\" name" }, .status = 400 },
         .{ .ask = .{ .save = "a name that is far too long to show" }, .status = 400 },
-        .{ .ask = .{ .save = "Bad", .coding = "cyber-advanced-2" }, .status = 400 }, // not offered: nothing is saved
+        .{ .ask = .{ .save = "Bad", .coding = "cyber-unknown-9" }, .status = 400 }, // unknown: nothing is saved
         .{ .ask = .{ .stack = "gone" }, .status = 400 },
         .{ .ask = .{ .remove = "gone" }, .status = 400 },
         .{ .ask = .{ .remove = "SECOND" }, .style = "custom", .n = 1, .thinks_on = ECONOMY }, // the table it set stays in use
@@ -511,6 +523,25 @@ test "the routing route sets a style or one role, and refuses a model the accoun
         try tt.expectEqualStrings(c.style, got.get("style").?.string);
         try tt.expectEqual(c.n, got.get("stacks").?.array.items.len);
         try tt.expectEqualStrings(c.thinks_on, got.get("thinking").?.string);
+    }
+    // A listed model with an explicit access restriction can be chosen now.
+    // No rewrite of the stack is needed when access arrives.
+    var catalog = garrett_model.testList(&.{ GENERAL, "cyber-new-3" });
+    catalog.items[1].available = false;
+    garrett_model.testModels(io, uid, catalog);
+    {
+        var web = httpz.testing.init(.{});
+        defer web.deinit();
+        web.req.method = .POST;
+        web.header("cookie", cookie);
+        web.json(.{ .save = "Later", .coding = "cyber-new-3" });
+        try routing(&ta.app, web.req, web.res);
+        try web.expectStatus(200);
+        try tt.expectEqualStrings("cyber-new-3", chosen(&ta.app, uid).coding.str());
+        try tt.expectEqualStrings(GENERAL, inUse(&ta.app, uid).coding.str());
+        catalog.items[1].available = true;
+        garrett_model.testModels(io, uid, catalog);
+        try tt.expectEqualStrings("cyber-new-3", inUse(&ta.app, uid).coding.str());
     }
     // a full set of the longest names and labels is written and read back whole; one more is refused
     var full: Kept = .{ .table = preset(.general) };

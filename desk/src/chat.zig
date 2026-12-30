@@ -1817,6 +1817,7 @@ pub const Chat = struct {
                 .stop_cast => self.cmdStopCast(dd, c.idStr()),
                 .save_settings => self.saveSettings(dd),
                 .save_key => self.cmdSaveKey(dd, c.idStr(), c.textStr()),
+                .clear_model_keys => self.cmdClearModelKeys(dd),
                 .console_run => self.cmdConsoleRun(dd, std.mem.eql(u8, c.idStr(), "veil"), c.textStr()),
                 .console_cancel => self.console_cancel = true, // Stop button → pumpConsole kills it next tick
                 .console_approve => self.cmdConsoleApprove(dd, std.mem.eql(u8, c.idStr(), "always")), // Approve / Bypass a parked veil command
@@ -5584,11 +5585,9 @@ pub const Chat = struct {
         self.resetVeilWork(); // stopping the cast also abandons the parallel veil attempt + pending finish
     }
 
-    /// Save an api key under the SELECTED role's provider slot. `role` is ""/"think"/"prompt" (the panel the
-    /// user clicked Save on). Keyed by the role's own (kind,byok) slug — so two roles on the same provider
-    /// share that provider's one key — and mirrored into the role's in-memory key buffer for resolveProviderFor.
-    /// Trimmed, and refused outright for a key no curl config can carry (llm.strayCfgByte).
-    fn cmdSaveKey(self: *Chat, dd: []const u8, role: []const u8, key: []const u8) void {
+    /// The UI captures the provider at click time. It may have changed by the
+    /// time this command reaches the chat worker.
+    fn cmdSaveKey(self: *Chat, dd: []const u8, slug: []const u8, key: []const u8) void {
         // A key is refused HERE as well as at the call (llm.chatCfg), as ::pat is beside its own tools: curl reads its
         // config line by line, so a key holding a control byte could add curl an option of its own — a second `url =`,
         // dialled with this key as its bearer. Saving one would only strand a key every call then refuses, so a bad
@@ -5596,6 +5595,10 @@ pub const Chat = struct {
         // than it picks up anything else, so trim first (as the PAT entry does) and refuse only what is left. The
         // notice names the byte and its place, never any part of the key.
         const key_in = std.mem.trim(u8, key, " \r\n\t");
+        if (!secrets.modelSlot(slug) or key_in.len == 0 or key_in.len > self.store.settings.chat_key.len) {
+            self.store.pushNotif("Key not saved", "Check the provider and paste a key of up to 192 bytes.", 2);
+            return;
+        }
         if (llm.strayCfgByte(key_in)) |stray| {
             var nb: [140]u8 = undefined;
             const why = std.fmt.bufPrint(&nb, "it has a control character (0x{x:0>2}) at character {d}; copy the key on its own, without the text around it", .{ stray.byte, stray.at + 1 }) catch "it has a control character inside it; copy the key on its own";
@@ -5604,47 +5607,28 @@ pub const Chat = struct {
         }
         var sb: [600]u8 = undefined;
         const side = sideDir(dd, &sb);
-        const slot: KeySlot = if (std.mem.eql(u8, role, "think")) .think else if (std.mem.eql(u8, role, "prompt")) .prompt else .base;
-        // Save under the SELECTED provider's own slot, not one shared file — otherwise a key saved while
-        // DeepSeek is selected is silently reused for (and mismatched with) every other provider.
-        var slug_buf: [40]u8 = undefined;
-        const slug = blk: {
-            self.store.lock();
-            defer self.store.unlock();
-            const s = &self.store.settings;
-            break :blk switch (slot) {
-                .base => keySlug(&slug_buf, s.chat_kind, s.chat_byok, s.chatBase()),
-                .think => keySlug(&slug_buf, s.chat_think.kind, s.chat_think.byok, s.chat_think.baseStr()),
-                .prompt => keySlug(&slug_buf, s.chat_prompt.kind, s.chat_prompt.byok, s.chat_prompt.baseStr()),
-            };
-        };
-        const ok = slug.len > 0 and secrets.saveFor(self.io, self.gpa, side, slug, key_in);
-        if (ok) {
-            self.store.lock();
-            defer self.store.unlock();
-            const s = &self.store.settings;
-            switch (slot) {
-                .base => {
-                    const n = @min(key_in.len, s.chat_key.len);
-                    @memcpy(s.chat_key[0..n], key_in[0..n]);
-                    s.chat_key_len = @intCast(n);
-                },
-                .think => {
-                    const n = @min(key_in.len, s.chat_think.key.len);
-                    @memcpy(s.chat_think.key[0..n], key_in[0..n]);
-                    s.chat_think.key_len = @intCast(n);
-                },
-                .prompt => {
-                    const n = @min(key_in.len, s.chat_prompt.key.len);
-                    @memcpy(s.chat_prompt.key[0..n], key_in[0..n]);
-                    s.chat_prompt.key_len = @intCast(n);
-                },
-            }
+        if (!secrets.saveFor(self.io, self.gpa, side, slug, key_in)) {
+            self.store.pushNotif("Key not saved", "Could not write the local key store.", 2);
+            return;
         }
-        if (ok)
-            self.store.pushNotif("Key saved", "stored for this provider in the local (user-private) store", 1)
+        self.loadKey(dd); // update every role that still uses this provider
+        self.store.pushNotif("Key saved", "Saved on this computer for all models from this provider.", 1);
+    }
+
+    fn cmdClearModelKeys(self: *Chat, dd: []const u8) void {
+        var sb: [600]u8 = undefined;
+        const side = sideDir(dd, &sb);
+        var failed = false;
+        secrets.clearModelKeys(self.io, self.gpa, side) catch {
+            failed = true;
+        };
+        self.store.lock();
+        for (0..3) |role| self.store.settings.clearKeyFor(@intCast(role));
+        self.store.unlock();
+        if (failed)
+            self.store.pushNotif("Some keys may remain", "Could not remove every model key from this computer. Try again.", 2)
         else
-            self.store.pushNotif("Key NOT saved", if (slug.len == 0) "a local model needs no key" else "could not write the local store", 2);
+            self.store.pushNotif("Model keys cleared", "Removed all saved model API keys from this computer.", 1);
     }
 
     /// Only Git tools may use the saved PAT. Never mirror it into memory or chat.
@@ -5697,6 +5681,7 @@ pub const Chat = struct {
         var ropen = true;
         var shell_allow = false;
         var speed = true;
+        var auto_update = true;
         var server_chat = false;
         var dyslexia = false;
         var font_scale: u8 = 100;
@@ -5737,6 +5722,7 @@ pub const Chat = struct {
             ropen = s.chat_right_open;
             shell_allow = s.shell_always_allow;
             speed = s.speed_mode;
+            auto_update = s.auto_update;
             server_chat = s.server_chat;
             dyslexia = s.dyslexia;
             font_scale = s.font_scale;
@@ -5777,7 +5763,7 @@ pub const Chat = struct {
         // the new value), so every install with that build got silently pinned local and could never turn
         // server mode on. A fresh key on each break keeps a bad persisted state from surviving it.
         jb.print(self.gpa, "\",\"left\":{},\"right\":{},\"shell_allow\":{},\"speed\":{},\"srv_brain\":{},\"dyslexia\":{},\"font_scale\":{d},\"font_bold\":{},\"narrator\":{},\"browser_headful\":{},\"fast_reasoning\":{},\"leftw\":{d},\"rightw\":{d},\"conh\":{d}", .{ lopen, ropen, shell_allow, speed, server_chat, dyslexia, font_scale, font_bold, narrator, browser_headful, fast_reasoning, leftw, rightw, conh }) catch return;
-        jb.print(self.gpa, ",\"tool_map\":{}", .{tool_map}) catch return;
+        jb.print(self.gpa, ",\"tool_map\":{},\"auto_update\":{}", .{ tool_map, auto_update }) catch return;
         // RSVP in the chat: the checkbox and the reading speed in words a minute.
         jb.print(self.gpa, ",\"rsvp\":{},\"rsvp_wpm\":{d}", .{ rsvp_on, rsvp_wpm }) catch return;
         // MODEL TRIO: the "use one model for all three" flag + the thinking/prompting role overrides. Role keys
@@ -5924,6 +5910,7 @@ pub const Chat = struct {
         s.chat_left_open = std.mem.indexOf(u8, data, "\"left\":false") == null;
         s.chat_right_open = std.mem.indexOf(u8, data, "\"right\":false") == null;
         s.shell_always_allow = std.mem.indexOf(u8, data, "\"shell_allow\":true") != null;
+        s.auto_update = std.mem.indexOf(u8, data, "\"auto_update\":false") == null;
         s.speed_mode = std.mem.indexOf(u8, data, "\"speed\":false") == null; // absent (old settings) = default ON
         s.dyslexia = std.mem.indexOf(u8, data, "\"dyslexia\":true") != null; // opt-in: absent = standard font
         s.font_bold = std.mem.indexOf(u8, data, "\"font_bold\":true") != null;
@@ -6003,17 +5990,12 @@ pub const Chat = struct {
     /// one-time legacy-key migration (the two role slots are new — nothing legacy to upgrade).
     fn loadKeyInto(self: *Chat, side: []const u8, slot: KeySlot) void {
         var slug_buf: [40]u8 = undefined;
-        const slug = blk: {
-            self.store.lock();
-            defer self.store.unlock();
-            const s = &self.store.settings;
-            break :blk switch (slot) {
-                .base => keySlug(&slug_buf, s.chat_kind, s.chat_byok, s.chatBase()),
-                .think => keySlug(&slug_buf, s.chat_think.kind, s.chat_think.byok, s.chat_think.baseStr()),
-                .prompt => keySlug(&slug_buf, s.chat_prompt.kind, s.chat_prompt.byok, s.chat_prompt.baseStr()),
-            };
-        };
+        const role: u8 = @intFromEnum(slot);
+        self.store.lock();
+        const slug = roleKeySlug(&slug_buf, &self.store.settings, role);
+        self.store.unlock();
         var kb: [192]u8 = undefined;
+        defer std.crypto.secureZero(u8, &kb);
         var n: usize = 0;
         if (slug.len > 0) {
             n = secrets.loadFor(self.io, self.gpa, side, slug, &kb);
@@ -6022,6 +6004,9 @@ pub const Chat = struct {
         self.store.lock();
         defer self.store.unlock();
         const s = &self.store.settings;
+        var now: [40]u8 = undefined;
+        if (!std.mem.eql(u8, slug, roleKeySlug(&now, s, role))) return;
+        s.clearKeyFor(role);
         switch (slot) {
             .base => {
                 const m = @min(n, s.chat_key.len);
@@ -12501,6 +12486,15 @@ pub fn castProviderId(kind: u8, byok: u8) []const u8 {
     };
 }
 
+pub fn roleKeySlug(buf: *[40]u8, s: *const store_mod.Settings, role: u8) []const u8 {
+    const base = switch (role) {
+        1 => s.chat_think.baseStr(),
+        2 => s.chat_prompt.baseStr(),
+        else => s.chatBase(),
+    };
+    return keySlug(buf, s.kindFor(role), s.byokFor(role), base);
+}
+
 /// The at-rest key SLOT for the current chat provider — each BYOK cloud provider keeps its OWN saved key so
 /// switching providers never reuses (or mismatches) another's key. "" = local (Ollama), which needs none.
 /// Unlike castProviderId, a custom URL gets a slot of its own (not aliased to "openai") so a custom endpoint's key
@@ -15052,6 +15046,91 @@ test "an attaching desk keeps the launcher's port and loopback host through a se
     const fresh = chat.saveTarget(dd);
     try std.testing.expectEqual(@as(u16, 8787), fresh.port);
     try std.testing.expectEqualStrings("", fresh.hostStr());
+}
+
+test "model keys follow the provider clicked, refresh every matching role and clear only desktop model credentials" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = llm.osEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dd = "zig-desk-model-keys-tmp";
+    const side = dd ++ "/.veil-desk";
+    try Io.Dir.cwd().createDir(io, dd, .default_dir);
+    defer Io.Dir.cwd().deleteTree(io, dd) catch {};
+    try Io.Dir.cwd().createDir(io, side, .default_dir);
+    const store = try gpa.create(Store);
+    defer gpa.destroy(store);
+    store.* = .{};
+    const chat = try gpa.create(Chat);
+    defer gpa.destroy(chat);
+    chat.* = .{ .io = io, .gpa = gpa, .store = store };
+    const s = &store.settings;
+    for (0..3) |i| {
+        s.setKindFor(@intCast(i), 1);
+        s.setByokFor(@intCast(i), 1); // OpenAI
+    }
+    var buf: [40]u8 = undefined;
+    const slug = roleKeySlug(&buf, s, 0);
+    try std.testing.expectEqualStrings("openai", slug);
+    try std.testing.expect(store.tryPushChatCmd(store_mod.mkChatCmd(.save_key, slug, "  sample  ")));
+    s.setKindFor(0, 0);
+    const c = store.popChatCmd().?;
+    try std.testing.expectEqual(@as(u8, 0), store.chat_cmds[0].text[2]);
+    chat.cmdSaveKey(dd, c.idStr(), c.textStr());
+    try std.testing.expectEqualStrings("", s.chatKey());
+    try std.testing.expectEqualStrings("sample", s.chat_think.keyStr());
+    try std.testing.expectEqualStrings("sample", s.chat_prompt.keyStr());
+    s.setKindFor(0, 1);
+    chat.loadKey(dd);
+    try std.testing.expectEqualStrings("sample", s.chatKey());
+    chat.cmdSaveKey(dd, slug, "x" ** 193);
+    chat.cmdSaveKey(dd, slug, "  ");
+    try std.testing.expectEqualStrings("sample", s.chatKey());
+    s.setByokFor(0, 0);
+    try std.testing.expectEqualStrings("", s.chatKey());
+    try std.testing.expectEqual(@as(u8, 0), s.chat_key[0]);
+    const slots = [_][]const u8{ "deepseek", "custom", "custom-" ++ "ab" ** 16, "custom-" ++ "cd" ** 16 };
+    for (slots) |slot| try std.testing.expect(secrets.saveFor(io, gpa, side, slot, "test"));
+    try std.testing.expect(secrets.save(io, gpa, side, "legacy"));
+    try std.testing.expect(secrets.savePat(io, gpa, side, "unrelated"));
+    try std.testing.expect(secrets.saveFor(io, gpa, side, "openai.backup", "backup"));
+    chat.cmdClearModelKeys(dd);
+    for (0..3) |i| try std.testing.expectEqual(@as(usize, 0), s.keyLenFor(@intCast(i)));
+    for (slots) |slot| try std.testing.expectEqual(@as(usize, 0), secrets.loadFor(io, gpa, side, slot, &buf));
+    try std.testing.expectEqual(@as(usize, 0), secrets.loadFor(io, gpa, side, "openai", &buf));
+    try std.testing.expectEqual(@as(usize, 0), secrets.load(io, gpa, side, &buf));
+    try std.testing.expectEqualStrings("unrelated", buf[0..secrets.loadPat(io, gpa, side, &buf)]);
+    try std.testing.expectEqualStrings("backup", buf[0..secrets.loadFor(io, gpa, side, "openai.backup", &buf)]);
+}
+
+test "auto update defaults on for fresh and existing profiles and respects both saved choices" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = llm.osEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dd = "zig-desk-auto-update-tmp";
+    try Io.Dir.cwd().createDir(io, dd, .default_dir);
+    defer Io.Dir.cwd().deleteTree(io, dd) catch {};
+    try Io.Dir.cwd().createDir(io, dd ++ "/.veil-desk", .default_dir);
+    const store = try a.create(Store);
+    defer a.destroy(store);
+    store.* = .{};
+    const chat = try a.create(Chat);
+    defer a.destroy(chat);
+    chat.* = .{ .io = io, .gpa = a, .store = store };
+    chat.loadSettings(dd);
+    try std.testing.expect(store.settings_loaded and store.settings.auto_update);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dd ++ "/.veil-desk/settings.json", .data = "{\"kind\":1}" });
+    store.settings.auto_update = false;
+    chat.loadSettings(dd);
+    try std.testing.expect(store.settings.auto_update);
+    for ([_]bool{ false, true }) |on| {
+        store.settings.auto_update = on;
+        chat.saveSettings(dd);
+        store.settings.auto_update = !on;
+        chat.loadSettings(dd);
+        try std.testing.expectEqual(on, store.settings.auto_update);
+    }
 }
 
 test "the Cloudflare default persists as decided, and a settings.json older than it loads as not decided yet" {

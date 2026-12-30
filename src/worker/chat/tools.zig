@@ -177,7 +177,11 @@ pub fn chatTool(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     // SAFE tools run for any authed user; ADMIN tools (code-exec, host control, engine self-mod, egress) are
     // admin-only — the desktop is admin on localhost, so it gets the complete swarm surface.
     const safe = toolSafe(tool);
-    const admin_only = toolAdminOnly(tool);
+    // A MeshTor launcher grant and an explicit Neovim connection belong to
+    // this computer's owner. Never resolve arbitrary plugin names through here.
+    const session_tool = if (plugins.current(&app.plugs)) |reg| reg.sessionTool(tool) else false;
+    if (session_tool and !http.directLocal(req)) return http.unauth(res);
+    const admin_only = session_tool or toolAdminOnly(tool);
     const is_admin = app.auth.isAdmin(u);
     const granted_recipe = if (app.recipes.get(tool) != null)
         (is_admin or http.Auth.hasToolGrant(u, tool))

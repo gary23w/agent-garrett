@@ -171,7 +171,7 @@ def smoke_bundle(archive, work, version, legacy, target=None):
         smoke_updater(app, engine, work, version)
 
 
-def smoke_app(source, work, version, target, desktop, server_only):
+def smoke_app(source, work, version, target, desktop, server_only, neovim=False):
     install = work / "Garrett test – café"
     (install / "bin").mkdir(parents=True)
     suffix = ".exe" if WINDOWS else ""
@@ -179,7 +179,10 @@ def smoke_app(source, work, version, target, desktop, server_only):
     engine = install / "bin" / ("neuron" + suffix)
     shutil.copy2(source, app)
     shutil.copy2(Path(__file__).resolve().parents[1] / "bin" / engine.name, engine)
-    smoke_install(app, engine, work, version, False, target, desktop, server_only)
+    smoke_install(app, engine, work, version, False, target, desktop, server_only, neovim)
+    if not server_only:
+        smoke_updater(app, engine, work, version)
+        smoke_updater(app, engine, work, version, relaunch=False)
 
 
 def check_console(client, origin, env):
@@ -209,7 +212,40 @@ def check_metadata(app, flag, expected):
                            f"(exit {result.returncode}) {result.stderr[:500]}")
 
 
-def smoke_install(app, engine, work, version, legacy, target, desktop=False, server_only=False):
+def check_neovim(client, origin, env, work):
+    """Use a disposable server and editor. No user configuration, credentials or files."""
+    def edit(action, **kwargs):
+        body = {"tool": "plug_neovim_editor", "args": json.dumps(dict(action=action, **kwargs))}
+        req = urllib.request.Request(origin + "/api/v1/chat/tool", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Origin": origin})
+        with client.open(req, timeout=15) as response:
+            return json.loads(json.load(response)["result"])
+
+    ready = work / "editor.ready"
+    with (work / "editor.log").open("wb") as log:
+        editor = spawn(["nvim", "--headless", "-i", "NONE", "-u", "NONE", "--listen", env["GARRETT_NVIM"],
+                        "example.py", "-c", "call writefile(['ready'], 'editor.ready')"],
+                       cwd=work, env=env, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists():
+                if editor.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Neovim did not start. See editor.log")
+                time.sleep(0.1)
+            buf = edit("list")["buffers"][0]["buffer"]
+            read = edit("read", buffer=buf)
+            text = "print('h\u00e9llo')\n# literal | q!"
+            args = dict(buffer=buf, revision=read["revision"], first=1, count=1, text=text)
+            if not edit("replace", **args)["modified"] or edit("read", buffer=buf)["text"] != text:
+                raise RuntimeError("Visible Neovim edit did not round-trip")
+            if "error" not in edit("replace", **args) or (work / "example.py").exists():
+                raise RuntimeError("Stale edit accepted or file saved without review")
+            print("PASS Neovim connection, literal edits, stale revision refused and file left unsaved", flush=True)
+        finally:
+            stop(editor)
+
+
+def smoke_install(app, engine, work, version, legacy, target, desktop=False, server_only=False, neovim=False):
     if target:
         for path in (app, engine):
             check_target(path, target)
@@ -225,11 +261,18 @@ def smoke_install(app, engine, work, version, legacy, target, desktop=False, ser
         port = probe.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor())
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("NL_", "GARRETT_", "NEURON_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NL_", "GARRETT_", "NEURON_", "MESHTOR_GARRETT_", "NVIM"))}
     env.update(NL_PORT=str(port), NL_BIND="127.0.0.1", NL_TUNNEL="0", NL_NO_OLLAMA_TUNE="1",
                NL_ADMIN_EMAIL="native-test@example.invalid", NL_ADMIN_PASSWORD=uuid.uuid4().hex,
                HOME=str(work), USERPROFILE=str(work), LOCALAPPDATA=str(work), APPDATA=str(work),
                NEURON_LOOPS_DATA=str(work / "test profile"), NL_MODELS_DIR=str(work / "models"))
+    if neovim:
+        if WINDOWS:
+            env["GARRETT_NVIM"] = r"\\.\pipe\garrett-" + uuid.uuid4().hex
+        else:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                env["GARRETT_NVIM"] = f"127.0.0.1:{probe.getsockname()[1]}"
     if desktop:
         # Keep GLFW on the temporary X display even on a Wayland host.
         env.pop("WAYLAND_DISPLAY", None)
@@ -254,6 +297,8 @@ def smoke_install(app, engine, work, version, legacy, target, desktop=False, ser
             print(f"PASS isolated server {version}", flush=True)
             if target:
                 check_console(client, origin, env)
+            if neovim:
+                check_neovim(client, origin, env, work)
             if desktop:
                 # A graphics failure falls back to a healthy headless server.
                 while time.monotonic() < deadline and process.poll() is None:
@@ -268,9 +313,9 @@ def smoke_install(app, engine, work, version, legacy, target, desktop=False, ser
             stop(process)
 
 
-def smoke_updater(app, engine, work, version):
+def smoke_updater(app, engine, work, version, relaunch=True):
     """Run the shipped helper for real, including waiting for the old process and replacing both files."""
-    stage = app.parent / ".veil-update-smoke"
+    stage = app.parent / (".veil-update-smoke" if relaunch else ".veil-update-quit")
     stage.mkdir()
     helper = stage / ("helper.exe" if WINDOWS else "helper")
     staged_app = stage / ("app.exe" if WINDOWS else "app")
@@ -284,6 +329,9 @@ def smoke_updater(app, engine, work, version):
     check_metadata(staged_app, "--build-version", version)
     plan = dict(app=asset(staged_app), engine=asset(stage / "neuron"),
                 args=["--build-version"], cwd=str(app.parent))
+    if not relaunch:
+        # A spurious relaunch would fail with the intentionally missing cwd.
+        plan.update(relaunch=False, cwd=str(stage / "no-such-directory"))
     (stage / "plan.json").write_text(json.dumps(plan))
     # Distinguish old and new bytes; overlays are only added to the disposable originals.
     with app.open("ab") as out:
@@ -295,7 +343,8 @@ def smoke_updater(app, engine, work, version):
     sentinel = app.parent / "preserve-user-state"
     sentinel.write_text("unchanged")
     parent = spawn([sys.executable, "-c", "import time; time.sleep(90)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with (work / "updater.log").open("wb") as log:
+    log_file = work / ("updater.log" if relaunch else "updater-quit.log")
+    with log_file.open("wb") as log:
         child = spawn([str(helper), "--veil-apply-update", str(parent.pid)], stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 15
@@ -307,7 +356,7 @@ def smoke_updater(app, engine, work, version):
                 raise RuntimeError("Updater replaced a file before parent shutdown")
             stop(parent)
             if child.wait(timeout=30):
-                raise RuntimeError("Update helper failed; see updater.log")
+                raise RuntimeError(f"Update helper failed. See {log_file.name}")
             for current, backup, expected, old in ((app, stage / "old-app", plan["app"], old_app),
                                                    (engine, stage / "old-neuron", plan["engine"], old_engine)):
                 if hashlib.sha256(current.read_bytes()).hexdigest() != expected["digest"][7:]:
@@ -316,7 +365,8 @@ def smoke_updater(app, engine, work, version):
                     raise RuntimeError("Updater did not preserve the old component")
             if sentinel.read_text() != "unchanged":
                 raise RuntimeError("Updater modified user state")
-            print("PASS shipped update helper: waits for exit, replaces both components, preserves backups/data, relaunches", flush=True)
+            action = "relaunches" if relaunch else "stays closed"
+            print(f"PASS update helper waits for exit, replaces both components, preserves backups/data and {action}", flush=True)
         finally:
             stop(parent)
             stop(child)
@@ -408,10 +458,13 @@ def main():
     parser.add_argument("--version", help="Expected local app or bundle version")
     parser.add_argument("--target", help="Verify both native executables and exercise local sign-in")
     parser.add_argument("--desktop", action="store_true", help="Exercise the app window under Xvfb on Linux")
+    parser.add_argument("--neovim", action="store_true", help="Check a disposable editor using nvim on PATH")
     parser.add_argument("--legacy", action="store_true", help="Older release without the updater/build-version flag")
     parser.add_argument("--cloudflare", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="New directory for isolated artifacts and diagnostic logs")
     args = parser.parse_args()
+    if args.neovim and (not (args.app or args.server) or not shutil.which("nvim")):
+        parser.error("--neovim requires --app or --server and nvim on PATH")
     if args.desktop and (not args.app or platform.system() != "Linux" or not os.environ.get("DISPLAY")):
         parser.error("--desktop requires --app on Linux with an isolated display")
     if (args.app or args.server) and (not args.target or args.legacy):
@@ -433,7 +486,7 @@ def main():
     if not version:
         parser.error("--version is required for a local build")
     if args.app or args.server:
-        smoke_app(args.app or args.server, work, version, args.target, args.desktop, bool(args.server))
+        smoke_app(args.app or args.server, work, version, args.target, args.desktop, bool(args.server), args.neovim)
     else:
         smoke_bundle(archive, work, version, args.legacy, args.target)
     if args.cloudflare:

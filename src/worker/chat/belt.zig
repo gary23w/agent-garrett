@@ -255,7 +255,9 @@ pub fn splitBelt(gpa: std.mem.Allocator, defs: []const u8, small: bool) !Split {
         const line = std.mem.trim(u8, raw, " \t\r,");
         if (line.len == 0) continue;
         const name = defName(line) orelse continue;
-        const in_core = if (small) blk: {
+        // The small, owner-only desktop set must be ready on the first
+        // turn, including for models that only see the compact tool map.
+        const in_core = if (@import("../../plug/desktop.zig").isTool(name)) true else if (small) blk: {
             for (CORE_SMALL) |c| if (std.mem.eql(u8, c, name)) break :blk true;
             break :blk false;
         } else !isDiscovered(name);
@@ -1511,6 +1513,19 @@ test "the def readers cope with the real belt's shapes" {
     while (it.next()) |n| try tt.expect(!std.mem.eql(u8, pathFor(n), "other"));
     try tt.expectEqualStrings("connect/plugins", pathFor("plug_jira_create_issue"));
     try tt.expectEqualStrings("other", pathFor("teleport"));
+}
+
+test "the first turn can use attached desktop tools on both model sizes" {
+    const gpa = tt.allocator;
+    const all = try fixtureDefs(gpa, "plug_meshtor_desktop plug_meshtor_browser plug_meshtor_neovim plug_neovim_editor plug_jira_issue", "x ");
+    defer gpa.free(all);
+    for ([_]bool{ true, false }) |small| {
+        const split = try splitBelt(gpa, all, small);
+        defer gpa.free(split.core);
+        defer gpa.free(split.map);
+        try tt.expectEqual(4, std.mem.count(u8, split.core, "\"name\":\"plug_"));
+        try tt.expect(std.mem.indexOf(u8, split.map, "plug_jira_issue") != null);
+    }
 }
 
 test "splitBelt: a small model keeps the core in hand and walks the rest; a large one walks only what grows" {

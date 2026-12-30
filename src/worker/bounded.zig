@@ -48,6 +48,8 @@ pub const Options = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     /// The bound: the whole run, spawn to exit, in milliseconds. Output never extends it.
     bound_ms: u64,
+    /// Optional early stop, including for a silent download during app shutdown.
+    stop: ?*const std.atomic.Value(bool) = null,
     /// stdout past this many bytes ends the run as `.overflow` (std.process.run's stdout_limit, whose
     /// StreamTooLong also ended it), unless `head_tail`.
     stdout_limit: usize,
@@ -158,6 +160,21 @@ const Ends = struct {
     }
 };
 
+// Poll only cancellable commands. Keep the original deadline across reads.
+fn fillUntil(mr: *std.Io.File.MultiReader, io: std.Io, deadline: std.Io.Timeout, stop: ?*const std.atomic.Value(bool)) !void {
+    const flag = stop orelse return mr.fill(256, deadline);
+    while (!flag.load(.acquire)) {
+        const remaining = deadline.toDurationFromNow(io).?.raw.toMilliseconds();
+        if (remaining <= 0) break;
+        mr.fill(256, .{ .duration = .{ .raw = .fromMilliseconds(@min(remaining, 250)), .clock = .awake } }) catch |err| {
+            if (err == error.Timeout) continue;
+            return err;
+        };
+        return;
+    }
+    return error.Timeout;
+}
+
 /// Run `o.argv` to its end or its bound, whichever comes first, with both streams captured. Never fails: how it
 /// ended is `end`. stdin is `o.stdin` then closed, or closed from the start (`.ignore`), and no console window opens
 /// on Windows.
@@ -194,7 +211,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
     var ends: [2]Ends = .{ .{}, .{} }; // stdout, stderr under head_tail
     defer for (ends) |e| gpa.free(e.head);
     var r: Result = .{ .end = .exited };
-    while (mr.fill(256, deadline)) |_| {
+    while (fillUntil(&mr, io, deadline, o.stop)) |_| {
         if (o.head_tail) {
             ends[0].trim(gpa, out, o.stdout_limit);
             ends[1].trim(gpa, er, o.stderr_limit);

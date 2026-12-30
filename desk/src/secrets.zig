@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const log = @import("log.zig");
+const catalog = @import("catalog.zig");
 
 const FILE_WIN = "chat_key.bin";
 const FILE_POSIX = "chat_key";
@@ -95,6 +96,50 @@ pub fn load(io: Io, gpa: std.mem.Allocator, dir: []const u8, out: []u8) usize {
 fn pathForSlug(gpa: std.mem.Allocator, dir: []const u8, slug: []const u8) ?[]u8 {
     const ext = if (builtin.os.tag == .windows) ".bin" else "";
     return std.fmt.allocPrint(gpa, "{s}/chat_key_{s}{s}", .{ dir, slug, ext }) catch null;
+}
+
+pub fn modelSlot(slug: []const u8) bool {
+    for (catalog.providers) |p| if (p.needs_key and std.mem.eql(u8, slug, p.key)) return true;
+    const prefix = "custom-";
+    if (!std.mem.startsWith(u8, slug, prefix) or slug.len != prefix.len + 32) return false;
+    for (slug[prefix.len..]) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+fn modelKeyFile(name: []const u8) bool {
+    const ext = if (builtin.os.tag == .windows) ".bin" else "";
+    if (!std.mem.endsWith(u8, name, ext)) return false;
+    const stem = name[0 .. name.len - ext.len];
+    if (std.mem.eql(u8, stem, FILE_POSIX)) return true;
+    const prefix = FILE_POSIX ++ "_";
+    if (!std.mem.startsWith(u8, stem, prefix)) return false;
+    const slug = stem[prefix.len..];
+    return std.mem.eql(u8, slug, "custom") or modelSlot(slug);
+}
+
+/// Only the desktop's model slots, including legacy keys and inactive custom origins.
+/// Finish enumerating this directory before deleting so iteration never skips a key.
+pub fn clearModelKeys(io: Io, gpa: std.mem.Allocator, dir: []const u8) !void {
+    var d = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer d.close(io);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file and modelKeyFile(entry.name)) try names.append(a, try a.dupe(u8, entry.name));
+    }
+    var failed = false;
+    for (names.items) |name| {
+        d.deleteFile(io, name) catch |err| {
+            if (err != error.FileNotFound) failed = true;
+        };
+    }
+    if (failed) return error.Incomplete;
 }
 
 /// Persist `key` for provider `slug`. Empty removes just that provider's key.

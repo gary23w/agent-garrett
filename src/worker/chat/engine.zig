@@ -3520,8 +3520,9 @@ pub fn runTurn(app: *App, uid: u64, conv: []const u8, trio: ModelTrio, user_text
     // and stays byte-identical across the turn's inferences — the same prefix-cache discipline buildTurnTools
     // follows. execute-side interception (below) routes these names to the plugin executor.
     if (plugins.current(&app.plugs)) |preg| {
-        if (preg.schemas.len > 0) {
-            if (std.fmt.allocPrint(gpa, "{s}{s}", .{ turn_tools, preg.schemas })) |merged| {
+        const extra = preg.schemasFor(is_admin);
+        if (extra.len > 0) {
+            if (std.fmt.allocPrint(gpa, "{s}{s}", .{ turn_tools, extra })) |merged| {
                 if (turn_tools_owned) |old| gpa.free(old);
                 turn_tools_owned = merged;
                 turn_tools = merged;

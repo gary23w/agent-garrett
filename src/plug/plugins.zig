@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const lua = @import("lua.zig");
+pub const desktop = @import("desktop.zig");
 const theme = @import("theme.zig");
 const mcp = @import("../worker/mcp/client.zig");
 
@@ -33,7 +34,7 @@ pub const MAX_PLUGINS = 24;
 pub const MAX_TOOLS_PER_PLUGIN = 16;
 pub const NAME_MAX = 24;
 
-pub const ToolKind = enum { script, mcp_bridge };
+pub const ToolKind = enum { script, mcp_bridge, neovim };
 
 pub const PlugTool = struct {
     /// Full advertised name: "plug_<plugin>_<short>". Arena-owned.
@@ -50,6 +51,7 @@ pub const PlugTool = struct {
 pub const State = enum { ok, failed };
 
 pub const Plugin = struct {
+    session_only: bool = false,
     name: []const u8 = "",
     version: []const u8 = "",
     description: []const u8 = "",
@@ -90,6 +92,21 @@ pub const Registry = struct {
     themes: theme.ThemeSet = .{},
     /// ",\n{tool schema},\n{tool schema}" — ready to append to a turn's tools array. Arena-owned.
     schemas: []const u8 = "",
+    desktop_session: desktop.Session = .{},
+    common_schemas: []const u8 = "",
+
+    pub fn sessionActive(reg: *const Registry, admin: bool) bool {
+        return admin and reg.desktop_session.active(reg.io);
+    }
+
+    pub fn schemasFor(reg: *const Registry, admin: bool) []const u8 {
+        return if (reg.sessionActive(admin)) reg.schemas else reg.common_schemas;
+    }
+
+    pub fn sessionTool(reg: *Registry, name: []const u8) bool {
+        const hit = reg.findTool(name) orelse return false;
+        return hit.p.session_only and desktop.isTool(name);
+    }
 
     pub fn count(reg: *const Registry) usize {
         return reg.plugins.len;
@@ -125,6 +142,8 @@ pub const Registry = struct {
     /// Run every policy hook over this call. null ⇒ allowed. Otherwise a gpa-owned refusal string
     /// shaped like the engine's own refusals ("(...)"), ready to use as the tool result.
     pub fn policyGate(reg: *Registry, gpa: std.mem.Allocator, uid: u64, admin: bool, conv: []const u8, tool: []const u8, args_json: []const u8) ?[]u8 {
+        if (reg.sessionTool(tool) and !reg.sessionActive(admin))
+            return gpa.dupe(u8, "(Desktop control is off for this session.)") catch @constCast("");
         for (reg.plugins) |*p| {
             if (p.state != .ok or p.policy_ref == lua.NOREF) continue;
             const vm = p.vm orelse continue;
@@ -190,6 +209,7 @@ pub const Registry = struct {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(gpa);
         for (reg.plugins) |*p| {
+            if (p.session_only and !reg.sessionActive(admin)) continue;
             if (p.state != .ok or p.prompt_ref == lua.NOREF) continue;
             const vm = p.vm orelse continue;
             p.mtx.lockUncancelable(reg.io);
@@ -237,7 +257,10 @@ pub const Registry = struct {
             return std.fmt.allocPrint(gpa, "(unknown plugin tool: {s})", .{name}) catch @constCast("");
         const p = hit.p;
         const t = hit.t;
+        if (p.session_only and !reg.desktop_session.active(reg.io))
+            return gpa.dupe(u8, "(Desktop control has ended.)") catch @constCast("");
         switch (t.kind) {
+            .neovim => return desktop.editVisible(gpa, reg.io, reg.environ.?, reg.desktop_session.editor.?, args_json),
             .mcp_bridge => {
                 const srv = p.mcp_srv orelse return std.fmt.allocPrint(gpa, "(plugin {s}: no MCP server configured)", .{p.name}) catch @constCast("");
                 const env = reg.environ orelse return std.fmt.allocPrint(gpa, "(plugin {s}: server environment unavailable for MCP spawn)", .{p.name}) catch @constCast("");
@@ -299,7 +322,7 @@ pub const Registry = struct {
             out.appendSlice(gpa, ",\"description\":") catch {};
             jsonStr(gpa, &out, p.description);
             out.print(gpa, ",\"kind\":\"{s}\",\"state\":\"{s}\",\"hook_errors\":{d}", .{
-                if (p.mcp_srv != null) "mcp" else "script",
+                if (p.mcp_srv != null) "mcp" else if (p.session_only) "native" else "script",
                 @tagName(p.state),
                 p.hook_errors,
             }) catch {};
@@ -709,6 +732,7 @@ pub fn loadAll(gpa: std.mem.Allocator, io: std.Io, environ: ?*const std.process.
     };
     const a = reg.arena_state.allocator();
     reg.data_dir = a.dupe(u8, data_dir) catch "";
+    reg.desktop_session = desktop.Session.detect(io, environ);
 
     theme.loadWorkspace(gpa, io, data_dir, &reg.themes);
     // Cache the compiled set as JSON so the desk (a thin client on this same machine) can render user
@@ -743,8 +767,32 @@ pub fn loadAll(gpa: std.mem.Allocator, io: std.Io, environ: ?*const std.process.
     }
 
     var plugins: std.ArrayListUnmanaged(Plugin) = .empty;
+    // Lua closures retain Plugin pointers. Reserve once before loading them.
+    plugins.ensureTotalCapacity(a, n_dirs + 1) catch return reg;
+    const session = reg.desktop_session;
+    if (session.active(io)) {
+        const name = if (session.channel != null) "meshtor" else "neovim";
+        const folder = std.fmt.allocPrint(a, "{s}/{s}", .{ pdir_path, name }) catch return reg;
+        const marker = std.fmt.allocPrint(a, "{s}/.disabled", .{folder}) catch return reg;
+        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| {} else |err| {
+            if (err == error.FileNotFound) {
+                const p = plugins.addOneAssumeCapacity();
+                p.* = .{ .reg = reg, .session_only = true, .dir = folder, .name = name };
+                if (session.channel != null) {
+                    loadOne(reg, p, @embedFile("meshtor.lua"), opts);
+                } else {
+                    p.description = desktop.description;
+                    p.version = "1.0";
+                    p.tools.append(gpa, .{ .name = "plug_neovim_editor", .short = "editor", .description = desktop.description, .params_json = desktop.schema, .kind = .neovim }) catch return reg;
+                }
+            }
+        }
+    }
     for (0..n_dirs) |di| {
         const dname = names[di][0..lens[di]];
+        // The OS also writes a legacy manifest even when control is off.
+        if (session.mesh_os and std.mem.eql(u8, dname, "meshtor")) continue;
+        if (session.editor != null and std.mem.eql(u8, dname, "neovim")) continue;
         var pathb: [640]u8 = undefined;
         // disabled marker: a `.disabled` file in the plugin folder skips it entirely
         const disabled = std.fmt.bufPrint(&pathb, "{s}/{s}/.disabled", .{ pdir_path, dname }) catch continue;
@@ -763,7 +811,8 @@ pub fn loadAll(gpa: std.mem.Allocator, io: std.Io, environ: ?*const std.process.
         loadOne(reg, p, src, opts);
     }
     reg.plugins = plugins.items;
-    reg.schemas = buildSchemas(reg) catch "";
+    reg.schemas = buildSchemas(reg, true) catch "";
+    reg.common_schemas = if (session.channel != null or session.editor != null) buildSchemas(reg, false) catch "" else reg.schemas;
     return reg;
 }
 
@@ -792,9 +841,11 @@ fn loadOne(reg: *Registry, p: *Plugin, manifest_src: []const u8, opts: LoadOptio
         failPlugin(reg, p, "manifest never called veil.plugin{ name = ... }");
         return;
     }
-    // duplicate plugin names: first (alphabetical dir) wins
-    for (reg.plugins) |*other| {
-        _ = other;
+    if (!p.session_only and ((reg.desktop_session.mesh_os and std.mem.eql(u8, p.name, "meshtor")) or
+        (reg.desktop_session.editor != null and std.mem.eql(u8, p.name, "neovim"))))
+    {
+        failPlugin(reg, p, "This desktop plugin is managed by the active session.");
+        return;
     }
     // MCP bridge: list the server's tools once at load and advertise each as plug_<name>_<tool>
     if (p.mcp_srv) |srv| {
@@ -845,7 +896,7 @@ fn addMcpTools(reg: *Registry, p: *Plugin, listing_json: []const u8) !void {
         } else "";
         var full_buf: [96]u8 = undefined;
         const full = std.fmt.bufPrint(&full_buf, "plug_{s}_{s}", .{ p.name, tname }) catch continue;
-        if (full.len > 64) continue;
+        if (full.len > 64 or (p.session_only and !desktop.isTool(full))) continue;
         var schema: []const u8 = "{\"type\":\"object\",\"properties\":{}}";
         if (to.get("inputSchema")) |is| {
             schema = std.json.Stringify.valueAlloc(a, is, .{}) catch schema;
@@ -862,12 +913,12 @@ fn addMcpTools(reg: *Registry, p: *Plugin, listing_json: []const u8) !void {
 
 /// Join every ok plugin tool into ",\n{schema},\n{schema}" for buildTurnTools to append. The
 /// string is stable for the registry's lifetime — the same prefix-cache discipline recipes follow.
-fn buildSchemas(reg: *Registry) ![]const u8 {
+fn buildSchemas(reg: *Registry, include_session: bool) ![]const u8 {
     const a = reg.arena_state.allocator();
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(reg.gpa);
     for (reg.plugins) |*p| {
-        if (p.state != .ok) continue;
+        if (p.state != .ok or (p.session_only and !include_session)) continue;
         for (p.tools.items) |*t| {
             try out.appendSlice(reg.gpa, ",\n{\"type\":\"function\",\"function\":{\"name\":");
             jsonStr(reg.gpa, &out, t.name);
@@ -1015,6 +1066,42 @@ test "plugins: manifest registers meta + tool + hooks; tool executes; policy den
     try std.testing.expect(std.mem.indexOf(u8, lj, "\"state\":\"failed\"") != null);
 }
 
+test "desktop tools stay owner-only and follow the session grant" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const data_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = std.process.Environ.Map.init(t_alloc);
+    defer env.deinit();
+    try env.put("GARRETT_NVIM", "127.0.0.1:7101");
+    try env.put("NL_BIND", "0.0.0.0");
+    try std.testing.expect(!desktop.Session.detect(io, &env).active(io));
+    try env.put("NL_BIND", "127.0.0.1");
+    const reg = loadAll(t_alloc, io, &env, data_path, .{ .skip_mcp_listing = true });
+    defer {
+        reg.deinit();
+        t_alloc.destroy(reg);
+    }
+    // The OS launcher is the sole source of approval on MeshTor.
+    if (reg.desktop_session.mesh_os) {
+        try std.testing.expectEqual(0, reg.schemasFor(true).len);
+        return;
+    }
+    const id = "plug_neovim_editor";
+    try std.testing.expect(reg.sessionTool(id));
+    try std.testing.expect(std.mem.indexOf(u8, reg.schemasFor(true), id) != null);
+    try std.testing.expectEqual(0, reg.schemasFor(false).len);
+    const denied = reg.policyGate(t_alloc, 2, false, "", id, "{}") orelse return error.ExpectedDenial;
+    defer t_alloc.free(denied);
+    try std.testing.expect(reg.policyGate(t_alloc, 1, true, "", id, "{}") == null);
+    reg.desktop_session.editor = null;
+    try std.testing.expectEqual(0, reg.schemasFor(true).len);
+    const ended = reg.execTool(t_alloc, id, "{}");
+    defer t_alloc.free(ended);
+    try std.testing.expect(std.mem.indexOf(u8, ended, "ended") != null);
+}
+
 test "plugins: empty/missing dir loads an empty registry with themes" {
     var threaded = std.Io.Threaded.init(t_alloc, .{});
     defer threaded.deinit();
@@ -1053,8 +1140,7 @@ test "plugins: veil.read_file cannot escape the plugin folder, and the target re
     const SECRET = "outside-the-sandbox-canary";
     try tmp.dir.writeFile(io, .{ .sub_path = "escape-target.txt", .data = SECRET });
 
-    try writePlugin(io, tmp.dir,
-        "reader",
+    try writePlugin(io, tmp.dir, "reader",
         \\veil.plugin{ name = "reader", version = "1.0", description = "reads" }
         \\veil.tool{
         \\  name = "get",

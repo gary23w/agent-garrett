@@ -34,78 +34,267 @@ const helper = if (windows) "helper.exe" else "helper";
 const staged_app = if (windows) "app.exe" else "app";
 const repo = "https://github.com/gary23w/agent-garrett/releases/download/";
 const limit = 512 * 1024 * 1024;
-pub const Phase = enum(u8) { disabled, checking, current, available, installing, restart, failed };
+pub const Phase = enum(u8) { disabled, idle, checking, current, available, preparing, ready, installing, restart, failed };
 pub var phase = std.atomic.Value(Phase).init(.disabled);
 var thread: ?std.Thread = null;
 var context: struct { io: Io, gpa: std.mem.Allocator, version: []const u8, args: []const []const u8 } = undefined;
 var failure: []const u8 = "";
 var release_json: ?[]u8 = null;
 var store_managed = false;
+var notify_only = false;
+var background_check = false;
+var prepared: ?[]u8 = null;
+var cancel = std.atomic.Value(bool).init(false);
+var published: [64]u8 = undefined;
+var published_len: usize = 0;
+const StoreCheck = @import("store_updates.zig").Check;
+var store_query: ?StoreCheck = null;
+var owner_window: ?*anyopaque = null;
+var schedule: Schedule = .{};
+var last_poll: i64 = -1;
+var was_auto = false;
+var last_notice: [64]u8 = undefined;
+var last_notice_len: usize = 0;
+
+pub const STORE_UPDATES = "ms-windows-store://downloadsandupdates";
+pub const STORE_PAGE = "https://apps.microsoft.com/detail/9MVQ78SK0CW6";
+pub const RELEASES = "https://github.com/gary23w/agent-garrett/releases/latest";
+pub const DOWNLOADS = "https://gary23w.github.io/agent-garrett/";
+
+/// All scheduling, notifications, and Store COM calls belong to the window
+/// thread. A worker publishes immutable results via the atomic phase.
+const Schedule = struct {
+    last: ?i64 = null,
+
+    fn due(self: Schedule, enabled: bool, now: i64, p: Phase, managed: bool) bool {
+        if (!enabled) return false;
+        const interval: i64 = switch (p) {
+            .idle => return true,
+            .failed => 30 * 60,
+            .current => 6 * 3600,
+            .available => if (managed) 6 * 3600 else return false,
+            else => return false,
+        };
+        const last = self.last orelse return true;
+        return now < last or now - last >= interval;
+    }
+};
+
+pub fn isStore() bool {
+    return store_managed;
+}
+
+pub fn checksOnly() bool {
+    return notify_only;
+}
+
+pub fn version() []const u8 {
+    return if (phase.load(.acquire) == .disabled) "" else context.version;
+}
+
+pub fn latest() []const u8 {
+    return switch (phase.load(.acquire)) {
+        .available, .preparing, .ready, .installing, .restart, .failed => published[0..published_len],
+        else => "",
+    };
+}
+
+pub fn recommended() bool {
+    return switch (phase.load(.acquire)) {
+        .available, .preparing, .ready, .installing, .restart => true,
+        .failed => published_len != 0,
+        else => false,
+    };
+}
 
 pub fn status() []const u8 {
     return switch (phase.load(.acquire)) {
-        .disabled => if (store_managed) "Microsoft Store manages app updates. Open Microsoft Store to check for updates." else "Updates require an official installed bundle.",
-        .checking => "Checking GitHub releases...",
-        .current => "You have the latest stable release.",
-        .available => "A new release is available. Updating restarts the app; finish active work first.",
-        .installing => "Downloading and verifying the update...",
+        .disabled => if (store_managed) "Microsoft Store manages app updates." else "Use your package manager or get an official bundle from Downloads.",
+        .idle => "Check for a new version at any time.",
+        .checking => if (store_managed) "Checking Microsoft Store..." else "Checking for a stable release...",
+        .current => "You're up to date.",
+        .available => if (store_managed) "A newer version is available in Microsoft Store." else if (notify_only) "Use your system updater or download the latest bundle. This installation is managed separately." else "Update recommended. Finish active work before restarting.",
+        .preparing => "Downloading and verifying in the background. You can keep working.",
+        .ready => if (was_auto) "Ready to install when you quit Garrett. Restart now to use it sooner." else "Verified and ready. Restart to install this version.",
+        .installing => "Preparing to restart with the verified update...",
         .restart => "Restarting to install the verified update...",
         .failed => failure,
     };
 }
 
-/// The Store page that checks for updates and installs them. An install from the Store updates only there.
-pub const STORE_UPDATES = "ms-windows-store://downloadsandupdates";
+pub const Action = struct { label: [:0]const u8, does: enum { nothing, check, install, store, downloads } };
 
-pub const Action = struct { label: [:0]const u8, does: enum { nothing, check, install, store } };
-
-/// What the update button says and does now. `nothing` draws it disabled: work is under way, or this copy cannot
-/// update itself. A Store install used to get that too, a dead button under "Open Microsoft Store to check".
 pub fn action() Action {
-    return switch (phase.load(.acquire)) {
-        .disabled => if (store_managed) .{ .label = "Open Microsoft Store", .does = .store } else .{ .label = "Check for updates", .does = .nothing },
-        .available => .{ .label = "Update & restart", .does = .install },
-        .current, .failed => .{ .label = "Check for updates", .does = .check },
-        .checking, .installing, .restart => .{ .label = "Check for updates", .does = .nothing },
+    const p = phase.load(.acquire);
+    if (store_managed and (p == .disabled or p == .available or p == .failed))
+        return .{ .label = "Open Microsoft Store", .does = .store };
+    if (notify_only and p == .available) return .{ .label = "Downloads", .does = .downloads };
+    return switch (p) {
+        .disabled => .{ .label = "Downloads", .does = .downloads },
+        .available, .ready => .{ .label = "Update & restart", .does = .install },
+        .idle, .current, .failed => .{ .label = "Check for updates", .does = .check },
+        .checking => .{ .label = "Checking...", .does = .nothing },
+        .preparing => .{ .label = "Downloading...", .does = .nothing },
+        .installing, .restart => .{ .label = "Updating...", .does = .nothing },
     };
 }
 
-pub fn configure(io: Io, gpa: std.mem.Allocator, version: []const u8, args: []const []const u8) void {
-    context = .{ .io = io, .gpa = gpa, .version = version, .args = args };
+pub fn configure(io: Io, gpa: std.mem.Allocator, running_version: []const u8, args: []const []const u8) void {
+    context = .{ .io = io, .gpa = gpa, .version = running_version, .args = args };
     store_managed = distribution.isPackaged();
 }
 
-pub fn start() void {
-    if (store_managed) return;
+/// Identify the distribution without contacting a server. The settings load
+/// must complete before an automatic check, including on upgrades.
+pub fn start(hwnd: ?*anyopaque) void {
     if (phase.load(.acquire) != .disabled) return;
+    owner_window = hwnd;
+    if (store_managed) {
+        phase.store(.idle, .release);
+        return;
+    }
     var b: [4096]u8 = undefined;
     const n = std.process.executablePath(context.io, &b) catch return;
     if (!isAppName(std.fs.path.basename(b[0..n]))) return;
     const root = std.fs.path.dirname(b[0..n]) orelse return;
-    const marker = std.fmt.allocPrint(context.gpa, "{s}/veil-install.txt", .{root}) catch return;
-    defer context.gpa.free(marker);
-    const raw = dir.cwd().readFileAlloc(context.io, marker, context.gpa, .limited(64)) catch return;
-    defer context.gpa.free(raw);
-    if (!std.mem.eql(u8, std.mem.trim(u8, raw, "\r\n"), "veil-bundle-v1")) return;
-    launch(false);
+    notify_only = !canReplace(root);
+    phase.store(.idle, .release);
 }
 
-pub fn finish() void {
+// A signed package, image or source build can still report an available
+// release. Only a writable, explicitly marked bundle may replace itself.
+fn canReplace(root: []const u8) bool {
+    const marker = std.fmt.allocPrint(context.gpa, "{s}/veil-install.txt", .{root}) catch return false;
+    defer context.gpa.free(marker);
+    const raw = dir.cwd().readFileAlloc(context.io, marker, context.gpa, .limited(64)) catch return false;
+    defer context.gpa.free(raw);
+    if (!std.mem.eql(u8, std.mem.trim(u8, raw, "\r\n"), "veil-bundle-v1")) return false;
+    const bin = std.fmt.allocPrint(context.gpa, "{s}/bin", .{root}) catch return false;
+    defer context.gpa.free(bin);
+    for ([_][]const u8{ root, bin }) |path| dir.cwd().access(context.io, path, .{ .write = true }) catch return false;
+    return true;
+}
+
+fn stopStoreCheck() void {
+    if (store_query) |*query| query.close();
+    store_query = null;
+}
+
+fn storeFailed() void {
+    stopStoreCheck();
+    failure = "Could not check Microsoft Store. Open the Store to check directly.";
+    phase.store(.failed, .release);
+}
+
+fn checkNow(now: i64, background: bool) void {
+    if (phase.load(.acquire) == .disabled) return;
+    schedule.last = now;
+    background_check = background;
+    if (!store_managed) return launch(.check);
+    if (store_query != null) return;
+    store_query = StoreCheck.begin(owner_window) catch return storeFailed();
+    phase.store(.checking, .release);
+}
+
+pub fn manualCheck(now: i64) void {
+    if (action().does == .check) checkNow(now, false);
+}
+
+/// Called even while the app is in the tray. Returns true for one notification
+/// per available release in this run. No check ever forces a restart.
+pub fn tick(now: i64, enabled: bool) bool {
+    if (enabled != was_auto) {
+        was_auto = enabled;
+        if (enabled) {
+            schedule.last = null;
+        } else {
+            const running = phase.load(.acquire);
+            if (running == .checking and background_check and store_managed) {
+                stopStoreCheck();
+                phase.store(.idle, .release);
+            } else if (running == .preparing or (running == .checking and background_check)) {
+                cancel.store(true, .release);
+            }
+        }
+    }
+    if (store_query) |*query| {
+        if (last_poll == now) return false;
+        last_poll = now;
+        if (now - (schedule.last orelse now) > 60) {
+            storeFailed();
+        } else if (query.poll()) |result| {
+            if (result) |found| {
+                stopStoreCheck();
+                phase.store(if (found) .available else .current, .release);
+            }
+        } else |_| storeFailed();
+    }
+    const p = phase.load(.acquire);
+    if (schedule.due(enabled, now, p, store_managed or notify_only)) {
+        checkNow(now, true);
+        return false;
+    }
+    if (p != .available or !enabled) return false;
+    const tag = if (store_managed) "Microsoft Store" else published[0..published_len];
+    const fresh = !std.mem.eql(u8, tag, last_notice[0..last_notice_len]);
+    if (fresh) {
+        @memcpy(last_notice[0..tag.len], tag);
+        last_notice_len = tag.len;
+    }
+    if (!store_managed and !notify_only) launch(.prepare);
+    return fresh;
+}
+
+fn join() void {
     if (thread) |th| th.join();
     thread = null;
+}
+
+pub fn finish(apply_on_quit: bool) void {
+    stopStoreCheck();
+    if (phase.load(.acquire) != .installing) cancel.store(true, .release);
+    join();
+    cancel.store(false, .release);
+    if (prepared) |stage| {
+        if (apply_on_quit and phase.load(.acquire) == .ready and !store_managed and !notify_only) {
+            handoff(stage, false) catch |err| std.log.warn("Update on quit deferred: {s}", .{@errorName(err)});
+        }
+        if (prepared != null) discardPrepared();
+    }
     if (release_json) |raw| context.gpa.free(raw);
     release_json = null;
 }
 
-pub fn launch(install: bool) void {
-    if (store_managed) return;
+fn discardPrepared() void {
+    const stage = prepared orelse return;
+    dir.cwd().deleteTree(context.io, stage) catch {};
+    context.gpa.free(stage);
+    prepared = null;
+}
+
+pub fn installNow() void {
+    if (action().does == .install) launch(.install);
+}
+
+const Job = enum { check, prepare, install };
+
+fn launch(job: Job) void {
+    if (store_managed or (notify_only and job != .check)) return;
     const p = phase.load(.acquire);
-    if (p == .checking or p == .installing or p == .restart) return;
-    if (install and p != .available) return;
-    if (thread) |th| th.join();
-    thread = null;
-    phase.store(if (install) .installing else .checking, .release);
-    thread = vthread.spawn("updater", work, .{install}) catch {
+    switch (job) {
+        .check => if (p != .idle and p != .current and p != .failed) return,
+        .prepare => if (p != .available) return,
+        .install => if (p != .available and p != .ready) return,
+    }
+    join();
+    cancel.store(false, .release);
+    const next: Phase = switch (job) {
+        .check => .checking,
+        .prepare => .preparing,
+        .install => .installing,
+    };
+    phase.store(next, .release);
+    thread = vthread.spawn("updater", work, .{job}) catch {
         failure = "Could not start the update worker.";
         phase.store(.failed, .release);
         return;
@@ -121,17 +310,65 @@ test "packaged installs cannot check or install a GitHub update" {
     }
     store_managed = true;
     phase.store(.disabled, .release);
-    start();
-    launch(false);
+    launch(.check);
     try std.testing.expectEqual(Phase.disabled, phase.load(.acquire));
     try std.testing.expect(std.mem.indexOf(u8, status(), "Microsoft Store") != null);
-    try std.testing.expectEqual(.store, action().does); // its button opens the Store instead of being dead
+    try std.testing.expectEqual(.store, action().does);
     store_managed = false;
-    try std.testing.expectEqual(.nothing, action().does);
+    try std.testing.expectEqual(.downloads, action().does);
     store_managed = true;
     phase.store(.available, .release);
-    launch(true);
+    installNow();
+    try std.testing.expectEqual(.store, action().does);
     try std.testing.expectEqual(Phase.available, phase.load(.acquire));
+}
+
+test "a system install recommends newer versions once without downloading replacement files" {
+    const before = phase.load(.acquire);
+    const previous = notify_only;
+    defer {
+        phase.store(before, .release);
+        notify_only = previous;
+        schedule = .{};
+        was_auto = false;
+        published_len = 0;
+        last_notice_len = 0;
+    }
+    const json =
+        \\{"tag_name":"v2.1.0","draft":false,"prerelease":false,"assets":[]}
+    ;
+    notify_only = true;
+    try inspectRelease(std.testing.allocator, json, "2.1.0");
+    try std.testing.expect(!recommended());
+    try inspectRelease(std.testing.allocator, json, "2.0.0");
+    try std.testing.expect(recommended());
+    try std.testing.expectEqualStrings("v2.1.0", latest());
+    was_auto = true;
+    schedule.last = 15;
+    try std.testing.expect(tick(16, true));
+    try std.testing.expect(!tick(17, true));
+    try std.testing.expectEqual(.downloads, action().does);
+    installNow();
+    try std.testing.expectEqual(Phase.available, phase.load(.acquire));
+    try std.testing.expect(thread == null);
+    notify_only = false;
+    try std.testing.expectError(error.PlatformUpdateNotPublished, inspectRelease(std.testing.allocator, json, "2.0.0"));
+    try std.testing.expectError(error.NotStableRelease, inspectRelease(std.testing.allocator,
+        \\{"tag_name":"v2.1.0","draft":false,"prerelease":true,"assets":[]}
+    , "2.0.0"));
+}
+
+test "auto checks wait for settings, recur after six hours and retry offline without overlapping" {
+    const expect = std.testing.expect;
+    const s: Schedule = .{ .last = 120 };
+    try expect(!s.due(false, 120, .idle, false));
+    try expect(s.due(true, 120, .idle, false));
+    try expect(!s.due(true, 121, .current, false));
+    try expect(s.due(true, 120 + 6 * 3600, .current, false));
+    try expect(s.due(true, 120 + 1800, .failed, true));
+    try expect(!s.due(true, 120 + 1799, .failed, false));
+    for ([_]Phase{ .checking, .preparing, .ready, .installing, .restart, .disabled }) |p| try expect(!s.due(true, 999999, p, false));
+    try expect(!s.due(false, 999999, .current, true));
 }
 
 const Asset = struct { name: []const u8, browser_download_url: []const u8, size: u64, digest: ?[]const u8 = null };
@@ -199,7 +436,7 @@ fn select(a: std.mem.Allocator, rel: Release, component: []const u8) !Asset {
 /// restarted at every read for one that does (see bounded.zig). It fails as before: the spawn's own error, Timeout at
 /// the bound, StreamTooLong past a limit, and DownloadOrProcessFailed for a failed exit.
 fn command(io: Io, a: std.mem.Allocator, argv: []const []const u8, seconds: u32) ![]u8 {
-    var r = bounded.run(a, io, .{ .argv = argv, .bound_ms = @as(u64, seconds) * 1000, .stdout_limit = 2 << 20, .stderr_limit = 4096 });
+    var r = bounded.run(a, io, .{ .argv = argv, .bound_ms = @as(u64, seconds) * 1000, .stop = &cancel, .stdout_limit = 2 << 20, .stderr_limit = 4096 });
     defer r.deinit(a);
     switch (r.end) {
         .exited, .signal => {},
@@ -240,8 +477,13 @@ fn verify(io: Io, path: []const u8, asset: Asset) !void {
     if (!std.ascii.eqlIgnoreCase(&hex, digest[7..])) return error.ChecksumMismatch;
 }
 
-fn work(install: bool) void {
-    perform(install) catch |err| {
+fn work(job: Job) void {
+    perform(job) catch |err| {
+        discardPrepared();
+        if (cancel.load(.acquire) and job != .install) {
+            phase.store(if (job == .check) .idle else .available, .release);
+            return;
+        }
         failure = switch (@as(anyerror, err)) {
             error.PlatformUpdateNotPublished, error.MissingReleaseDigest => "Release files are still being published. Check again later.",
             error.DownloadOrProcessFailed => "Could not reach GitHub. Check your connection, proxy and curl installation; retry.",
@@ -255,48 +497,64 @@ fn work(install: bool) void {
     };
 }
 
-fn perform(install: bool) !void {
+fn perform(job: Job) !void {
+    if (job == .check) return fetchRelease();
+    if (prepared == null) try prepare();
+    if (job == .prepare) {
+        phase.store(.ready, .release);
+        return;
+    }
+    try handoff(prepared.?, true);
+}
+
+fn fetchRelease() !void {
     const a = context.gpa;
     const io = context.io;
-    if (!install) {
-        if (release_json) |raw| a.free(raw);
-        release_json = null;
-        release_json = try command(io, a, &.{ if (windows) "curl.exe" else "curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https", "--connect-timeout", "10", "--max-time", "20", "--user-agent", "agent-garrett-updater", "https://api.github.com/repos/gary23w/agent-garrett/releases/latest" }, 25);
-    }
-    const parsed = try std.json.parseFromSlice(Release, a, release_json orelse return error.NoRelease, .{ .ignore_unknown_fields = true });
+    if (release_json) |raw| a.free(raw);
+    release_json = null;
+    published_len = 0;
+    release_json = try command(io, a, &.{ if (windows) "curl.exe" else "curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https", "--connect-timeout", "10", "--max-time", "20", "--user-agent", "agent-garrett-updater", "https://api.github.com/repos/gary23w/agent-garrett/releases/latest" }, 25);
+    try inspectRelease(a, release_json.?, context.version);
+}
+
+fn inspectRelease(a: std.mem.Allocator, raw: []const u8, installed: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(Release, a, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const rel = parsed.value;
     if (rel.draft or rel.prerelease) return error.NotStableRelease;
     const next = try stable(rel.tag_name);
-    const current = try std.SemanticVersion.parse(context.version);
+    const current = try stable(installed);
     if (next.order(current) != .gt) {
         phase.store(.current, .release);
         return;
     }
-    const app_asset = try select(a, rel, "app");
-    const engine_asset = try select(a, rel, "neuron");
-    if (!install) {
-        phase.store(.available, .release);
-        return;
+    if (rel.tag_name.len > published.len) return error.InvalidVersion;
+    @memcpy(published[0..rel.tag_name.len], rel.tag_name);
+    published_len = rel.tag_name.len;
+    if (!notify_only) {
+        _ = try select(a, rel, "app");
+        _ = try select(a, rel, "neuron");
     }
+    phase.store(.available, .release);
+}
+
+fn prepare() !void {
+    const io = context.io;
+    const a = context.gpa;
+    const parsed = try std.json.parseFromSlice(Release, a, release_json orelse return error.NoRelease, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const app_asset = try select(a, parsed.value, "app");
+    const engine_asset = try select(a, parsed.value, "neuron");
+    const next = try stable(parsed.value.tag_name);
     var eb: [4096]u8 = undefined;
     const en = try std.process.executablePath(io, &eb);
     const root = std.fs.path.dirname(eb[0..en]) orelse return error.InvalidInstallPath;
-    const lock = try std.fmt.allocPrint(a, "{s}/.veil-update-lock", .{root});
-    defer a.free(lock);
-    dir.cwd().createDir(io, lock, .default_dir) catch |err| {
-        if (err == error.PathAlreadyExists) return error.UpdateAlreadyRunning;
-        return err;
-    };
-    var handed_off = false;
-    defer if (!handed_off) dir.cwd().deleteDir(io, lock) catch {};
     var random: [8]u8 = undefined;
     io.random(&random);
     const stage = try std.fmt.allocPrint(a, "{s}/.veil-update-{s}", .{ root, std.fmt.bytesToHex(random, .lower) });
-    defer a.free(stage);
+    errdefer a.free(stage);
     try dir.cwd().createDir(io, stage, .default_dir);
-    // Failed staging is disposable, but never delete a directory once the helper owns it.
-    defer if (!handed_off) dir.cwd().deleteTree(io, stage) catch {};
+    errdefer dir.cwd().deleteTree(io, stage) catch {};
     const app_path = try std.fmt.allocPrint(a, "{s}/" ++ staged_app, .{stage});
     defer a.free(app_path);
     const engine_path = try std.fmt.allocPrint(a, "{s}/neuron", .{stage});
@@ -305,29 +563,60 @@ fn perform(install: bool) !void {
     try verify(io, app_path, app_asset);
     try download(io, a, engine_asset.browser_download_url, engine_path);
     try verify(io, engine_path, engine_asset);
-    const hp = try std.fmt.allocPrint(a, "{s}/" ++ helper, .{stage});
-    defer a.free(hp);
-    try dir.cwd().copyFile(eb[0..en], dir.cwd(), hp, io, .{});
     if (!windows) {
-        const out = try command(io, a, &.{ "chmod", "700", hp, app_path, engine_path }, 10);
+        const out = try command(io, a, &.{ "chmod", "700", app_path, engine_path }, 10);
         a.free(out);
     }
     const built_version = try command(io, a, &.{ app_path, "--build-version" }, 15);
     defer a.free(built_version);
     const actual = try stable(std.mem.trim(u8, built_version, " \r\n"));
     if (actual.order(next) != .eq) return error.ReleaseVersionMismatch;
+    prepared = stage;
+}
+
+/// Only lock the install folder for the actual handoff, never during a
+/// background download or the rest of a long-running session.
+fn handoff(stage: []const u8, relaunch: bool) !void {
+    const a = context.gpa;
+    const io = context.io;
+    const root = std.fs.path.dirname(stage) orelse return error.InvalidInstallPath;
+    const parsed = try std.json.parseFromSlice(Release, a, release_json orelse return error.NoRelease, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const app_asset = try select(a, parsed.value, "app");
+    const engine_asset = try select(a, parsed.value, "neuron");
+    const lock = try std.fmt.allocPrint(a, "{s}/.veil-update-lock", .{root});
+    defer a.free(lock);
+    dir.cwd().createDir(io, lock, .default_dir) catch |err| {
+        if (err == error.PathAlreadyExists) return error.UpdateAlreadyRunning;
+        return err;
+    };
+    var handed_off = false;
+    defer if (!handed_off) dir.cwd().deleteDir(io, lock) catch {};
+    const hp = try std.fmt.allocPrint(a, "{s}/" ++ helper, .{stage});
+    defer a.free(hp);
+    var eb: [4096]u8 = undefined;
+    const en = try std.process.executablePath(io, &eb);
+    try dir.cwd().copyFile(eb[0..en], dir.cwd(), hp, io, .{});
+    if (!windows) {
+        const out = try command(io, a, &.{ "chmod", "700", hp }, 10);
+        a.free(out);
+    }
     var cwd: [4096]u8 = undefined;
-    const cwdn = try dir.cwd().realPath(io, &cwd);
-    const plan = Plan{ .app = app_asset, .engine = engine_asset, .args = context.args, .cwd = cwd[0..cwdn] };
+    // Dir.cwd() is AT_FDCWD on Linux and has no /proc/self/fd entry.
+    // On quit there is no child working directory to restore.
+    const cwdn = if (relaunch) try std.process.currentPath(io, &cwd) else 0;
+    const plan = Plan{ .app = app_asset, .engine = engine_asset, .args = if (relaunch) context.args else &.{}, .cwd = cwd[0..cwdn], .relaunch = relaunch };
     const json = try std.json.Stringify.valueAlloc(a, plan, .{});
     defer a.free(json);
     const pp = try std.fmt.allocPrint(a, "{s}/plan.json", .{stage});
     defer a.free(pp);
     try dir.cwd().writeFile(io, .{ .sub_path = pp, .data = json });
-    try spawnHelper(io, a, hp);
-    handed_off = true;
     const ready = try std.fmt.allocPrint(a, "{s}/ready", .{stage});
     defer a.free(ready);
+    try spawnHelper(io, a, hp);
+    handed_off = true;
+    prepared = null;
+    defer a.free(stage);
     var attempts: u32 = 0;
     while (attempts < 100) : (attempts += 1) {
         if (dir.cwd().openFile(io, ready, .{})) |f| {
@@ -340,7 +629,7 @@ fn perform(install: bool) !void {
     return error.UpdateHelperNotReady;
 }
 
-const Plan = struct { app: Asset, engine: Asset, args: []const []const u8, cwd: []const u8 };
+const Plan = struct { app: Asset, engine: Asset, args: []const []const u8, cwd: []const u8, relaunch: bool = true };
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn OpenProcess(u32, c_int, u32) callconv(.winapi) ?std.os.windows.HANDLE;
 extern "kernel32" fn WaitForSingleObject(std.os.windows.HANDLE, u32) callconv(.winapi) u32;
@@ -406,9 +695,10 @@ pub fn apply(io: Io, a: std.mem.Allocator, pid_text: []const u8) !void {
         defer a.free(logp);
         dir.cwd().writeFile(io, .{ .sub_path = logp, .data = @errorName(err) }) catch {};
         // Never start a mixed pair if filesystem recovery itself failed.
-        if (err != error.RollbackFailed) try restart(io, a, root, parsed.value);
+        if (parsed.value.relaunch and err != error.RollbackFailed) try restart(io, a, root, parsed.value);
         return err;
     };
+    if (!parsed.value.relaunch) return;
     restart(io, a, root, parsed.value) catch |err| {
         try rollbackInstalled(io, a, root, stage);
         try restart(io, a, root, parsed.value);

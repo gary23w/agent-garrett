@@ -52,6 +52,40 @@ fn runElevated(command: []const u8) ?[]const u8 {
     return "The administrator PowerShell window could not be opened. Nothing was installed.";
 }
 
+fn desktopReply(gpa: std.mem.Allocator, raw: []const u8, mesh: bool) store_mod.DesktopCheck {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
+    const outer = std.json.parseFromSliceLeaky(struct { ok: bool, result: []const u8 }, a, raw, opts) catch return .unavailable;
+    if (!outer.ok) return .unavailable;
+    if (mesh) {
+        const Reply = struct { content: []const struct { text: []const u8 }, isError: bool = false };
+        const mcp = std.json.parseFromSliceLeaky(Reply, a, outer.result, opts) catch return .unavailable;
+        if (mcp.isError or mcp.content.len != 1) return .unavailable;
+        const status = std.json.parseFromSliceLeaky(struct { tor_ready: bool }, a, mcp.content[0].text, opts) catch return .unavailable;
+        return if (status.tor_ready) .connected else .waiting_for_tor;
+    }
+    const editor = std.json.parseFromSliceLeaky(struct { buffers: []const struct { buffer: u32 } }, a, outer.result, opts) catch return .unavailable;
+    return if (editor.buffers.len == 0) .empty_editor else .connected;
+}
+
+test "connection check distinguishes a live editor, Tor readiness and a revoked grant" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(.connected, desktopReply(a,
+        \\{"ok":true,"result":"{\"buffers\":[{\"buffer\":4,\"file\":\"sample\"}]}"}
+    , false));
+    try std.testing.expectEqual(.empty_editor, desktopReply(a,
+        \\{"ok":true,"result":"{\"buffers\":[]}"}
+    , false));
+    try std.testing.expectEqual(.waiting_for_tor, desktopReply(a,
+        \\{"ok":true,"result":"{\"content\":[{\"text\":\"{\\\"tor_ready\\\":false}\"}]}"}
+    , true));
+    try std.testing.expectEqual(.unavailable, desktopReply(a,
+        \\{"ok":true,"result":"(Desktop control is off for this session.)"}
+    , true));
+}
+
 pub const Poller = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -110,7 +144,7 @@ pub const Poller = struct {
     last_cf_s: i64 = 0, // Cloudflare OAuth status poll throttle (reset to 0 to poll on the next tick)
     last_cfm_s: i64 = 0, // Cloudflare live-models fetch throttle (only while connected; 0 = fetch next tick)
     last_r2_s: i64 = 0, // R2 backup snapshot throttle (only while connected; the card's "backed up 2m ago")
-    last_tun_s: i64 = 0, // Cloudflare Tunnel snapshot throttle (3s while a flip is in flight, else 15s)
+
     last_switches_s: i64 = 0, // the account's setup switches were last read (every 5 min, or on Refresh)
     last_routing_s: i64 = 0, // the routing table and the usage history were last read (0 = next tick)
     last_gar_s: i64 = 0, // Security tools snapshot throttle (only while connected; 3s while a deploy is in flight, else 20s)
@@ -216,11 +250,11 @@ pub const Poller = struct {
                 .sched_run => self.doSchedRun(c.idStr()),
                 .oauth_cf_login => self.doOauthCfLogin(),
                 .oauth_cf_logout => self.doOauthCfLogout(),
-                .cf_tunnel_off => self.closeCfTunnel(),
                 .garrett_deploy => self.openUrl("https://agent.garrettstimpson.ca/dashboard"),
                 .garrett_connect => self.doGarrett(c.textStr()),
                 .garrett_login => self.doGarrettLogin(),
                 .web_app => self.doWebApp(),
+                .check_desktop => self.checkDesktop(),
                 .web_open => {
                     self.store.lock();
                     const local = netcli.localHost(self.store.settings.hostStr());
@@ -256,6 +290,37 @@ pub const Poller = struct {
                 .lineage_reject => self.doLineageDecide(c.idStr(), c.textStr(), false),
             }
         }
+    }
+
+    // Exercise the same owner-authorized path used by chat. Store only the
+    // connection result, never file names, page content or editor text.
+    fn checkDesktop(self: *Poller) void {
+        const store = self.store;
+        var token: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &token);
+        store.lock();
+        const mesh = store.mesh_os;
+        const local = netcli.localHost(store.settings.hostStr());
+        const target = store.settings.port;
+        const n = @min(token.len, store.settings.tokenStr().len);
+        @memcpy(token[0..n], store.settings.tokenStr()[0..n]);
+        store.unlock();
+        const request = if (mesh)
+            \\{"tool":"plug_meshtor_desktop","args":"{\"action\":\"status\"}"}
+        else
+            \\{"tool":"plug_neovim_editor","args":"{\"action\":\"list\"}"}
+        ;
+        var state: store_mod.DesktopCheck = .unavailable;
+        if (local and n > 0) {
+            if (netcli.chatTool(self.io, self.gpa, target, token[0..n], request)) |result| {
+                defer self.gpa.free(result.body);
+                if (result.status == 200) state = desktopReply(self.gpa, result.body, mesh);
+            }
+        }
+        store.lock();
+        defer store.unlock();
+        store.desktop_check = if (target == store.settings.port and netcli.localHost(store.settings.hostStr()) and
+            std.mem.eql(u8, token[0..n], store.settings.tokenStr())) state else .idle;
     }
 
     fn doWebApp(self: *Poller) void {
@@ -834,20 +899,6 @@ pub const Poller = struct {
                 self.last_r2_s = now_s;
                 self.refreshCfR2();
             }
-            // Cloudflare Tunnel snapshot — 3s while a switch flip is in flight (the URL appears within
-            // seconds of provisioning), 15s otherwise.
-            if (online and connected) {
-                const tun_busy = blk: {
-                    self.store.lock();
-                    defer self.store.unlock();
-                    break :blk self.store.cf_tun_busy;
-                };
-                const tun_every: i64 = if (tun_busy) 3 else 15;
-                if (now_s - self.last_tun_s >= tun_every) {
-                    self.last_tun_s = now_s;
-                    self.refreshCfTunnel();
-                }
-            }
             // Dashboard keys work without a separate Cloudflare login in NL-Veil.
             if (online) {
                 // Security tools snapshot — what the Settings card and every "use Security tools" box wait on. 20s;
@@ -1305,7 +1356,10 @@ pub const Poller = struct {
         };
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
         if (resp.status == 404) return self.keepMode(.{}); // a server from before private mode
-        if (resp.status == 200) self.keepMode(inference.Mode.parse(self.gpa, resp.body));
+        const got = inference.Mode.parse(self.gpa, resp.body);
+        if (resp.status == 200 and got.known) return self.keepMode(got);
+        // A failed refresh must never reset a previously confirmed local choice.
+        self.last_gar_s = 0;
     }
 
     fn keepMode(self: *Poller, got: inference.Mode) void {
@@ -1340,7 +1394,7 @@ pub const Poller = struct {
         else if (private)
             "Pick your model in Settings > Models."
         else
-            "Your chats run on your account again.", if (got.saved) 1 else 2);
+            "Local mode is off.", if (got.saved) 1 else 2);
     }
 
     fn refreshRouting(self: *Poller) void {
@@ -1359,8 +1413,10 @@ pub const Poller = struct {
 
     /// `what` is "style" or a role, `value` the style or the model picked for it; or one of routingBody's others.
     fn doRouting(self: *Poller, what: []const u8, value: []const u8) void {
+        var saved = false;
         defer { // the window shows its own version until here
             self.store.lock();
+            self.store.routing_failed = !saved;
             self.store.routing_done +%= 1;
             self.store.unlock();
         }
@@ -1372,7 +1428,12 @@ pub const Poller = struct {
             return;
         };
         defer if (resp.body.len > 0) self.gpa.free(resp.body);
-        if (resp.status == 200) return self.keepRouting(inference.Routing.parse(self.gpa, resp.body));
+        if (resp.status == 200) {
+            const got = inference.Routing.parse(self.gpa, resp.body);
+            saved = got.read;
+            if (!saved) self.last_routing_s = 0;
+            return self.keepRouting(got);
+        }
         var eb: [240]u8 = undefined;
         const why = valueForKey(resp.body, "err", &eb);
         self.store.pushNotif("Model stack", if (why.len > 0) why else "the change was refused", 2);
@@ -1762,9 +1823,7 @@ pub const Poller = struct {
         @memcpy(self.store.cf_oauth_blocked[0..blocked.len], blocked);
         self.store.cf_oauth_blocked_len = blocked.len;
         // The TRANSITION a login this session makes: pending (we opened the browser) → connected.
-        // Flagged for the UI thread, which defaults the chat onto Workers AI exactly once.
         if (connected and !self.store.cf_oauth_connected and self.store.cf_oauth_pending) {
-            self.store.cf_just_connected = true;
             just_connected = true;
         }
         self.store.cf_oauth_connected = connected;
@@ -1846,89 +1905,6 @@ pub const Poller = struct {
         self.store.cf_r2_err_len = en;
     }
 
-    /// GET /oauth/cloudflare/tunnel → the store's tunnel snapshot. Notifies on the two transitions a person
-    /// waits for: the URL going live, and a flip failing.
-    fn refreshCfTunnel(self: *Poller) void {
-        var tbuf: [128]u8 = undefined;
-        const tok = self.tokenSnap(&tbuf);
-        const resp = netcli.oauthCfTunnel(self.io, self.gpa, self.port(), tok) orelse return;
-        defer if (resp.body.len > 0) self.gpa.free(resp.body);
-        if (resp.status != 200) return;
-        var sb: [24]u8 = undefined;
-        const state = valueForKey(resp.body, "state", &sb);
-        var ub: [200]u8 = undefined;
-        const url = valueForKey(resp.body, "url", &ub);
-        var eb: [160]u8 = undefined;
-        const err = valueForKey(resp.body, "last_error", &eb);
-        const on = std.mem.indexOf(u8, resp.body, "\"on\":true") != null;
-        const admin = std.mem.indexOf(u8, resp.body, "\"admin\":true") != null;
-        const access = std.mem.indexOf(u8, resp.body, "\"access\":true") != null;
-        const published = std.mem.indexOf(u8, resp.body, "\"published\":true") != null;
-        const use_domain = std.mem.indexOf(u8, resp.body, "\"use_domain\":true") != null;
-        var hb: [128]u8 = undefined;
-        const want_host = valueForKey(resp.body, "want_hostname", &hb);
-        const live = std.mem.eql(u8, state, "live");
-        const busy = std.mem.eql(u8, state, "installing") or std.mem.eql(u8, state, "provisioning") or std.mem.eql(u8, state, "starting") or std.mem.eql(u8, state, "publishing");
-        var went_live = false;
-        var failed = false;
-        {
-            self.store.lock();
-            defer self.store.unlock();
-            const was_state = self.store.cf_tun_state[0..self.store.cf_tun_state_len];
-            went_live = live and !self.store.cf_tun_live and self.store.cf_tun_seen;
-            failed = std.mem.eql(u8, state, "error") and !std.mem.eql(u8, was_state, "error") and self.store.cf_tun_seen;
-            self.store.cf_tun_seen = true;
-            self.store.cf_tun_on = on;
-            self.store.cf_tun_live = live;
-            self.store.cf_tun_busy = busy;
-            self.store.cf_tun_admin = admin;
-            self.store.cf_tun_access = access;
-            self.store.cf_tun_published = published;
-            self.store.cf_tun_use_domain = use_domain;
-            const hn = @min(want_host.len, self.store.cf_tun_want_host.len);
-            @memcpy(self.store.cf_tun_want_host[0..hn], want_host[0..hn]);
-            self.store.cf_tun_want_host_len = hn;
-            const sn = @min(state.len, self.store.cf_tun_state.len);
-            @memcpy(self.store.cf_tun_state[0..sn], state[0..sn]);
-            self.store.cf_tun_state_len = sn;
-            const un = @min(url.len, self.store.cf_tun_url.len);
-            @memcpy(self.store.cf_tun_url[0..un], url[0..un]);
-            self.store.cf_tun_url_len = un;
-            const en = @min(err.len, self.store.cf_tun_err.len);
-            @memcpy(self.store.cf_tun_err[0..en], err[0..en]);
-            self.store.cf_tun_err_len = en;
-        }
-        if (went_live) self.store.pushNotif("Tunnel live", if (url.len > 0) url else "Your Garrett Web App is reachable through Cloudflare", 1);
-        if (failed) self.store.pushNotif("Tunnel failed", if (err.len > 0) err else "see Settings for the reason", 2);
-    }
-
-    /// Existing user-managed tunnels can still be shut down.
-    fn closeCfTunnel(self: *Poller) void {
-        var tbuf: [128]u8 = undefined;
-        const tok = self.tokenSnap(&tbuf);
-        const resp = netcli.oauthCfTunnelSet(self.io, self.gpa, self.port(), tok, "{\"on\":false}") orelse {
-            self.store.pushNotif("Cloudflare tunnel", "server unreachable - is it running?", 2);
-            return;
-        };
-        defer if (resp.body.len > 0) self.gpa.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) {
-            var eb: [160]u8 = undefined;
-            const err = valueForKey(resp.body, "err", &eb);
-            self.store.pushNotif("Cloudflare tunnel", if (err.len > 0) err else "the server refused the switch", 2);
-            return;
-        }
-        {
-            self.store.lock();
-            defer self.store.unlock();
-            self.store.cf_tun_on = false;
-            self.store.cf_tun_busy = false;
-            self.store.cf_tun_live = false;
-            self.store.cf_tun_url_len = 0;
-            self.store.cf_tun_state_len = 0;
-        }
-        self.last_tun_s = 0; // poll promptly so the state line moves at once
-    }
-
     /// GET /api/v1/garrett/connection → the store's Security tools snapshot: deployed or not, its address, the last
     /// refusal. An unauthorized login reads as disconnected and is not
     /// asked again for a minute.
@@ -1956,6 +1932,7 @@ pub const Poller = struct {
         self.store.lock();
         defer self.store.unlock();
         self.store.garrett_seen = true;
+        if (deployed != self.store.garrett_deployed) self.last_routing_s = 0;
         self.store.garrett_deployed = deployed;
         self.store.garrett_web_sync = deployed and std.mem.indexOf(u8, resp.body, "\"web_chat_sync\":true") != null;
         if (!deployed) self.store.garrett_acct = .{};
