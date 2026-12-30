@@ -1,6 +1,6 @@
 pkgbase = agent-garrett-bin
 	pkgdesc = Desktop AI assistant for chat, scheduled tasks and local tools
-	pkgver = 1.1.77
+	pkgver = 1.1.78
 	pkgrel = 1
 	url = https://github.com/gary23w/agent-garrett
 	arch = x86_64
@@ -15,13 +15,13 @@ pkgbase = agent-garrett-bin
 	depends = libxi
 	depends = libxinerama
 	depends = xdg-utils
-	provides = agent-garrett=1.1.77
+	provides = agent-garrett=1.1.78
 	conflicts = agent-garrett
 	options = !strip
 	options = !debug
-	source_x86_64 = https://github.com/gary23w/agent-garrett/releases/download/v1.1.77/agent-garrett-1.1.77-linux-x86_64.tar.gz
-	sha256sums_x86_64 = 364a8f10d457bdcf955811beb6e97cac229231a9e13c8737cfe6504a0521ebae
-	source_aarch64 = https://github.com/gary23w/agent-garrett/releases/download/v1.1.77/agent-garrett-1.1.77-linux-arm64.tar.gz
-	sha256sums_aarch64 = ce5ae0e2c43078d61be3e7ba852c49f34bbe7baff1891862f4cb10f58646e614
+	source_x86_64 = https://github.com/gary23w/agent-garrett/releases/download/v1.1.78/agent-garrett-1.1.78-linux-x86_64.tar.gz
+	sha256sums_x86_64 = e9d5a896f0b1ba579f1fa0747c7e4bdda64c38a8d530eecb361e23d172721211
+	source_aarch64 = https://github.com/gary23w/agent-garrett/releases/download/v1.1.78/agent-garrett-1.1.78-linux-arm64.tar.gz
+	sha256sums_aarch64 = d3b4047d0361be52890e79ecc6447ae41261a285518a099118ab102e7902dee9
 
 pkgname = agent-garrett-bin
