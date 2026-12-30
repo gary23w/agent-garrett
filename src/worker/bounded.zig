@@ -378,6 +378,19 @@ pub fn exited(child: *const std.process.Child) !bool {
     }
 }
 
+/// Chat workers can have a pending thread alert. On Windows Io.sleep can
+/// consume that alert and panic on an unexpected unpark. A non-alertable
+/// handle wait preserves the alert and also wakes immediately on exit.
+fn pauseUntilPoll(io: std.Io, child: *const std.process.Child, ms: u32) !void {
+    if (win) {
+        switch (Native.WaitForSingleObject(child.id orelse return, ms)) {
+            0, 258 => return,
+            else => return error.WaitFailed,
+        }
+    }
+    try io.sleep(.{ .nanoseconds = @as(i64, ms) * std.time.ns_per_ms }, .awake);
+}
+
 /// A conversation-scoped stop callback. Throttle it even on continuously
 /// readable pipes because it can read the conversation's control stream.
 pub const StopCheck = struct {
@@ -516,7 +529,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
                 r.end = .killed;
                 break;
             }
-            io.sleep(.{ .nanoseconds = @min(remaining, 20) * std.time.ns_per_ms }, .awake) catch {
+            pauseUntilPoll(io, &child, @intCast(@min(remaining, 20))) catch {
                 r.end = .killed;
                 break;
             };
@@ -599,7 +612,7 @@ pub fn spawnGuarded(io: std.Io, argv: []const []const u8, deadline_ms: u32) ?any
         }
         const remaining = deadline.toDurationFromNow(io).?.raw.toMilliseconds();
         if (remaining <= 0) break;
-        io.sleep(.{ .nanoseconds = @min(remaining, 25) * std.time.ns_per_ms }, .awake) catch break;
+        pauseUntilPoll(io, &child, @intCast(@min(remaining, 25))) catch break;
     }
     if (!win or tree.job != null) tree.abort(io, &child);
     return null;
