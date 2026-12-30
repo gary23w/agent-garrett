@@ -571,11 +571,10 @@ const DELEG_RESULT_CAP: usize = 512 << 10; // max bytes of tool output posted ba
 // pattern: on Windows read the exit code straight off the child HANDLE. Termination itself uses Child.kill
 // (native TerminateProcess via the Io vtable — no taskkill child, same spirit as terminateVeilPid).
 const winproc = if (builtin.os.tag == .windows) struct {
-    const STILL_ACTIVE: u32 = 259;
     extern "kernel32" fn GetExitCodeProcess(h: *anyopaque, code: *u32) callconv(.c) c_int;
 } else struct {};
 
-/// Non-blocking: has `child` exited? Windows peeks the exit code off the process handle (the caller still
+/// Non-blocking: has `child` exited? Windows checks the handle before reading the exit code (the caller still
 /// reaps via Child.wait); POSIX reaps with waitpid(WNOHANG) and nulls child.id so the caller must NOT wait.
 /// On a natural exit `exit_code` receives the FULL exit status where the OS makes it available — the u32
 /// matters on Windows: Child.wait's Term truncates to u8, which reads NTSTATUS crashes (0xC0000135 = DLL
@@ -584,14 +583,18 @@ fn procExited(child: *std.process.Child, exit_code: *?u32) bool {
     const id = child.id orelse return true; // already reaped / killed
     if (builtin.os.tag == .windows) {
         var code: u32 = 0;
-        if (winproc.GetExitCodeProcess(id, &code) == 0) return true; // handle unusable → treat as done
-        if (code == winproc.STILL_ACTIVE) return false;
+        if (!(bounded.exited(child) catch false)) return false;
+        if (winproc.GetExitCodeProcess(id, &code) == 0) return true;
         exit_code.* = code;
         return true;
     } else {
         var status: c_int = undefined;
         const r = std.c.waitpid(id, &status, 1); // 1 = WNOHANG
-        if (r == 0) return false; // still running
+        if (r == 0 or (r < 0 and std.posix.errno(r) == .INTR)) return false;
+        if (r < 0) {
+            child.id = null;
+            return true;
+        }
         child.id = null; // reaped here — don't Child.wait again
         const st: u32 = @bitCast(status);
         if (st & 0x7f == 0) exit_code.* = (st >> 8) & 0xff; // WIFEXITED → WEXITSTATUS (signal deaths stay null)
@@ -764,6 +767,7 @@ fn consoleCredentialNote(ai: bool, timed_out: bool, out: []const u8, err: []cons
 /// handle independently — one shared file would let the two streams clobber each other at offset 0.
 const ConsoleProc = struct {
     child: std.process.Child,
+    tree: bounded.Tree = .{},
     ai: bool,
     ps: bool = false, // it rode the PowerShell carrier (.ps1); else the batch one (.cmd) or, off Windows, none
     started_s: i64,
@@ -791,6 +795,7 @@ const ConsoleProc = struct {
 /// DELEG_HEARTBEAT_S so the server's awaiting turn can tell "client working" from "client gone".
 const DelegProc = struct {
     child: std.process.Child,
+    tree: bounded.Tree = .{},
     started_s: i64,
     last_hb_s: i64,
     id: [160]u8 = undefined, // the server's tool call id (the /tool_result key)
@@ -1284,7 +1289,7 @@ pub const Chat = struct {
         self.stream.deinit(self.gpa);
         llm.abort(&self.judge_stream, self.io);
         self.judge_stream.deinit(self.gpa);
-        if (self.console) |*p| p.child.kill(self.io); // don't leave a shell child running past shutdown
+        if (self.console) |*p| p.tree.stop(self.io, &p.child); // don't leave a shell child running past shutdown
         self.console = null;
         self.delegCancel(); // nor a delegated exec-tool child (and free any queued frames)
     }
@@ -2344,7 +2349,7 @@ pub const Chat = struct {
             // the server abandoned this call's wait — kill the local run / drop it from the queue (same
             // contract as the foreground handler; the executor is shared, so a background cancel matters)
             const id = scRawField(line, "id") orelse return false;
-            self.cancelDelegated(dd, id);
+            self.cancelDelegated(dd, conv, id);
         } else if (std.mem.eql(u8, kind, "memory")) {
             // the store is global, not this conversation's: a background turn's REMEMBER:/FORGET: shows in the
             // Memory tab as it lands, the same as a foreground one
@@ -2673,7 +2678,7 @@ pub const Chat = struct {
             // subprocess and clear the chip — without this a canceled poll kept running its full 180s here and
             // the status line showed "running poll..." long after the turn had ended.
             const id = scRawField(line, "id") orelse return;
-            self.cancelDelegated(dd, id);
+            self.cancelDelegated(dd, self.sc_conv[0..self.sc_conv_len], id);
             return;
         }
         if (std.mem.eql(u8, kind, "file_sync")) {
@@ -2882,7 +2887,8 @@ pub const Chat = struct {
     /// The place itself is the caller's to clear.
     fn delegReap(self: *Chat, p: *DelegProc) void {
         var exit_code: ?u32 = null;
-        if (!procExited(&p.child, &exit_code)) p.child.kill(self.io);
+        if (!procExited(&p.child, &exit_code)) p.tree.stopTool(self.gpa, self.io, &p.child);
+        p.tree.release();
         if (p.child.id != null) {
             if (p.child.wait(self.io)) |_| {} else |_| {} // reap — a killed child must not zombie
         }
@@ -2962,7 +2968,8 @@ pub const Chat = struct {
         var binb: [1100]u8 = undefined;
         const bin = self.veilBinPath(&binb);
         const argv = [_][]const u8{ bin, "exec-tool", tool, "--workdir", workdir, "--args-file", args_file };
-        const child = std.process.spawn(self.io, .{
+        var tree: bounded.Tree = .{};
+        const child = tree.spawn(self.io, .{
             .argv = &argv,
             .stdin = .ignore,
             .stdout = .{ .file = of },
@@ -2980,7 +2987,7 @@ pub const Chat = struct {
         ef.close(self.io);
 
         const now = self.nowS();
-        var p: DelegProc = .{ .child = child, .started_s = now, .last_hb_s = now };
+        var p: DelegProc = .{ .child = child, .tree = tree, .started_s = now, .last_hb_s = now };
         p.id_len = @min(id.len, p.id.len);
         @memcpy(p.id[0..p.id_len], id[0..p.id_len]);
         p.tool_len = @min(tool.len, p.tool.len);
@@ -3023,28 +3030,28 @@ pub const Chat = struct {
     /// finishing the local run has no reader — kill it, clean its sinks, clear the status chip, and drop any
     /// queued request with the same id. Deliberately posts NOTHING back: the awaiting turn is gone, and a late
     /// /tool_result row would just be noise in a dead conversation's channel.
-    fn cancelDelegated(self: *Chat, dd: []const u8, id: []const u8) void {
-        for (&self.delegs) |*slot| {
-            const p = if (slot.*) |*pp| pp else continue;
-            if (!std.mem.eql(u8, p.idStr(), id)) continue;
-            self.delegReap(p);
-            const fg = self.isForeground(p.convStr());
-            slot.* = null;
-            if (fg) self.setStatus("tool canceled (turn stopped)");
-            self.publishTasks();
-            self.delegDequeue(dd); // a queued request for a LIVE turn may still be waiting its slot
-            return;
-        }
-        // not the running one — purge a queued twin so it never launches into a dead turn
+    fn cancelDelegated(self: *Chat, dd: []const u8, conv: []const u8, id: []const u8) void {
+        // Drop queued duplicates before freeing a slot. A replay must not restart a canceled run.
         for (&self.deleg_q) |*slot| {
             const q = slot.* orelse continue;
             const qid = scRawField(q.line, "id") orelse continue;
-            if (std.mem.eql(u8, qid, id)) {
+            if (std.mem.eql(u8, q.convStr(), conv) and std.mem.eql(u8, qid, id)) {
                 self.gpa.free(q.line);
                 slot.* = null;
             }
         }
         self.delegPackQueue();
+        var freed = false;
+        for (&self.delegs) |*slot| {
+            const p = if (slot.*) |*pp| pp else continue;
+            if (!std.mem.eql(u8, p.convStr(), conv) or !std.mem.eql(u8, p.idStr(), id)) continue;
+            self.delegReap(p);
+            const fg = self.isForeground(p.convStr());
+            slot.* = null;
+            if (fg) self.setStatus("tool canceled (turn stopped)");
+            freed = true;
+        }
+        if (freed) self.delegDequeue(dd);
         self.publishTasks();
     }
 
@@ -3056,12 +3063,12 @@ pub const Chat = struct {
             var exit_code: ?u32 = null;
             if (!procExited(&p.child, &exit_code)) {
                 if (now - p.started_s >= DELEG_TIMEOUT_S) {
-                    p.child.kill(self.io);
+                    p.tree.stopTool(self.gpa, self.io, &p.child);
                     self.finishDelegated(dd, slot, "(desk: the delegated tool ran too long on this machine and was stopped — try a narrower call)");
                     continue;
                 }
                 if (self.delegSinkBytes(p) > DELEG_MAX_OUTPUT) {
-                    p.child.kill(self.io);
+                    p.tree.stopTool(self.gpa, self.io, &p.child);
                     self.finishDelegated(dd, slot, "(desk: the delegated tool flooded its output and was stopped)");
                     continue;
                 }
@@ -3079,6 +3086,7 @@ pub const Chat = struct {
             if (p.child.id != null) {
                 if (p.child.wait(self.io)) |_| {} else |_| {} // reap only — the exit came from the peek
             }
+            p.tree.release();
             self.finishDelegated(dd, slot, null);
         }
         if (running) self.publishTasks(); // the Tasks tab's clock + foreground flag, fresh every tick
@@ -3265,6 +3273,19 @@ pub const Chat = struct {
     /// to the model when given). Stop by the composer is the whole turn's; this is one tool. A queued task is
     /// dropped and answered the same way, before it ever launches.
     fn cancelTaskByUser(self: *Chat, dd: []const u8, id: []const u8, said: []const u8) void {
+        // A task row may carry a clipped id. Refuse an ambiguous button press
+        // instead of using the first match in a different conversation.
+        var matches: usize = 0;
+        for (&self.delegs) |*slot| if (slot.*) |*p| {
+            if (taskIdIs(p.idStr(), id)) matches += 1;
+        };
+        for (&self.deleg_q) |*slot| if (slot.*) |*q| {
+            if (taskIdIs(scRawField(q.line, "id") orelse continue, id)) matches += 1;
+        };
+        if (matches > 1) {
+            self.setStatus("Open the chat to stop its task. Multiple tasks have this ID.");
+            return;
+        }
         var rb: [420]u8 = undefined;
         const quote = said[0..@min(said.len, 120)];
         if (self.delegById(id)) |place| {
@@ -3340,10 +3361,9 @@ pub const Chat = struct {
             return;
         }
         if (looksLikeCancel(text)) {
-            var idb: [160]u8 = undefined;
-            const idn = p.id_len;
-            @memcpy(idb[0..idn], p.id[0..idn]);
-            self.cancelTaskByUser(dd, idb[0..idn], text);
+            var rb: [420]u8 = undefined;
+            const result = std.fmt.bufPrint(&rb, "(canceled by the user, who said \"{s}\". Do NOT run it again.)", .{text[0..@min(text.len, 120)]}) catch "(canceled by the user)";
+            self.endTaskByUser(dd, place, result, "task canceled");
         }
     }
 
@@ -3877,7 +3897,8 @@ pub const Chat = struct {
                 if (v.len > 0) e.put("COLUMNS", v) catch {};
             }
         }
-        const child = std.process.spawn(self.io, .{
+        var tree: bounded.Tree = .{};
+        const child = tree.spawn(self.io, .{
             .argv = argv,
             .environ_map = if (env) |*e| e else null,
             .cwd = if (cwd_dir) |d| .{ .dir = d } else .inherit,
@@ -3905,6 +3926,7 @@ pub const Chat = struct {
         const now = self.nowS();
         var p: ConsoleProc = .{
             .child = child,
+            .tree = tree,
             .ai = ai,
             .ps = ps_door,
             .started_s = now,
@@ -4035,8 +4057,9 @@ pub const Chat = struct {
                 if (p.child.wait(self.io)) |_| {} else |_| {} // reap only — the code came from the peek
             }
         } else {
-            p.child.kill(self.io);
+            p.tree.stop(self.io, &p.child);
         }
+        p.tree.release();
 
         const ai = p.ai;
         const timeout_s = if (ai) CONSOLE_TIMEOUT_AI_S else CONSOLE_TIMEOUT_YOU_S;
@@ -16504,7 +16527,7 @@ const ConsoleTestCtx = struct {
     }
     fn deinit(self: *ConsoleTestCtx, dd: []const u8) void {
         const a = std.testing.allocator;
-        if (self.chat.console) |*p| p.child.kill(self.io());
+        if (self.chat.console) |*p| p.tree.stop(self.io(), &p.child);
         Io.Dir.cwd().deleteTree(self.io(), dd) catch {};
         self.threaded.deinit();
         a.destroy(self.chat);
@@ -16516,6 +16539,44 @@ const ConsoleTestCtx = struct {
 fn consoleScrollHas(store: *Store, ai: bool, needle: []const u8) bool {
     const s = if (ai) store.console_ai[0..store.console_ai_len] else store.console_you[0..store.console_you_len];
     return std.mem.indexOf(u8, s, needle) != null;
+}
+
+test "a cancellation only ends its own chat even with matching tool ids in both queues" {
+    const dd = "zig-deleg-isolation-tmp";
+    var ctx = ConsoleTestCtx.init(dd, true);
+    defer ctx.deinit(dd);
+    const c = ctx.chat;
+    defer c.delegCancel();
+    const io = ctx.io();
+    for (0..2) |i| {
+        const conv: u8 = if (i == 0) 'a' else 'b';
+        const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd", "/C", "ping -n 18 127.0.0.1 >NUL" } else &.{ "/bin/sh", "-c", "sleep 18" };
+        var tree: bounded.Tree = .{};
+        const child = try tree.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true });
+        var proc: DelegProc = .{ .child = child, .tree = tree, .started_s = c.nowS(), .last_hb_s = c.nowS(), .id_len = 4, .conv_len = 1 };
+        @memcpy(proc.id[0..4], "same");
+        proc.conv[0] = conv;
+        const base = try std.fmt.bufPrint(&proc.base, "{s}/job-{c}", .{ dd, conv });
+        proc.base_len = base.len;
+        proc.af_len = (try std.fmt.bufPrint(&proc.args_file, "{s}.json", .{base})).len;
+        c.delegs[i] = proc;
+        var q: QueuedTool = .{ .line = try c.gpa.dupe(u8, "{\"id\":\"next\",\"tool\":\"read_file\"}"), .conv_len = 1 };
+        q.conv[0] = conv;
+        c.deleg_q[i] = q;
+    }
+    c.cancelTaskByUser(dd, "same", "");
+    try std.testing.expect(c.delegs[0] != null and c.delegs[1] != null);
+    c.cancelDelegated(dd, "b", "next");
+    try std.testing.expectEqualStrings("a", c.deleg_q[0].?.convStr());
+    try std.testing.expect(c.deleg_q[1] == null);
+    var replay: QueuedTool = .{ .line = try c.gpa.dupe(u8, "{\"id\":\"same\",\"tool\":\"read_file\"}"), .conv_len = 1 };
+    replay.conv[0] = 'b';
+    c.deleg_q[1] = replay;
+    c.cancelDelegated(dd, "b", "same");
+    try std.testing.expect(c.deleg_q[1] == null);
+    try std.testing.expect(c.delegs[1] == null);
+    try std.testing.expect(!try bounded.exited(&c.delegs[0].?.child));
+    try std.testing.expectEqualStrings("a", c.deleg_q[0].?.convStr());
 }
 
 test "micro-console: a You command runs async (non-blocking), streams its output, and clears busy" {

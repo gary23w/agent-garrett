@@ -18,8 +18,7 @@
 //! (CancelIoEx) BEFORE the reader's deinit, so its batch cancel finds the APCs it waits for. POSIX's batch
 //! cancel only frees poll storage; the tree kill is what it gains.
 //!
-//! NOT bounded: a child that closes both pipes and keeps running is waited for (child.wait), as std.process.run
-//! waited for it.
+//! EOF on both pipes does not imply process exit. The same clock covers the final wait.
 //!
 //! TWO COPIES, ONE FILE: src/worker/bounded.zig and desk/src/bounded.zig are identical, header included (scripts/
 //! check.ps1 -Scan [twins]). The desk is compiled into `veil` as a module of its own, and a source file may belong to
@@ -30,8 +29,6 @@ const builtin = @import("builtin");
 
 const win = builtin.os.tag == .windows;
 
-extern "kernel32" fn TerminateProcess(hProcess: *anyopaque, uExitCode: u32) callconv(.winapi) i32;
-extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn GetProcessId(hProcess: *anyopaque) callconv(.winapi) u32; // Child.Id is a HANDLE; taskkill wants the pid
 extern "kernel32" fn CancelIoEx(hFile: *anyopaque, lpOverlapped: ?*anyopaque) callconv(.winapi) i32;
 
@@ -50,6 +47,10 @@ pub const Options = struct {
     bound_ms: u64,
     /// Optional early stop, including for a silent download during app shutdown.
     stop: ?*const std.atomic.Value(bool) = null,
+    stop_check: ?StopCheck = null,
+    /// A launcher can report its own timeout before this outer deadline.
+    /// The trailer is removed from stderr and only the owned tree is ended.
+    cut_trailer: ?[]const u8 = null,
     /// stdout past this many bytes ends the run as `.overflow` (std.process.run's stdout_limit, whose
     /// StreamTooLong also ended it), unless `head_tail`.
     stdout_limit: usize,
@@ -87,6 +88,7 @@ pub const Result = struct {
     end: End = .unstarted,
     /// The exit code, when `end == .exited`.
     code: u32 = 0,
+    canceled: bool = false,
     /// What it printed, up to its end. Both gpa-owned (possibly empty); deinit frees them.
     stdout: []u8 = &.{},
     stderr: []u8 = &.{},
@@ -160,20 +162,268 @@ const Ends = struct {
     }
 };
 
-// Poll only cancellable commands. Keep the original deadline across reads.
-fn fillUntil(mr: *std.Io.File.MultiReader, io: std.Io, deadline: std.Io.Timeout, stop: ?*const std.atomic.Value(bool)) !void {
-    const flag = stop orelse return mr.fill(256, deadline);
-    while (!flag.load(.acquire)) {
-        const remaining = deadline.toDurationFromNow(io).?.raw.toMilliseconds();
-        if (remaining <= 0) break;
-        mr.fill(256, .{ .duration = .{ .raw = .fromMilliseconds(@min(remaining, 250)), .clock = .awake } }) catch |err| {
-            if (err == error.Timeout) continue;
-            return err;
-        };
-        return;
+// A separate owner for each invocation. Never use the app's job or a process
+// name: another chat may be running the same executable at the same time.
+const Native = if (win) struct {
+    const Handle = *anyopaque;
+    const Limits = extern struct {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min_ws: usize,
+        max_ws: usize,
+        active: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+    };
+    const Extended = extern struct { basic: Limits, counters: [6]u64, memory: [4]usize };
+    extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?Handle;
+    extern "kernel32" fn AssignProcessToJobObject(Handle, Handle) callconv(.winapi) i32;
+    extern "kernel32" fn SetInformationJobObject(Handle, c_int, *const Extended, u32) callconv(.winapi) i32;
+    extern "kernel32" fn TerminateJobObject(Handle, u32) callconv(.winapi) i32;
+    extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+    extern "kernel32" fn ResumeThread(Handle) callconv(.winapi) u32;
+    extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+    fn setKillOnClose(job: Handle, armed: bool) bool {
+        var limits = std.mem.zeroes(Extended);
+        limits.basic.flags = if (armed) 0x2000 else 0;
+        return SetInformationJobObject(job, 9, &limits, @sizeOf(Extended)) != 0;
     }
-    return error.Timeout;
+} else struct {};
+
+pub const Tree = struct {
+    job: ?*anyopaque = null,
+
+    /// Don't let a fast launcher create its descendants before it joins its job.
+    /// A restrictive enclosing Windows job can forbid nesting. In that case keep
+    /// the original direct-child/tree fallback, never touch the enclosing job.
+    pub fn spawn(tree: *Tree, io: std.Io, options: std.process.SpawnOptions) !std.process.Child {
+        var opts = options;
+        if (!win) {
+            opts.pgid = 0;
+            return std.process.spawn(io, opts);
+        }
+        opts.start_suspended = true;
+        var child = try std.process.spawn(io, opts);
+        errdefer child.kill(io);
+        if (Native.CreateJobObjectW(null, null)) |job| {
+            if (Native.setKillOnClose(job, true) and Native.AssignProcessToJobObject(job, child.id.?) != 0) {
+                tree.job = job;
+            } else {
+                _ = Native.CloseHandle(job);
+            }
+        }
+        errdefer tree.release();
+        if (Native.ResumeThread(child.thread_handle) == 0xffffffff) return error.ResumeFailed;
+        return child;
+    }
+
+    /// Successful commands may intentionally launch a service with redirected
+    /// output. Disarm on normal return; a crashing owner never runs this defer.
+    pub fn release(tree: *Tree) void {
+        if (win) if (tree.job) |job| {
+            _ = Native.setKillOnClose(job, false);
+            _ = Native.CloseHandle(job);
+            tree.job = null;
+        };
+    }
+
+    /// A delegated executor can itself start a bounded command in a new group.
+    /// Collect those groups while their ancestry is still intact. Only signal
+    /// groups rooted below this unreaped executor, never a shared parent group.
+    pub fn stopTool(tree: *Tree, gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) void {
+        if (!win and child.id != null) {
+            var below: std.ArrayListUnmanaged(i32) = .empty;
+            defer below.deinit(gpa);
+            startedBy(gpa, io, child, &below);
+            for (below.items) |pid| if (pid > 1) {
+                std.posix.kill(-pid, .KILL) catch {};
+            };
+        }
+        tree.stop(io, child);
+    }
+
+    pub fn stop(tree: *Tree, io: std.Io, child: *std.process.Child) void {
+        tree.abort(io, child);
+        child.kill(io);
+    }
+
+    /// Called before reaping. An unreaped group leader pins its PID on Unix.
+    pub fn abort(tree: *Tree, io: std.Io, child: *const std.process.Child) void {
+        if (win) if (tree.job) |job| {
+            _ = Native.TerminateJobObject(job, 1);
+            _ = Native.CloseHandle(job);
+            tree.job = null;
+            return;
+        };
+        killTree(io, child);
+    }
+};
+
+/// macOS and Linux: the processes started below `child`, at any depth. Read before the kill: a process whose parent
+/// is gone belongs to init, and nothing says any more where it came from. Windows ends a whole tree by itself.
+fn startedBy(gpa: std.mem.Allocator, io: std.Io, child: *const std.process.Child, into: *std.ArrayListUnmanaged(i32)) void {
+    if (builtin.os.tag == .windows) return;
+    const root: i32 = @intCast(child.id orelse return);
+    const Row = struct { pid: i32, parent: i32 };
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    defer rows.deinit(gpa);
+    if (builtin.os.tag == .linux) {
+        var dir = std.Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+            var nb: [40]u8 = undefined;
+            const path = std.fmt.bufPrint(&nb, "{d}/stat", .{pid}) catch continue;
+            // Read as a stream: these files say they are 0 bytes long, and a whole-file read believes it.
+            const file = dir.openFile(io, path, .{}) catch continue; // it ended meanwhile
+            defer file.close(io);
+            var text: [1024]u8 = undefined;
+            var into_text = [_][]u8{&text};
+            const n = file.readStreaming(io, &into_text) catch continue;
+            rows.append(gpa, .{ .pid = pid, .parent = parentIn(text[0..n]) orelse continue }) catch return;
+        }
+    } else {
+        var r = run(gpa, io, .{ .argv = &.{ "/bin/ps", "-A", "-o", "pid=", "-o", "ppid=" }, .bound_ms = 5_000, .stdout_limit = 1 << 20, .stderr_limit = 4096 });
+        defer r.deinit(gpa);
+        var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const pid = std.fmt.parseInt(i32, words.next() orelse continue, 10) catch continue;
+            const parent = std.fmt.parseInt(i32, words.next() orelse continue, 10) catch continue;
+            rows.append(gpa, .{ .pid = pid, .parent = parent }) catch return;
+        }
+    }
+    // One pass for each level: a process joins when its parent is the root or already in.
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (rows.items) |row| {
+            if (row.pid == root or std.mem.indexOfScalar(i32, into.items, row.pid) != null) continue;
+            if (row.parent != root and std.mem.indexOfScalar(i32, into.items, row.parent) == null) continue;
+            into.append(gpa, row.pid) catch return;
+            grew = true;
+        }
+    }
 }
+
+/// The parent's id in a /proc/<pid>/stat line: "<pid> (<name>) <state> <parent> ...". The name may hold anything.
+fn parentIn(stat: []const u8) ?i32 {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var words = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+    _ = words.next() orelse return null;
+    return std.fmt.parseInt(i32, words.next() orelse return null, 10) catch null;
+}
+
+test "a process's parent is read past a name with spaces and brackets in it" {
+    try std.testing.expectEqual(@as(?i32, 7), parentIn("42 (a) b) S 7 42 42 0"));
+    try std.testing.expectEqual(@as(?i32, null), parentIn("42"));
+}
+
+test "what a process started is found while it runs, whatever group it is in" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // taskkill walks the tree there
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "sh -c 'sleep 5; true'; true" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+    defer child.kill(io);
+    defer killTree(io, &child);
+    var below: std.ArrayListUnmanaged(i32) = .empty;
+    defer below.deinit(gpa);
+    var tries: u32 = 0;
+    while (tries < 40 and below.items.len < 2) : (tries += 1) {
+        io.sleep(.{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
+        below.clearRetainingCapacity();
+        startedBy(gpa, io, &child, &below);
+    }
+    try std.testing.expectEqual(@as(usize, 2), below.items.len); // the inner shell and its sleep
+}
+
+const Darwin = if (builtin.os.tag == .macos) struct {
+    extern "c" fn waitid(kind: c_int, id: u32, info: *std.c.siginfo_t, flags: c_int) c_int;
+} else struct {};
+
+/// Poll without reaping. Keep ownership through the final cleanup decision even
+/// if a grandchild holds a pipe open or the leader closes both streams early.
+pub fn exited(child: *const std.process.Child) !bool {
+    const id = child.id orelse return true;
+    switch (builtin.os.tag) {
+        .windows => return switch (Native.WaitForSingleObject(id, 0)) {
+            0 => true,
+            258 => false,
+            else => error.WaitFailed,
+        },
+        .linux => {
+            const linux = std.os.linux;
+            var info = std.mem.zeroes(linux.siginfo_t);
+            switch (linux.errno(linux.waitid(.PID, id, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null))) {
+                .SUCCESS => return info.fields.common.first.piduid.pid == id,
+                .INTR => return false,
+                else => return error.WaitFailed,
+            }
+        },
+        .macos => {
+            var info = std.mem.zeroes(std.c.siginfo_t);
+            // Darwin P_PID, WEXITED | WNOHANG | WNOWAIT.
+            switch (std.posix.errno(Darwin.waitid(1, @intCast(id), &info, 4 | 1 | 0x20))) {
+                .SUCCESS => return info.pid == id,
+                .INTR => return false,
+                else => return error.WaitFailed,
+            }
+        },
+        else => @compileError("provide a non-reaping wait for this target"),
+    }
+}
+
+/// A conversation-scoped stop callback. Throttle it even on continuously
+/// readable pipes because it can read the conversation's control stream.
+pub const StopCheck = struct {
+    ctx: *anyopaque,
+    check: *const fn (*anyopaque) bool,
+};
+
+const Watch = struct {
+    deadline: std.Io.Timeout,
+    stop: ?*const std.atomic.Value(bool),
+    check: ?StopCheck,
+    next: i64 = 0,
+    canceled: bool = false,
+
+    fn left(w: *Watch, io: std.Io) i64 {
+        const ms = w.deadline.toDurationFromNow(io).?.raw.toMilliseconds();
+        if (ms <= 0) return 0;
+        if (w.stop) |flag| if (flag.load(.acquire)) {
+            w.canceled = true;
+            return 0;
+        };
+        if (w.check) |cb| {
+            if (w.next == 0 or ms <= w.next) {
+                w.next = @max(1, ms - 200);
+                if (cb.check(cb.ctx)) {
+                    w.canceled = true;
+                    return 0;
+                }
+            }
+        }
+        return ms;
+    }
+
+    fn fill(w: *Watch, mr: *std.Io.File.MultiReader, io: std.Io) !void {
+        while (true) {
+            const remaining = w.left(io);
+            if (remaining <= 0) return error.Timeout;
+            if (w.stop == null and w.check == null) return mr.fill(256, w.deadline);
+            mr.fill(256, .{ .duration = .{ .raw = .fromMilliseconds(@min(remaining, 200)), .clock = .awake } }) catch |err| {
+                if (err == error.Timeout) continue;
+                return err;
+            };
+            return;
+        }
+    }
+};
 
 /// Run `o.argv` to its end or its bound, whichever comes first, with both streams captured. Never fails: how it
 /// ended is `end`. stdin is `o.stdin` then closed, or closed from the start (`.ignore`), and no console window opens
@@ -186,7 +436,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
     // POSIX: its own process group, so killTree reaches what the child started. dash does not exec a nested
     // `sh -c` either: measured in WSL, killing the direct child alone left `sh -c sleep 6` and its sleep running.
     // The cost, accepted: a terminal's Ctrl-C signals only its foreground group, so it no longer reaches the child.
-    var child = std.process.spawn(io, .{
+    var watch: Watch = .{
+        .deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(bound_ms)), .clock = .awake } }).toDeadline(io),
+        .stop = o.stop,
+        .check = o.stop_check,
+    };
+    if (watch.left(io) == 0) return .{ .end = .killed, .canceled = watch.canceled };
+    var tree: Tree = .{};
+    defer tree.release();
+    var child = tree.spawn(io, .{
         .argv = o.argv,
         .cwd = o.cwd,
         .environ_map = o.environ_map,
@@ -194,11 +452,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
         .stdout = .pipe,
         .stderr = .pipe,
         .create_no_window = true,
-        .pgid = if (win) null else 0,
     }) catch |e| return .{ .err = e };
     defer child.kill(io);
     if (o.stdin) |bytes| if (!feed(io, &child, bytes)) {
-        killTree(io, &child);
+        tree.abort(io, &child);
         return .{ .end = .unread, .err = error.StdinRefused };
     };
     var bufs: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -207,11 +464,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
     defer mr.deinit();
     const out = mr.reader(0);
     const er = mr.reader(1);
-    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(bound_ms)), .clock = .awake } }).toDeadline(io);
     var ends: [2]Ends = .{ .{}, .{} }; // stdout, stderr under head_tail
     defer for (ends) |e| gpa.free(e.head);
     var r: Result = .{ .end = .exited };
-    while (fillUntil(&mr, io, deadline, o.stop)) |_| {
+    while (watch.fill(&mr, io)) |_| {
         if (o.head_tail) {
             ends[0].trim(gpa, out, o.stdout_limit);
             ends[1].trim(gpa, er, o.stderr_limit);
@@ -248,8 +504,27 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
     // those reads before it frees anything.
     r.stdout = if (o.head_tail) ends[0].join(gpa, out.buffered(), o.stdout_limit) else gpa.dupe(u8, out.buffered()) catch &.{};
     r.stderr = if (o.head_tail) ends[1].join(gpa, er.buffered(), o.stderr_limit) else gpa.dupe(u8, er.buffered()) catch &.{};
+    if (r.end == .exited) {
+        while (true) {
+            if (exited(&child) catch |err| {
+                r.end = .unread;
+                r.err = err;
+                break;
+            }) break;
+            const remaining = watch.left(io);
+            if (remaining == 0) {
+                r.end = .killed;
+                break;
+            }
+            io.sleep(.{ .nanoseconds = @min(remaining, 20) * std.time.ns_per_ms }, .awake) catch {
+                r.end = .killed;
+                break;
+            };
+        }
+    }
+    r.canceled = watch.canceled;
     if (r.end != .exited) {
-        killTree(io, &child); // then the deferred child.kill reaps the direct child
+        tree.abort(io, &child); // then the deferred child.kill reaps the direct child
         // Cancelled HERE, before the deferred deinit: its Windows batch cancel waits for an APC before it cancels
         // anything (see the file comment). The tree kill closes the pipes; cancelling our own reads covers a holder
         // that escaped it, so the bound stays a bound.
@@ -258,6 +533,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, o: Options) Result {
             _ = CancelIoEx(child.stderr.?.handle, null);
         }
         return r;
+    }
+    if (o.cut_trailer) |trailer| {
+        if (std.mem.endsWith(u8, r.stderr, trailer)) {
+            tree.abort(io, &child);
+            const clean: []u8 = gpa.dupe(u8, r.stderr[0 .. r.stderr.len - trailer.len]) catch &.{};
+            gpa.free(r.stderr);
+            r.stderr = clean;
+        }
     }
     const term = child.wait(io) catch |e| {
         r.end = .unread;
@@ -291,6 +574,7 @@ pub fn feed(io: std.Io, child: *std.process.Child, bytes: []const u8) bool {
 pub fn killTree(io: std.Io, child: *const std.process.Child) void {
     const h = child.id orelse return;
     if (win) {
+        if (Native.WaitForSingleObject(h, 0) != 258) return;
         var pb: [16]u8 = undefined;
         const ps = std.fmt.bufPrint(&pb, "{d}", .{GetProcessId(h)}) catch return;
         _ = spawnGuarded(io, &.{ "taskkill", "/F", "/T", "/PID", ps }, 10_000);
@@ -300,54 +584,24 @@ pub fn killTree(io: std.Io, child: *const std.process.Child) void {
     }
 }
 
-/// The watcher's SpawnConfig. This whole-file twin cannot import threads.zig (src/ and desk/ keep separate
-/// copies at different paths), so it spells out the same rule: on Windows std.Thread.spawn commits its whole
-/// stack_size up front, so commit 256 KiB and let the stack grow on demand; POSIX keeps the std default.
-const guard_spawn: std.Thread.SpawnConfig = .{
-    .stack_size = if (win) 256 << 10 else std.Thread.SpawnConfig.default_stack_size,
-};
-
-const KillGuard = struct {
-    id: std.process.Child.Id,
-    deadline_ms: u32,
-    done: *std.atomic.Value(bool),
-    fn watch(g: KillGuard) void {
-        var waited: u32 = 0;
-        while (waited < g.deadline_ms) : (waited += 150) {
-            if (win) {
-                Sleep(150);
-            } else {
-                const ts = std.posix.timespec{ .sec = 0, .nsec = 150 * std.time.ns_per_ms };
-                _ = std.c.nanosleep(&ts, null); // libc, not os.linux — ports to macOS (see browser/util.sleepMs)
-            }
-            if (g.done.load(.monotonic)) return;
-        }
-        if (g.done.load(.monotonic)) return;
-        if (win) {
-            _ = TerminateProcess(@ptrCast(g.id), 1);
-        } else std.posix.kill(g.id, .KILL) catch {};
-    }
-};
-
-/// Spawn a subprocess (its body redirected to a file via the caller's argv, so stdout never blocks the read) and KILL
-/// it by handle if it runs longer than `deadline_ms` — so a WAF-held curl self-heals (the tool returns whatever
-/// arrived) instead of wedging the swarm. The watchdog holds a COPY of the handle (captured before spawn) so it never
-/// races the main thread's wait(); TerminateProcess on an already-closed handle is harmless.
-/// Returns the SPAWN error if the child could not be started (so a caller can tell a MISSING curl from a
-/// curl that ran and returned nothing — see deps.isSpawnMissing), else null on a successful spawn+wait.
+//// No detached thread may hold a stale copy of a handle after wait frees it.
+/// Also used by the taskkill fallback, so never recursively invoke that fallback.
 pub fn spawnGuarded(io: std.Io, argv: []const []const u8, deadline_ms: u32) ?anyerror {
-    // create_no_window: on Windows a bare spawn of a console app (curl.exe) from a windowless parent pops a
-    // console that flashes on the user's desktop for each fetch. std.process.run already defaults this true;
-    // std.process.spawn defaults it FALSE, so set it explicitly here (no-op off Windows).
-    var child = std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch |e| return e;
-    var done = std.atomic.Value(bool).init(false);
-    const th: ?std.Thread = if (child.id != null)
-        (std.Thread.spawn(guard_spawn, KillGuard.watch, .{KillGuard{ .id = child.id.?, .deadline_ms = deadline_ms, .done = &done }}) catch null)
-    else
-        null;
-    _ = child.wait(io) catch {};
-    done.store(true, .monotonic);
-    if (th) |t| t.join();
+    var tree: Tree = .{};
+    defer tree.release();
+    var child = tree.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch |e| return e;
+    defer child.kill(io);
+    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(deadline_ms), .clock = .awake } }).toDeadline(io);
+    while (true) {
+        if (exited(&child) catch break) {
+            _ = child.wait(io) catch {};
+            return null;
+        }
+        const remaining = deadline.toDurationFromNow(io).?.raw.toMilliseconds();
+        if (remaining <= 0) break;
+        io.sleep(.{ .nanoseconds = @min(remaining, 25) * std.time.ns_per_ms }, .awake) catch break;
+    }
+    if (!win or tree.job != null) tree.abort(io, &child);
     return null;
 }
 
@@ -424,7 +678,7 @@ test "a child silent on its pipes is cut at the bound with everything it started
     try expectTreeGone(io, root ++ "/held.txt");
 }
 
-test "a run whose pipes are held by a process the tree kill cannot reach still ends at its bound (real shell, Windows)" {
+test "a grandchild holding a pipe is stopped even after its launcher exits (real shell, Windows)" {
     // POSIX's batch cancel never waits on the pipes, and a background job stays in the group run() kills: no escape
     if (!win) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -433,23 +687,12 @@ test "a run whose pipes are held by a process the tree kill cannot reach still e
     f.init(gpa, root);
     defer f.deinit(root);
     const io = f.threaded.io();
-    // `start /B` hands ping the shell's handles, our pipes among them, and returns at once: the shell exits, ping is
-    // left an orphan, and taskkill /T on the shell's pid no longer reaches it. ping prints nothing to the pipes (its
-    // stdout is held.txt, which it holds open) and lives ~5 s. So the tree kill closes nothing here, and only our own
-    // cancel of the pending reads lets the reader's deinit return before ping does.
+    // The shell exits before the deadline. Only the job still owns ping.
     const argv = shell("start /B ping -n 6 127.0.0.1 >" ++ root ++ "\\held.txt");
     var r = run(gpa, io, .{ .argv = &argv, .bound_ms = 1000, .stdout_limit = 4096, .stderr_limit = 4096 });
     defer r.deinit(gpa);
     try std.testing.expectEqual(End.killed, r.end);
-    // run() came back while ping still held its file; had it waited ping out, the file would delete at once
-    _ = try std.Io.Dir.cwd().statFile(io, root ++ "/held.txt", .{});
-    if (std.Io.Dir.cwd().deleteFile(io, root ++ "/held.txt")) |_| return error.RunWaitedForTheHolder else |_| {}
-    // the orphan is out of reach, so let it run out before the scratch dir goes
-    var tries: u32 = 0;
-    while (tries < 300) : (tries += 1) {
-        if (std.Io.Dir.cwd().deleteFile(io, root ++ "/held.txt")) |_| break else |_| {}
-        io.sleep(.{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
-    }
+    try expectTreeGone(io, root ++ "/held.txt");
 }
 
 test "a child that keeps printing is cut at the same bound: one deadline for the whole run, not a silence timer (real shell)" {
@@ -630,4 +873,60 @@ test "stdin past STDIN_MAX is refused before anything is spawned; exactly STDIN_
         try std.testing.expectEqual(End.exited, r.end);
         try std.testing.expectEqual(std.mem.count(u8, whole, "x"), std.mem.count(u8, r.stdout, "x"));
     }
+}
+
+test "a child closing both streams early still has a deadline and honors Stop" {
+    const gpa = std.testing.allocator;
+    const root = "zig-bounded-close-tmp";
+    var f: Fixture = undefined;
+    f.init(gpa, root);
+    defer f.deinit(root);
+    const io = f.threaded.io();
+    const argv: []const []const u8 = if (win)
+        &.{ "python", "-c", "import os,time; os.close(1); os.close(2); time.sleep(6)" }
+    else
+        &.{ "/bin/sh", "-c", "exec 1>&- 2>&-; sleep 6" };
+    const Cancel = struct {
+        n: usize = 0,
+        fn check(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+            return self.n > 2;
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var signal: Cancel = .{};
+        const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        var r = run(gpa, io, .{ .argv = argv, .bound_ms = if (cancel) 5000 else 900, .stdout_limit = 64, .stderr_limit = 128, .stop_check = if (cancel) .{ .ctx = &signal, .check = Cancel.check } else null });
+        defer r.deinit(gpa);
+        if (win and r.end == .unstarted and r.err.? == error.FileNotFound) return error.SkipZigTest;
+        try std.testing.expectEqual(End.killed, r.end);
+        try std.testing.expectEqual(cancel, r.canceled);
+        try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - started < 4000);
+    }
+}
+
+test "a successful command may leave a redirected background job for the next call" {
+    const gpa = std.testing.allocator;
+    const root = "zig-bounded-service-tmp";
+    var f: Fixture = undefined;
+    f.init(gpa, root);
+    defer f.deinit(root);
+    const io = f.threaded.io();
+    const argv = [_][]const u8{
+        if (win) "python" else "python3", "-c",
+        \\import subprocess, sys
+        \\subprocess.Popen([sys.executable, "-c","import time; time.sleep(1); open('zig-bounded-service-tmp/ready','w').write('ok')"], stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    };
+    var r = run(gpa, io, .{ .argv = &argv, .bound_ms = 3000, .stdout_limit = 1024, .stderr_limit = 1024 });
+    if (r.end == .unstarted and r.err.? == error.FileNotFound) return error.SkipZigTest;
+    defer r.deinit(gpa);
+    try std.testing.expect(r.ok());
+    for (0..80) |_| {
+        if (std.Io.Dir.cwd().statFile(io, root ++ "/ready", .{})) |st| {
+            if (st.size > 0) return;
+        } else |_| {}
+        io.sleep(.{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    return error.ServiceWasInterrupted;
 }

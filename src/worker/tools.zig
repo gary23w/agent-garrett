@@ -2661,6 +2661,17 @@ fn parseShell(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
 /// (`exit=N` / stdout / stderr, same clips) so every heuristic that reads a run_python result reads this one.
 /// bounded.run, not std.process.run: the latter's timeout never fires on Windows for a child that prints
 /// nothing, and a shell waiting on an installer's prompt prints nothing.
+fn commandStopped(ptr: *anyopaque) bool {
+    const ctx: *ToolCtx = @ptrCast(@alignCast(ptr));
+    const cancel = ctx.cancel orelse return false;
+    // Steering a working chat is not a request to destroy its work.
+    return cancel.check() == .stopped;
+}
+
+fn commandCheck(ctx: *ToolCtx) ?bounded.StopCheck {
+    return if (ctx.cancel != null) .{ .ctx = ctx, .check = commandStopped } else null;
+}
+
 fn runShell(ctx: *ToolCtx, args_json: []const u8) []u8 {
     const gpa = ctx.gpa;
     const A = struct { shell: []const u8 = "auto", script: []const u8 = "", timeout_s: i64 = 0 };
@@ -2697,8 +2708,9 @@ fn runShell(ctx: *ToolCtx, args_json: []const u8) []u8 {
     const argv = shellArgv(&argv_buf, shell, script_arg);
     const exe = argv[0];
     const cap_s = shellRunCapS(p.value.timeout_s, shellCapS(ctx.environ));
-    var r = bounded.run(gpa, ctx.io, .{ .argv = argv, .cwd = .{ .path = ctx.workdir }, .environ_map = &env, .bound_ms = @as(u64, cap_s) * 1000, .stdout_limit = 256 << 10, .stderr_limit = 64 << 10 });
+    var r = bounded.run(gpa, ctx.io, .{ .argv = argv, .cwd = .{ .path = ctx.workdir }, .environ_map = &env, .bound_ms = @as(u64, cap_s) * 1000, .stop_check = commandCheck(ctx), .stdout_limit = 256 << 10, .stderr_limit = 64 << 10 });
     defer r.deinit(gpa);
+    if (r.canceled) return dupe(gpa, "exit=130\nStopped by the user.");
     switch (r.end) {
         .unstarted => return if (deps.isSpawnMissing(r.err.?))
             std.fmt.allocPrint(gpa, "{s} not found on PATH — pick another shell (powershell on Windows, bash or sh elsewhere), or install it and run tool_env refresh_path", .{exe}) catch dupe(gpa, "shell not found on PATH")
@@ -2795,7 +2807,7 @@ fn runPython(ctx: *ToolCtx, args_json: []const u8) []u8 {
     const py = deps.pythonBin(ctx.io, &env);
     var cap_buf: [10]u8 = undefined;
     const argv = [_][]const u8{ py, "-c", PYRUN, pyrunCapArg(ctx.environ, &cap_buf), script_name };
-    var r = pyrunRun(gpa, ctx.io, &argv, ctx.workdir, &env, ctx.environ);
+    var r = pyrunRun(gpa, ctx.io, &argv, ctx.workdir, &env, ctx.environ, commandCheck(ctx));
     defer r.deinit(gpa);
     // A SPAWN error (python missing / unstartable) is not the same as a script that ran and crashed: the
     // latter exits non-zero and NEVER reaches this branch. So only the genuine "the interpreter itself is
@@ -2943,6 +2955,20 @@ test "run_shell answers in run_python's shape with a real shell: exit, stdout an
     try std.testing.expect(std.mem.indexOf(u8, cut, "before") != null);
     try std.testing.expect(std.mem.indexOf(u8, cut, "after") == null);
     try std.testing.expect(std.mem.indexOf(u8, cut, "TIMEOUT: the run_shell cap is 1 s") != null);
+    const Stop = struct {
+        fn check(ptr: *anyopaque) CancelReason {
+            const calls: *u32 = @ptrCast(@alignCast(ptr));
+            calls.* += 1;
+            return if (calls.* > 1) .stopped else .steered;
+        }
+    };
+    var calls: u32 = 0;
+    ctx.cancel = .{ .fn_ptr = Stop.check, .ctx = &calls };
+    const stopped = runShell(&ctx, slow);
+    defer gpa.free(stopped);
+    try std.testing.expect(std.mem.startsWith(u8, stopped, "exit=130\n"));
+    try std.testing.expect(calls > 1);
+    ctx.cancel = null;
     // an unknown shell name and an empty script are refused in words, before anything is written
     const bad = runShell(&ctx, "{\"shell\":\"fish\",\"script\":\"echo hi\"}");
     defer gpa.free(bad);
@@ -3120,8 +3146,24 @@ test "a run_python cap hit keeps what the script printed and names the cap as ru
         try std.testing.expect(std.mem.indexOf(u8, out, "run_python cap is 2 s") != null); // the configured cap, by name
         try std.testing.expect(std.mem.indexOf(u8, out, "timeout= inside your code cannot raise this cap") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "was still running and was killed") != null);
-        // the kill reaches the script alone, and the reply says so rather than implying everything stopped
-        try std.testing.expect(std.mem.indexOf(u8, out, "Anything it started was not killed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "cleanup of the remaining processes") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "GARRETT-PYRUN-CUT") == null);
+    }
+    { // A busy grandchild has no inherited pipes, so detecting EOF alone cannot find it.
+        const code =
+            \\import sys, subprocess, time
+            \\child="import time\nwith open('pulse','ab',buffering=0) as f:\n for i in range(180):\n  f.write(b'x'); time.sleep(.05)"
+            \\subprocess.Popen([sys.executable,"-c",child],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            \\time.sleep(8)
+        ;
+        const args = try std.json.Stringify.valueAlloc(gpa, Args{ .code = code }, .{});
+        defer gpa.free(args);
+        const out = runPython(&ctx, args);
+        defer gpa.free(out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "exit=124\n"));
+        const st = try std.Io.Dir.cwd().statFile(io, root ++ "/pulse", .{});
+        try std.testing.expect(st.size > 0);
+        try bounded.expectTreeGone(io, root ++ "/pulse");
     }
     try env.put("NL_PYRUN_TIMEOUT_S", "20");
     { // under the cap, the launcher is invisible: exit code, stdout (non-ASCII included) and stderr pass through
@@ -3248,7 +3290,7 @@ test "a run_python script printing past what the call keeps runs to its own exit
     defer gpa.free(script_name);
     var cap_buf: [10]u8 = undefined;
     const argv = [_][]const u8{ deps.pythonBin(io, &env), "-c", PYRUN, pyrunCapArg(&env, &cap_buf), script_name };
-    var r = pyrunRun(gpa, io, &argv, root, &env, &env);
+    var r = pyrunRun(gpa, io, &argv, root, &env, &env, null);
     defer r.deinit(gpa);
     try std.testing.expectEqual(@as(?u32, 3), r.exited());
     try std.testing.expect(std.mem.startsWith(u8, r.stdout, "HEAD-xxx"));
@@ -3362,7 +3404,7 @@ fn runAuthored(ctx: *ToolCtx, name: []const u8, body: []const u8, args_json: []c
     const py = deps.pythonBin(ctx.io, &env);
     var cap_buf: [10]u8 = undefined;
     const argv = [_][]const u8{ py, "-c", PYRUN, pyrunCapArg(ctx.environ, &cap_buf), script_name, aj };
-    var r = pyrunRun(gpa, ctx.io, &argv, ctx.workdir, &env, ctx.environ);
+    var r = pyrunRun(gpa, ctx.io, &argv, ctx.workdir, &env, ctx.environ, commandCheck(ctx));
     defer r.deinit(gpa);
     // spawn-missing (python absent) → the dep hint; a script that ran and failed exits non-zero and is
     // handled below, never here.
@@ -4982,10 +5024,8 @@ const pollsleep = if (builtin.os.tag == .windows) struct {
 } else struct {};
 /// stop_process — kill a process this workspace started, WITH ITS CHILDREN.
 ///
-/// Ending a turn does not reap what a script spawned: `run_python` kills its own child on its deadline, but
-/// a server or fuzzer that child launched outlives all of it, holding its port and its CPU until someone
-/// finds the pid by hand. That is the gap this closes — a turn could start a long-running thing and had no
-/// way to end one.
+/// A successful script may deliberately leave a background service with its
+/// output redirected. This tool lets the workspace stop it explicitly later.
 ///
 /// NOT a new power, which is why it is not on the adjudicated host_command surface: any caller that can
 /// reach this can already call run_python, and run_python can already `os.kill`. What was missing was a
@@ -8171,7 +8211,7 @@ pub const DEPGRAPH_PY =
 /// A timeout LAUNCHER for model-authored Python: instead of `python script.py` (which `std.process.run` runs
 /// with NO timeout, so an infinite loop / blocking input() / un-timed network call would freeze the mind's
 /// moment and deadlock the whole round), run `python -c PYRUN <cap_s> script.py [arg]` — it re-execs the script
-/// with a HARD wall-clock cap (pyrunCapS: 25 s unless NL_PYRUN_TIMEOUT_S says otherwise) and kills it on
+/// with a HARD wall-clock cap (pyrunCapS: 120 s unless NL_PYRUN_TIMEOUT_S says otherwise) and kills it on
 /// timeout, so a runaway script fails fast instead of hanging the swarm. (Defense-in-depth behind the engine's
 /// hang watchdog.) cwd + env (keys blanked) are inherited by the child.
 ///
@@ -8193,7 +8233,9 @@ pub const DEPGRAPH_PY =
 /// 5 s grace, so a process left holding them cannot hold the tool open. If they close inside that grace, nothing
 /// was cut off — the output is complete and the script's own exit code passes through, with a note, because
 /// answering "cut off" there is exactly what sent the model back to re-run a suite that had already finished.
-/// The kill reaches the script alone (what it started keeps running, and the reply says so). Every exit is a
+/// A cap hit ends with a private trailer. The supervisor takes it off and ends the
+/// remaining job/group before reaping the launcher. A normal exit, including an
+/// application that returns 124 itself, leaves redirected services alone. Every exit is a
 /// flush and os._exit, so a reader still parked on a held pipe cannot stall interpreter shutdown (a Windows exit
 /// code past 2^31 is passed as its signed twin, which os._exit accepts and the OS reads back unchanged); an error
 /// after the spawn kills the script before reporting, as subprocess.run's own cleanup did.
@@ -8204,6 +8246,17 @@ pub const PYRUN =
     \\    t=b[-n:]; i=t.find(b"\n")
     \\    if 0<=i<200: t=t[i+1:]
     \\    return (b"[... %d earlier bytes not shown ...]\n"%(len(b)-len(t)))+t
+    \\class Capture:
+    \\    def __init__(self,limit):
+    \\        self.limit=limit; self.b=bytearray(); self.total=0
+    \\    def append(self,c):
+    \\        self.total+=len(c); self.b.extend(c)
+    \\        if len(self.b)>4*self.limit: del self.b[self.limit:-self.limit]
+    \\    def value(self):
+    \\        b=bytes(self.b); n=self.limit
+    \\        if len(b)==self.total: return b
+    \\        skipped=self.total-(2*n-64)
+    \\        return b[:n-64]+(b"\n[... %d bytes not kept ...]\n"%skipped)+b[-n:]
     \\def pump(f,buf):
     \\    try:
     \\        while True:
@@ -8224,28 +8277,29 @@ pub const PYRUN =
     \\except Exception as x:
     \\    sys.stderr.write("launcher error: "+str(x)); sys.exit(1)
     \\try:
-    \\    t0=time.monotonic(); ob=[]; eb=[]
+    \\    t0=time.monotonic(); ob=Capture(256*1024); eb=Capture(64*1024)
     \\    ts=[threading.Thread(target=pump,args=(p.stdout,ob),daemon=True),threading.Thread(target=pump,args=(p.stderr,eb),daemon=True)]
     \\    for t in ts: t.start()
     \\    try: rc=p.wait(timeout=cap)
     \\    except subprocess.TimeoutExpired: rc=p.poll()
-    \\    if rc is not None and drained(t0+cap): done(b"".join(ob),b"".join(eb),rc)
+    \\    if rc is not None and drained(t0+cap): done(ob.value(),eb.value(),rc)
     \\    cut=rc is None
     \\    if cut: p.kill()
     \\    held=not drained(time.monotonic()+5)
-    \\    o=b"".join(ob[:]); e=b"".join(eb[:])
+    \\    o=ob.value(); e=eb.value()
     \\    if not cut and not held:
     \\        n="\nNOTE: the script exited (code %d) within run_python's %d s cap; a process it started held its output open until %.1f s, and that output is complete above."%(rc,cap,time.monotonic()-t0)
     \\        done(o,e+n.encode(),rc)
     \\    m="\nTIMEOUT: the run_python cap is %d s and this run reached it. "%cap
     \\    m+="The script was still running and was killed; the output above is what it printed before that. " if cut else "The script itself had exited (code %d), but a process it started kept its output open past the cap, so the call was cut off here. "%rc
-    \\    m+="A process it started still holds that output open and was not killed: it may still be running, and nothing it prints from here on is shown. " if held else "Anything it started was not killed and may still be running. "
+    \\    m+="A process it started still holds that output open. " if held else ""
+    \\    m+="Garrett requested cleanup of the remaining processes for this call. "
     \\    m+="A timeout= inside your code cannot raise this cap. Split the work into shorter runs, or start a long job in the background with its output sent to a file and watch that file with poll."
-    \\    done(tail(o,3000),tail(e,800)+m.encode(),124)
+    \\    done(tail(o,3000),tail(e,800)+m.encode()+b"\n\x1eGARRETT-PYRUN-CUT\n",124)
     \\except Exception as x:
     \\    try: p.kill()
     \\    except Exception: pass
-    \\    sys.stderr.write("launcher error: "+str(x)); sys.stderr.flush(); os._exit(1)
+    \\    done(b"",("launcher error: "+str(x)).encode()+b"\n\x1eGARRETT-PYRUN-CUT\n",1)
 ;
 
 /// run_python's wall-clock cap when NL_PYRUN_TIMEOUT_S is unset: 120 s, read off the runs that used this launcher
@@ -8299,13 +8353,14 @@ fn pyrunBoundMs(environ: *const std.process.Environ.Map) u64 {
 /// engine's tool_perf). Stopped at the limit instead, it answered a "STOPPED:" line with no exit code, which both read
 /// as a success. Under std.process.run before that, the same print answered "python failed to run" (its
 /// StreamTooLong); measured 2026-10-21 with a 300 KB print.
-fn pyrunRun(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, workdir: []const u8, env: *const std.process.Environ.Map, environ: *const std.process.Environ.Map) bounded.Result {
-    return bounded.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = workdir }, .environ_map = env, .bound_ms = pyrunBoundMs(environ), .stdout_limit = PYRUN_STDOUT_MAX, .stderr_limit = PYRUN_STDERR_MAX, .head_tail = true });
+fn pyrunRun(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, workdir: []const u8, env: *const std.process.Environ.Map, environ: *const std.process.Environ.Map, stop_check: ?bounded.StopCheck) bounded.Result {
+    return bounded.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = workdir }, .environ_map = env, .bound_ms = pyrunBoundMs(environ), .stop_check = stop_check, .cut_trailer = "\n\x1eGARRETT-PYRUN-CUT\n", .stdout_limit = PYRUN_STDOUT_MAX, .stderr_limit = PYRUN_STDERR_MAX, .head_tail = true });
 }
 
 /// The exit a PYRUN reply states: the script's own; 124 for a launcher killed at its bound, as run_shell and PYRUN's
 /// own cap hit state it; else 255.
 fn pyrunExit(r: *const bounded.Result) u32 {
+    if (r.canceled) return 130;
     return switch (r.end) {
         .exited => r.code,
         .killed => 124,
@@ -8316,6 +8371,7 @@ fn pyrunExit(r: *const bounded.Result) u32 {
 /// What a PYRUN reply adds after stderr when the launcher did not reach its own end, gpa-owned ("" otherwise): for a
 /// launcher still running at pyrunBoundMs, a TIMEOUT line in the shape of run_shell's and of PYRUN's own cap hit.
 fn pyrunNote(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, r: *const bounded.Result) []const u8 {
+    if (r.canceled) return dupe(gpa, "\nStopped by the user.");
     return switch (r.end) {
         .killed => std.fmt.allocPrint(gpa, "\nTIMEOUT: the run_python cap is {d} s, and this run was still going {d} s in, past the cap and its grace, so it was killed with everything it started; the output above is all of it that reached this call. A timeout= inside your code cannot raise this cap. Split the work into shorter runs, or start a long job in the background with its output sent to a file and watch that file with poll.", .{ pyrunCapS(environ.get("NL_PYRUN_TIMEOUT_S")), pyrunBoundMs(environ) / 1000 }) catch "",
         .unread => std.fmt.allocPrint(gpa, "\n(this call could not read the run's output to its end ({s}), so it was stopped with everything it started)", .{r.why()}) catch "",
