@@ -19,13 +19,13 @@
     <section class="intro" aria-labelledby="title">
       <span class="kicker">MeshTor OS</span>
       <h1 id="title">Upgrade Agent Garrett</h1>
-      <p>The upgrade runs in MeshTor Web on your MeshTor OS computer. Open the <a href="./#meshtor">download page</a> there and click <strong>Upgrade Agent Garrett</strong> in a regular tab. Keep Web access on until the updater says <strong>Done</strong>.</p>
+      <p>The <a href="https://github.com/gary23w/meshtor/releases/latest">latest MeshTor OS image</a> includes one-click upgrades. Open the <a href="./#meshtor">download page</a> in a regular MeshTor Web tab and click <strong>Upgrade Agent Garrett</strong>. Keep Web access on until the updater says <strong>Done</strong>.</p>
       <p>If you landed here after clicking Upgrade, the updater didn’t start. Check that you’re using MeshTor Web outside reading mode and outside tabs controlled by Garrett.</p>
     </section>
     <section class="platform" id="setup">
       <div><h2>One-time setup</h2><p>Original MeshTor OS 0.6.0 on an encrypted disk</p></div>
       <div>
-        <p>The original release predates the upgrade button. The computer owner can enable it once. This adds the updater and connects MeshTor Web and the Garrett launcher. It leaves the OS version, your files and Garrett profile in place.</p>
+        <p><strong>On MeshTor OS 0.6.1 or later, skip this setup.</strong> The original 0.6.0 release predates the upgrade button. The computer owner can enable it once. This adds the updater and connects MeshTor Web and the Garrett launcher. It leaves the OS version, your files and Garrett profile in place.</p>
         <p>Save your work. Copy this command into Terminal on MeshTor OS. It downloads the <a href="meshtor-setup.zip">setup package</a> over Tor, checks its SHA-256 and asks for your administrator password. Only run it on an original installation you manage.</p>
         <div class="command"><code>(set -eu
 file=$(mktemp)
@@ -35,7 +35,7 @@ echo "82c060394245350db0c853fd130243cefa3f9c40f8be3c03eced873159883c68  $file" |
 sudo /usr/bin/python3 -I -B "$file"
 /usr/bin/python3 -I -B /usr/local/lib/meshtor/garrett_update.py)</code></div>
         <p>Setup starts your first Garrett upgrade. Reopen MeshTor Web afterward. From then on, the <a href="./#meshtor">upgrade button</a> handles each update for the signed-in Linux user without a password.</p>
-        <p>On the original live USB, setup is unavailable. Use a build with the updater included. Changes made in a live session disappear when you shut down.</p>
+        <p>On the original live USB, setup is unavailable. Save your work and boot the <a href="https://github.com/gary23w/meshtor/releases/latest">latest MeshTor OS image</a> from fresh media. Changes made in a live session disappear when you shut down.</p>
       </div>
     </section>
     <section class="platform">
