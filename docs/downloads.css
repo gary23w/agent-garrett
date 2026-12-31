@@ -88,7 +88,16 @@ code { font: .9em var(--mono); overflow-wrap: anywhere }
 button { min-height: 2.4rem; padding: .38rem .75rem; font-size: .87rem; font-family: inherit }
 details { padding-top: 1rem; border-top: 1px solid var(--line) }
 details > * + * { margin-top: .9rem }
-summary { font-weight: 650; cursor: pointer }
+summary {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;
+  list-style: none; font-weight: 650; cursor: pointer
+}
+summary::-webkit-details-marker { display: none }
+summary::after {
+  content: ""; flex: none; width: .55em; height: .55em; margin: .4em .25em 0 0;
+  border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg)
+}
+details[open] > summary::after { transform: translateY(.25em) rotate(225deg) }
 table { border-collapse: collapse; width: 100%; font-size: .96rem }
 th, td { text-align: left; padding: .8rem .5rem; border-bottom: 1px solid var(--line) }
 th:first-child { padding-left: 0 }
@@ -114,4 +123,8 @@ li + li { margin-top: .7rem }
   .brand { gap: .4rem; font-size: 1rem; white-space: nowrap }
   .brand img { width: 34px; height: 34px }
   header .actions { flex-wrap: nowrap; gap: .6rem; margin-left: auto; font-size: .85rem }
+}
+@media (max-width: 370px) {
+  header { flex-wrap: wrap }
+  header .actions { order: 1; width: 100% }
 }
