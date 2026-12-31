@@ -56,6 +56,16 @@ class Page(HTMLParser):
 page = Page()
 html = (root / "docs/index.html").read_text(encoding="utf-8")
 page.feed(html)
+setup = Page()
+setup_html = (root / "docs/meshtor.html").read_text(encoding="utf-8")
+setup.feed(setup_html)
+pages = {"index.html": page, "meshtor.html": setup}
+# MeshTor Web accepts only these two links from the download page.
+if not {"?upgrade=meshtor#meshtor", "meshtor.html"}.issubset(page.links):
+    raise ValueError("MeshTor upgrade link changed")
+setup_digest = hashlib.sha256((root / "docs/meshtor-setup.zip").read_bytes()).hexdigest()
+if f'echo "{setup_digest}  $file" | sha256sum --check -' not in setup_html:
+    raise ValueError("MeshTor setup checksum mismatch")
 for cpu in ["x64", "ARM64"]:
     # The two sets must match even when the archive uses a distro-specific CPU alias.
     table = html.split('<table aria-label="Linux downloads by CPU">', 1)[1].split("</table>", 1)[0]
@@ -65,16 +75,17 @@ for cpu in ["x64", "ARM64"]:
     if len(downloads) != 6 or downloads != files:
         raise ValueError(f"{cpu} download and command mismatch {downloads ^ files}")
 notes = (here / "release.md").read_text(encoding="utf-8")
-links = page.links + re.findall(r"\]\((https://[^)]+)\)", notes)
+links = [(source, link) for source, parsed in pages.items() for link in parsed.links]
+links.extend(("index.html", link) for link in re.findall(r"\]\((https://[^)]+)\)", notes))
 base = f"https://github.com/gary23w/agent-garrett/releases/download/v{version}/"
-for link in links:
+for source, link in links:
     target = urlsplit(link)
-    if link.startswith("#"):
-        if link[1:] not in page.ids:
-            raise ValueError(f"Missing anchor {link}")
-    elif not target.scheme:
-        if not (root / "docs" / target.path).is_file():
+    if not target.scheme:
+        path = "index.html" if target.path == "./" else target.path or source
+        if not (root / "docs" / path).is_file():
             raise ValueError(f"Missing local file {link}")
+        if target.fragment and (path not in pages or target.fragment not in pages[path].ids):
+            raise ValueError(f"Missing anchor {link}")
     elif target.scheme != "https":
         raise ValueError(f"Insecure link {link}")
     elif "/releases/download/" in link:

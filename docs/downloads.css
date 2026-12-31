@@ -111,6 +111,7 @@ li + li { margin-top: .7rem }
   header .actions { gap: .72rem }
   .platform { grid-template-columns: minmax(0, 1fr); gap: 1.3rem }
   .intro nav { display: grid; grid-template-columns: 1fr 1fr }
+  .mesh-upgrade { grid-column: 1 / -1 }
   nav a { padding-inline: .5rem }
   .command { align-items: start; flex-direction: column }
   th, td { padding: .78rem .25rem }

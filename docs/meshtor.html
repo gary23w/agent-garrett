@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Upgrade Agent Garrett on MeshTor OS</title>
+  <meta name="description" content="Enable the Agent Garrett upgrade button on the original MeshTor OS 0.6.0 installation.">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="agent-garrett.png">
+  <link rel="stylesheet" href="downloads.css?v=3">
+  <script id="color-mode-script" src="color-mode.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="./"><img width="44" height="44" alt="" src="agent-garrett.png">Agent Garrett</a>
+    <div class="actions"><a href="./">Downloads</a><a href="https://github.com/gary23w/meshtor">MeshTor OS</a></div>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="title">
+      <span class="kicker">MeshTor OS</span>
+      <h1 id="title">Upgrade Agent Garrett</h1>
+      <p>The upgrade runs in MeshTor Web on your MeshTor OS computer. Open the <a href="./#meshtor">download page</a> there and click <strong>Upgrade Agent Garrett</strong> in a regular tab. Keep Web access on until the updater says <strong>Done</strong>.</p>
+      <p>If you landed here after clicking Upgrade, the updater didn’t start. Check that you’re using MeshTor Web outside reading mode and outside tabs controlled by Garrett.</p>
+    </section>
+    <section class="platform" id="setup">
+      <div><h2>One-time setup</h2><p>Original MeshTor OS 0.6.0 on an encrypted disk</p></div>
+      <div>
+        <p>The original release predates the upgrade button. The computer owner can enable it once. This adds the updater and connects MeshTor Web and the Garrett launcher. It leaves the OS version, your files and Garrett profile in place.</p>
+        <p>Save your work. Copy this command into Terminal on MeshTor OS. It downloads the <a href="meshtor-setup.zip">setup package</a> over Tor, checks its SHA-256 and asks for your administrator password. Only run it on an original installation you manage.</p>
+        <div class="command"><code>(set -eu
+file=$(mktemp)
+trap 'rm -f -- "$file"' EXIT
+curl -qfsS --proxy socks5h://127.0.0.1:9150 --noproxy '' --max-time 120 https://gary23w.github.io/agent-garrett/meshtor-setup.zip -o "$file"
+echo "82c060394245350db0c853fd130243cefa3f9c40f8be3c03eced873159883c68  $file" | sha256sum --check -
+sudo /usr/bin/python3 -I -B "$file"
+/usr/bin/python3 -I -B /usr/local/lib/meshtor/garrett_update.py)</code></div>
+        <p>Setup starts your first Garrett upgrade. Reopen MeshTor Web afterward. From then on, the <a href="./#meshtor">upgrade button</a> handles each update for the signed-in Linux user without a password.</p>
+        <p>On the original live USB, setup is unavailable. Use a build with the updater included. Changes made in a live session disappear when you shut down.</p>
+      </div>
+    </section>
+    <section class="platform">
+      <div><h2>After an upgrade</h2></div>
+      <div>
+        <p>If Garrett is running, finish your work and reopen it to use the new version. The updater keeps the previous version available until the new download passes verification and a launch check.</p>
+        <p>If the connection drops, check Web access in Internets and try the button again. You can safely check again when Garrett is already up to date.</p>
+        <a class="choice" href="./#meshtor">Back to downloads</a>
+      </div>
+    </section>
+  </main>
+  <footer><a href="https://github.com/gary23w/meshtor/issues">Report an upgrade issue</a><a href="https://agent.garrettstimpson.ca/privacy">Privacy</a></footer>
+  <script src="copy-command.js"></script>
+</body>
+</html>

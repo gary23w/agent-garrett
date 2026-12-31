@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Download Agent Garrett for Windows, Mac, Linux and mobile</title>
-  <meta name="description" content="Get Agent Garrett from Microsoft Store, Homebrew or a Linux package. Install the web app on iPhone, iPad, Android or ChromeOS.">
+  <title>Download Agent Garrett for Windows, Mac, Linux, MeshTor OS and mobile</title>
+  <meta name="description" content="Get Agent Garrett for Windows, macOS or Linux. Upgrade Garrett on MeshTor OS or install the web app on iPhone, iPad, Android or ChromeOS.">
   <link rel="icon" href="agent-garrett.png">
   <meta name="theme-color" content="#ffffff">
   <link rel="preload" href="fonts/Geist-Regular.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="downloads.css?v=2">
+  <link rel="stylesheet" href="downloads.css?v=3">
   <script id="color-mode-script" src="color-mode.js"></script>
 </head>
 <body>
@@ -23,6 +23,7 @@
       <p>Use local tools and schedule tasks on your desktop. On a phone or tablet, install the web app for chat and your dashboard. Hosted AI requires an active plan.</p>
       <nav aria-label="Choose your platform">
         <a href="#windows">Windows</a><a href="#mac">macOS</a><a href="#linux">Linux</a><a href="#mobile">Mobile &amp; web</a>
+        <a class="mesh-upgrade" href="?upgrade=meshtor#meshtor">Upgrade Garrett on MeshTor OS</a>
       </nav>
     </section>
     <section id="windows" class="platform">
@@ -145,6 +146,15 @@ flatpak run io.github.gary23w.AgentGarrett</code></div>
         </details>
       </div>
     </section>
+    <section id="meshtor" class="platform">
+      <div><h2>MeshTor OS</h2><p>Agent Garrett is included on x86-64 PCs.</p></div>
+      <div>
+        <a class="primary" href="meshtor.html">Upgrade Agent Garrett</a>
+        <p>Open this page in MeshTor Web and choose Upgrade. The updater checks the signed repository through Tor, verifies the new app and installs it for your account. When you see Done, the next launch uses the new version.</p>
+        <p>Your profile, settings and operating system stay in place. In a live session, upgrades last until shutdown.</p>
+        <p><a href="meshtor.html#setup">Set up upgrades on the original MeshTor OS 0.6.0 release</a></p>
+      </div>
+    </section>
     <section id="mobile" class="platform">
       <div><h2>Mobile &amp; web</h2><p>iPhone, iPad, Android, ChromeOS and other modern browsers</p></div>
       <div>
@@ -186,20 +196,7 @@ flatpak run io.github.gary23w.AgentGarrett</code></div>
     }
     highlight()
     window.addEventListener('hashchange', highlight)
-    if (navigator.clipboard) for (const block of document.querySelectorAll('.command')) {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.textContent = 'Copy'
-      button.setAttribute('aria-live','polite')
-      button.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(block.querySelector('code').textContent)
-          button.textContent = 'Copied'
-        } catch { button.textContent = 'Select text to copy' }
-        setTimeout(() => { button.textContent = 'Copy' }, 2400)
-      })
-      block.append(button)
-    }
   </script>
+  <script src="copy-command.js"></script>
 </body>
 </html>
