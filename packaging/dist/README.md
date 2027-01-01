@@ -1,6 +1,6 @@
 # Desktop distribution
 
-These sources package Agent Garrett 1.1.79. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. Store submissions are separate from the desktop and Linux release.
+These sources package Agent Garrett 1.1.80. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. Store submissions are separate from the desktop and Linux release.
 
 ## Publish a prepared release
 
@@ -71,9 +71,9 @@ Build native amd64 and arm64 snaps. Verify strict confinement, the app version, 
 Check the download page from the repository root. Use the tag from `inputs.json` for the signed packages. The `--live` check compares `build.zig.zon` and `inputs.json` with the latest desktop and Linux releases on GitHub.
 
 ```sh
-gh api repos/gary23w/agent-garrett/releases/tags/v1.1.79 | python3 packaging/dist/check-links.py --live
+gh api repos/gary23w/agent-garrett/releases/tags/v1.1.80 | python3 packaging/dist/check-links.py --live
 ```
 
-When a portable release ships first, update the latest release link and explain the gap in `portable-notice`. Check the published files against the signed checksums. Keep the installer links, script commands and MeshTor version on the verified package release. Remove the notice when the two versions match. The draft publisher runs the same checks offline against the prepared release without `--live`.
+When a portable release ships first, update the latest release link and explain the gap in `portable-notice`. Check the published files against the signed checksums. Keep the installer links, script commands and MeshTor version on the verified package release. Remove the notice when the two versions match. The draft publisher checks the staged hashes before promotion. Sign the complete SHA256SUMS.txt after the final files are assembled. Update both checksum lists and their signature hashes in the link checker. Run the live check after upload to compare each public checksum to the corresponding GitHub file.
 
 Use only disposable runners for jobs that install or remove system packages. Keep real profiles and signing credentials out of build archives, reports and test fixtures.

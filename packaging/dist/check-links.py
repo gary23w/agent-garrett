@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
@@ -27,9 +28,12 @@ for line in ((here / "checksums.txt").read_text() + (here / "script-checksums.tx
     pinned[name] = sha
 
 verification = {
+    "SHA256SUMS.txt": "c54709e59f587d4c7d6518b3717d151bad20bd3f52abb301a7a9938544fb755d",
+    "SHA256SUMS.txt.asc": "4721ec8c488971422f11385933b49950170413492b97a1244db279acca43050d",
+
     "agent-garrett-linux.asc": "526d046a6a3aeaa0b941f50b76fa3112274544527edeb7a701f6b1054ad435c3",
-    "SHA256SUMS-packages-v1.1.79.txt": "e7a14db6c4937f127a0ec401263289c986d3a3389eba5345f548ed822ef1096c",
-    "SHA256SUMS-packages-v1.1.79.txt.asc": "88decdc24d9e5cb768c2b13d176bd782296ca917963c977147dae1e1a1ed8fba",
+    "SHA256SUMS-packages-v1.1.80.txt": "700d901b8b98267fc68519a61a1085cbb972c3b442f0534b5a6329b865e705ca",
+    "SHA256SUMS-packages-v1.1.80.txt.asc": "5353e2dc256d7ad604dd9b14daf98f7924fa5300e4fdeeb9b367f035d19fbd71",
 }
 for name, digest in verification.items():
     if assets.get(name) != "sha256:" + digest:
@@ -72,6 +76,21 @@ if args.live:
         public = json.loads(subprocess.check_output(["gh", "api", f"repos/gary23w/{repo}/releases/latest"]))
         if public["tag_name"] != f"v{expected}" or public["draft"] or public["prerelease"]:
             raise ValueError(f"Expected {repo} v{expected}, got {public['tag_name']}")
+    # Check what customers receive, even if a ZIP has changed since the
+    # signed list was uploaded. The release may have more than one platform.
+    url = f"https://github.com/gary23w/agent-garrett/releases/download/v{version}/SHA256SUMS.txt"
+    with urlopen(url, timeout=30) as response:
+        body = response.read(1_000_001)
+    if hashlib.sha256(body).hexdigest() != verification["SHA256SUMS.txt"]:
+        raise ValueError("Unexpected public release checksum list")
+    listed = {}
+    for line in body.decode("ascii").splitlines():
+        sha, name = line.split()
+        if name in listed or assets.get(name) != "sha256:" + sha:
+            raise ValueError(f"Release checksum differs from published file {name}")
+        listed[name] = sha
+    if not pinned.keys() <= listed.keys():
+        raise ValueError("Release checksums omit an installer or script")
 tag_url = f"https://github.com/gary23w/agent-garrett/releases/tag/v{latest}"
 if f'<a id="release-version" href="{tag_url}">{latest}</a>' not in html:
     raise ValueError(f"Download page should identify desktop release {latest}")
