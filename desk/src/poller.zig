@@ -231,7 +231,7 @@ pub const Poller = struct {
         const dd = self.dataDir(&dbuf);
         while (self.store.popCmd()) |command| {
             var c = command;
-            defer if (c.kind == .garrett_connect) std.crypto.secureZero(u8, &c.text);
+            defer if (c.kind == .garrett_connect or c.kind == .garrett_finish) std.crypto.secureZero(u8, &c.text);
             log.trace("poller.drainCommands kind={t} id={s}", .{ c.kind, c.idStr() });
             switch (c.kind) {
                 .none, .refresh_now => {},
@@ -252,7 +252,8 @@ pub const Poller = struct {
                 .oauth_cf_logout => self.doOauthCfLogout(),
                 .garrett_deploy => self.openUrl("https://agent.garrettstimpson.ca/dashboard"),
                 .garrett_connect => self.doGarrett(c.textStr()),
-                .garrett_login => self.doGarrettLogin(),
+                .garrett_login => self.doGarrettLogin(std.mem.eql(u8, c.idStr(), "tor")),
+                .garrett_finish => self.finishPrivateLogin(c.textStr()),
                 .web_app => self.doWebApp(),
                 .check_desktop => self.checkDesktop(),
                 .web_open => {
@@ -1628,10 +1629,15 @@ pub const Poller = struct {
 
     /// "Sign in with Agent Garrett": ask the server for the sign-in URL and open it in the browser. The
     /// status poll (refreshGarrett, every 3 s while this is pending) sees the sign-in land.
-    fn doGarrettLogin(self: *Poller) void {
+    fn doGarrettLogin(self: *Poller, copy_link: bool) void {
+        self.store.lock();
+        self.store.private_login = .{};
+        self.store.garrett_login_pending = false;
+        self.store.unlock();
+        const login_port = self.port();
         var tbuf: [128]u8 = undefined;
         const tok = self.tokenSnap(&tbuf);
-        const resp = netcli.garrettLoginStart(self.io, self.gpa, self.port(), tok) orelse {
+        const resp = netcli.garrettLoginStart(self.io, self.gpa, login_port, tok) orelse {
             self.store.pushNotif("Agent Garrett sign-in", "the local server is not answering yet - try again in a moment", 2);
             return;
         };
@@ -1648,11 +1654,33 @@ pub const Poller = struct {
             self.store.pushNotif("Agent Garrett sign-in", "the sign-in could not start", 2);
             return;
         }
-        self.openUrl(url);
+        const Pending = @import("private_login.zig").Pending;
+        const private = if (copy_link) Pending.fromStart(url, login_port) orelse {
+            self.store.pushNotif("Private sign-in", "Could not prepare the Tor Browser link. Try again.", 2);
+            return;
+        } else Pending{};
+        if (!copy_link) self.openUrl(url);
         {
             self.store.lock();
             defer self.store.unlock();
+            self.store.private_login = private;
             self.store.garrett_login_pending = true;
+        }
+        self.last_gar_s = 0;
+    }
+
+    fn finishPrivateLogin(self: *Poller, reply: []const u8) void {
+        self.store.lock();
+        const private = self.store.private_login;
+        const ready = self.store.garrett_login_pending and private.accepts(reply);
+        if (ready) self.store.private_login = .{};
+        self.store.unlock();
+        if (!ready) return;
+        if (!netcli.privateLoginFinish(self.io, self.gpa, self.port(), &private, reply)) {
+            self.store.lock();
+            self.store.garrett_login_pending = false;
+            self.store.unlock();
+            self.store.pushNotif("Private sign-in", "The reply expired or the connection failed. Start again with your saved key.", 2);
         }
         self.last_gar_s = 0;
     }
@@ -1937,7 +1965,10 @@ pub const Poller = struct {
         self.store.garrett_web_sync = deployed and std.mem.indexOf(u8, resp.body, "\"web_chat_sync\":true") != null;
         if (!deployed) self.store.garrett_acct = .{};
         self.store.garrett_managed = std.mem.indexOf(u8, resp.body, "\"managed\":true") != null;
-        if (deployed and self.store.garrett_managed) self.store.garrett_login_pending = false;
+        if (deployed and self.store.garrett_managed) {
+            self.store.garrett_login_pending = false;
+            self.store.private_login = .{};
+        }
         const parsed_tools = std.json.parseFromSlice(struct { tools: usize = 0 }, self.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch null;
         if (parsed_tools) |p| {
             self.store.garrett_tools = p.value.tools;

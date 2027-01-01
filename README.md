@@ -158,7 +158,11 @@ The installer verifies the downloaded package, adds **Agent Garrett** to your ap
 You can also download a zip from the
 [latest release](https://github.com/gary23w/agent-garrett/releases/latest), unpack it, and run `garrett`.
 
-On the opening screen, choose **Sign in with Agent Garrett** or **Local mode**.
+On the opening screen, choose **Sign in with Agent Garrett**, **Sign in with Tor Browser** or **Local mode**.
+
+For private sign-in, route the app through Tor separately if you want its network traffic to use Tor. Choose **Copy sign-in link** and paste it into Tor Browser on this computer. Keep cookies on. JavaScript can stay off. Use your saved sign-in key or create keys and save both. Existing subscribers can create desktop keys in their dashboard outside Tor.
+
+If you need a plan, **Pay by phone** opens the Stripe payment link as a QR code. Check the merchant and price. Never share a sign-in key, payment link or reply. Back in Tor Browser, sign in with your saved key, compare the code with the app and choose **Connect** only if they match. Copy the one-time reply and click **Finish private sign-in** in the same app. If ten minutes pass, restart with your saved key.
 
 ## Build from source
 
