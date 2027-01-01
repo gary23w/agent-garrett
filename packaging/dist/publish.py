@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from linux_feeds import LinuxFeeds, output, read, require, save, version_number
+from release_assets import check_assets, public_downloads
 
 # A locally installed copy also serves release branches cut before this command existed.
 DIST = Path(__file__).resolve().parent
@@ -96,11 +97,16 @@ class Release:
         self.sizes = sizes
 
     def inspect(self, release, *, allow_draft=False):
+        # GitHub's form can retain "main" as descriptive metadata even when
+        # the owner selected an existing tag. Resolve the actual tag again.
+        target = release["target_commitish"]
+        if self.repo == DESKTOP and target == "main":
+            target = tag_commit(self.repo, self.tag)
         require(release["id"] == self.number and release["tag_name"] == self.tag
-                and release["target_commitish"] == self.head and release["author"]["login"] == OWNER
+                and target == self.head and release["author"]["login"] == OWNER
                 and not release["prerelease"] and (allow_draft or not release["draft"]),
                 f"Unexpected release for {self.repo} {self.tag}")
-        require(not re.search("codex", release["name"] + release["body"], re.I),
+        require(not re.search("codex", (release["name"] or "") + (release["body"] or ""), re.I),
                 f"Check visible publishing text for {self.repo}")
         actual = release["assets"]
         require(len(actual) == len(self.digests) > 0, f"Unexpected asset count for {self.repo}")
@@ -157,6 +163,7 @@ def publish(ship, mode, checkout, tools):
     files = read(evidence / "expected.json")
     draft = read(evidence / "draft-verified.json")
     require(draft["assets"] == files, "Desktop release inputs changed")
+    check_assets(ship / "assets", version, files, tools)
     linux = read(evidence / "companion-linux.json")
     require(linux["slug"] == LINUX, "Unexpected Linux repository")
     desktop = Release(DESKTOP, tag, head,
@@ -169,18 +176,29 @@ def publish(ship, mode, checkout, tools):
 
     targets = []
     if mode != "verify-live":
-        targets.append((ROOT, DESKTOP, head, main_target(ROOT, DESKTOP, head)))
         for key, repo in REPOS.items():
             meta = read(evidence / f"companion-{key}.json")
             require(meta["slug"] == repo, f"Wrong companion for {key}")
             directory = ship / f"{key}-repo"
             parent = main_target(directory, repo, meta["head"], meta["parent"])
             targets.append((directory, repo, meta["head"], parent))
+        # A source tag may already be on main. Never move the tag to add the
+        # final installer hashes. Advance the page only after all feeds pass.
+        site = evidence / "distribution.json"
+        site_head, parent = head, None
+        if site.is_file():
+            receipt = read(site)
+            site_head, parent = receipt["head"], receipt["parent"]
+            require(receipt["source"] == head and git(ROOT, "rev-parse", site_head + "^") == parent,
+                    "Wrong release metadata revision")
+            git(ROOT, "merge-base", "--is-ancestor", head, parent)
+        targets.append((ROOT, DESKTOP, site_head, main_target(ROOT, DESKTOP, site_head, parent)))
 
     def promote():
         check_publisher()
         save(evidence / "published.json", desktop.promote())
         save(evidence / "published-linux.json", catalog.promote())
+        public_downloads(version, files, tools)
 
     def confirm_latest():
         desktop.confirm_latest()
@@ -188,6 +206,8 @@ def publish(ship, mode, checkout, tools):
 
     feeds = LinuxFeeds(ship, checkout, version, tools)
     feeds.stage(linux["head"], files, catalog.digests)
+    if mode == "verify-live":
+        public_downloads(version, files, tools)
     feeds.release(mode, promote, confirm_latest)
     if mode == "publish":
         for target in targets:

@@ -2,9 +2,27 @@
 
 These sources package Agent Garrett 1.1.80. The Microsoft Store package has its own version and identity. Keep its existing Store identity when publishing an update. Store submissions are separate from the desktop and Linux release.
 
+## Automatic stable releases
+
+Push the reviewed source to main and create its stable `vMAJOR.MINOR.PATCH` tag as the repository owner. The tag must match the versions in `src/main.zig` and `build.zig.zon`. Leave the previous distribution pins in place for the builder. Release-specific copy can go in `packaging/dist/notes/VERSION.md`. Complete the documentation and product review before tagging. This is the release signal. The signing host handles the installers, signed repositories and website.
+
+The local release task checks at sign-in and every ten minutes while the release account is signed in. It requires network access, the provisioned Windows and Ubuntu build tools, GitHub and Cloudflare access, and the existing protected signing key. The next check picks up a tag created while the host was offline. A build can take considerably longer than ten minutes. Only one run can publish at a time.
+
+The runner requires a stable tag and confirmation from the owner’s tag or release activity. If the creation event is missing, it checks that the owner is the only writer and pushed or merged that exact revision to main. An owner-created draft for the same stable tag can confirm a release when those events have expired. Pull requests, untagged changes and previews cannot start a release. Wait for the verified distribution commit on main before tagging the next version.
+
+1. The installed runner checks the owner, tag revision, ancestry and preceding release receipts. It uses separate checkouts for the desktop, Linux, Scoop and Homebrew repositories. It writes no private runner configuration or signing material to the checkout.
+2. The host builds the desktop, updater and server files, Windows Setup, Chocolatey, the universal Mac app and both Linux architectures. It checks the native package contents and the Flatpak catalog before signing. The tag stays on the source commit.
+3. The builder updates both Linux archive pins, signs the installer list, then signs the full list including the first signature. The publisher verifies both signatures against the pinned key and checks every hash, platform list and required filename. An interrupted upload can add missing files. A changed file, unexpected uploader or moved tag stops publication.
+4. Both GitHub drafts must match the verified inputs before promotion. The publisher downloads every public desktop asset again before changing Linux traffic. It checks the signed APT metadata and both DEBs, the RPM and Arch feeds, the Flatpak catalog and all public feed bytes. It restores the previous Linux deployment if live verification fails while it still owns traffic.
+5. After verification the publisher advances the Linux, Scoop and Homebrew branches, then the desktop download page. The next scheduled checks compare both latest releases with the local receipts and validate the signed APT index and both package digests again.
+
+Use the release host's task result and local status file to diagnose a delayed release. The last approved package feed remains available when a build fails. Keep the same tag and reviewed input directory for retries. Never overwrite an existing asset, skip verification or move a published tag. Store certification, notarization and third-party catalog review have their own processes.
+
+The public release logic is in `automatic.py`, `release_plan.py`, `release_assets.py`, `publish.py` and `linux_feeds.py`. The private build adapter and scheduled launcher are installed on the signing host. Changes to release tooling take effect after a reviewed local installation. Run `python -B -m unittest test_automatic test_publish test_mac_signing` from this directory. Use `node packaging/dist/test-copy.cjs --live` from the project root to check copy controls with Chrome and Playwright Core.
+
 ## Publish a prepared release
 
-Run the checked-in publisher from the release checkout after building, testing, signing and uploading both tagged drafts. It reads the version from `linux.json` and checks it against `inputs.json`. The release computer uses Git, the authenticated GitHub CLI, Python 3.11+, Wrangler 4 and Linux or Ubuntu under WSL. GitHub Actions is offline.
+For recovery of a prepared release, run the checked-in publisher from the matching release checkout after building, testing, signing and uploading both tagged drafts. It reads the version from `linux.json` and checks it against `inputs.json`. The release computer uses Git, the authenticated GitHub CLI, Python 3.11+, Wrangler 4 and Linux or Ubuntu under WSL. GitHub Actions is offline.
 
 ```powershell
 python packaging/dist/publish.py --ship "$env:SHIP" --dry-run
@@ -74,6 +92,6 @@ Check the download page from the repository root. Use the tag from `inputs.json`
 gh api repos/gary23w/agent-garrett/releases/tags/v1.1.80 | python3 packaging/dist/check-links.py --live
 ```
 
-When a portable release ships first, update the latest release link and explain the gap in `portable-notice`. Check the published files against the signed checksums. Keep the installer links, script commands and MeshTor version on the verified package release. Remove the notice when the two versions match. The draft publisher checks the staged hashes before promotion. Sign the complete SHA256SUMS.txt after the final files are assembled. Update both checksum lists and their signature hashes in the link checker. Run the live check after upload to compare each public checksum to the corresponding GitHub file.
+For recovery of a historical portable-only release, explain the gap in `portable-notice`. Keep the installer links, script commands and MeshTor version on the verified package release. Remove the notice when the two versions match. For new releases, assemble all platforms before promotion. Sign the installer list first and the complete SHA256SUMS.txt last. Update both checksum lists and their signature hashes in the link checker. Run the live check after upload to compare each public checksum to the corresponding GitHub file.
 
 Use only disposable runners for jobs that install or remove system packages. Keep real profiles and signing credentials out of build archives, reports and test fixtures.

@@ -232,7 +232,8 @@ class ReleaseTest(unittest.TestCase):
             feeds.save(evidence / "linux-verified.json", {"id": 6, "assets": {"tar": "b"}})
             for key, slug in publish.REPOS.items():
                 feeds.save(evidence / f"companion-{key}.json", {"slug": slug, "head": "b" * 40, "parent": "c" * 40})
-            with (patch.object(publish, "check_publisher"), patch.object(publish, "main_target"),
+            with (patch.object(publish, "check_assets"), patch.object(publish, "public_downloads"),
+                  patch.object(publish, "check_publisher"), patch.object(publish, "main_target"),
                   patch.object(publish.Release, "preflight"), patch.object(publish.Release, "confirm_latest"),
                   patch.object(publish.Release, "promote", return_value={}) as promote,
                   patch.object(publish, "advance") as advance, patch.object(publish, "LinuxFeeds") as client):
@@ -244,7 +245,7 @@ class ReleaseTest(unittest.TestCase):
                 publish.publish(root, "publish", root / "checkout", {})
                 self.assertEqual(promote.call_count, 2)
                 self.assertEqual([c.args[1] for c in advance.call_args_list],
-                                 [publish.DESKTOP, publish.LINUX, "scoop-agent-garrett", "homebrew-tap"])
+                                 [publish.LINUX, "scoop-agent-garrett", "homebrew-tap", publish.DESKTOP])
 
 
 class TagTest(unittest.TestCase):
