@@ -1,14 +1,19 @@
 """Check advertised filenames against live, hashed release assets and verify all internal anchors."""
+import argparse
 from html.parser import HTMLParser
 import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from urllib.parse import urlsplit
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--live", action="store_true", help="Also check the latest desktop and Linux releases")
+args = parser.parse_args()
 release = json.load(sys.stdin)
 version = json.loads((here / "inputs.json").read_text())["version"]
 if release["tag_name"] != f"v{version}" or release["draft"] or release["prerelease"]:
@@ -56,6 +61,27 @@ class Page(HTMLParser):
 page = Page()
 html = (root / "docs/index.html").read_text(encoding="utf-8")
 page.feed(html)
+# A desktop release can precede the installers. The package pins below must
+# continue to refer to the signed distribution until those files exist.
+desktop = re.search(r'\.version\s*=\s*"(\d+\.\d+\.\d+)"', (root / "build.zig.zon").read_text())
+if not desktop:
+    raise ValueError("Expected a stable desktop version in build.zig.zon")
+latest = desktop.group(1)
+if args.live:
+    for repo, expected in (("agent-garrett", latest), ("agent-garrett-linux", version)):
+        public = json.loads(subprocess.check_output(["gh", "api", f"repos/gary23w/{repo}/releases/latest"]))
+        if public["tag_name"] != f"v{expected}" or public["draft"] or public["prerelease"]:
+            raise ValueError(f"Expected {repo} v{expected}, got {public['tag_name']}")
+tag_url = f"https://github.com/gary23w/agent-garrett/releases/tag/v{latest}"
+if f'<a id="release-version" href="{tag_url}">{latest}</a>' not in html:
+    raise ValueError(f"Download page should identify desktop release {latest}")
+if f'id="installer-version">{version}</span>' not in html or f'id="mesh-version">{version}</strong>' not in html:
+    raise ValueError(f"Installer and MeshTor labels should match the signed packages at {version}")
+notice = re.search(r'id="portable-notice">([^<]*)</span>', html)
+if (latest == version and "portable-notice" in page.ids) or (latest != version and (not notice or latest not in notice[1])):
+    raise ValueError("Review the portable release notice when the package versions change")
+if re.findall(r"GARRETT_VERSION='?v([\d.]+)", html) != [version, version]:
+    raise ValueError("Both script commands must select the advertised installer version")
 setup = Page()
 setup_html = (root / "docs/meshtor.html").read_text(encoding="utf-8")
 setup.feed(setup_html)
@@ -92,4 +118,5 @@ for source, link in links:
         file = link.removeprefix(base)
         if file not in assets or (file not in pinned and file not in verification):
             raise ValueError(f"Download not verified {link}")
-print(f"PASS {len(pinned)} release checksums, {len(verification)} verification files and {len(links)} links")
+print(f"PASS desktop {latest}, packages {version}, {len(pinned)} release checksums, "
+      f"{len(verification)} verification files and {len(links)} links")

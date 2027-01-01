@@ -68,10 +68,12 @@ Build native amd64 and arm64 snaps. Verify strict confinement, the app version, 
 
 ## Local verification
 
-From the repository root, check the release links and hashes with a read-only GitHub CLI request.
+Check the download page from the repository root. Use the tag from `inputs.json` for the signed packages. The `--live` check compares `build.zig.zon` and `inputs.json` with the latest desktop and Linux releases on GitHub.
 
 ```sh
-gh api repos/gary23w/agent-garrett/releases/tags/v1.1.79 | python3 packaging/dist/check-links.py
+gh api repos/gary23w/agent-garrett/releases/tags/v1.1.79 | python3 packaging/dist/check-links.py --live
 ```
+
+When a portable release ships first, update the latest release link and explain the gap in `portable-notice`. Check the published files against the signed checksums. Keep the installer links, script commands and MeshTor version on the verified package release. Remove the notice when the two versions match. The draft publisher runs the same checks offline against the prepared release without `--live`.
 
 Use only disposable runners for jobs that install or remove system packages. Keep real profiles and signing credentials out of build archives, reports and test fixtures.

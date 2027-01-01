@@ -18,9 +18,11 @@
   </header>
   <main>
     <section class="intro" aria-labelledby="title">
-      <span class="kicker">Downloads · 1.1.79</span>
+      <span class="kicker">Downloads · Latest release <a id="release-version" href="https://github.com/gary23w/agent-garrett/releases/tag/v1.1.80">1.1.80</a></span>
       <h1 id="title">Get Agent Garrett</h1>
       <p>Use local tools and schedule tasks on your desktop. On a phone or tablet, install the web app for chat and your dashboard. Hosted AI requires an active plan.</p>
+      <p><strong>Installers and MeshTor OS updates · <span id="installer-version">1.1.79</span></strong><br>
+        <span id="portable-notice">Use the packages below. The 1.1.80 Windows and Linux x64 ZIPs on GitHub don’t match their signed checksums.</span></p>
       <nav aria-label="Choose your platform">
         <a href="#windows">Windows</a><a href="#mac">macOS</a><a href="#linux">Linux</a><a href="#mobile">Mobile &amp; web</a>
         <a class="mesh-upgrade" href="?upgrade=meshtor#meshtor">Upgrade Garrett on MeshTor OS</a>
@@ -33,7 +35,7 @@
         <p>Microsoft signs the Store app and delivers updates after certification. Use the link above or install the same product with WinGet.</p>
         <div class="command"><code>winget install --id 9MVQ78SK0CW6 --exact --source msstore</code></div>
         <details>
-          <summary>Standalone setup and portable ZIP (unsigned)</summary>
+          <summary>Standalone setup and portable ZIP · 1.1.79 (unsigned)</summary>
           <p>These direct downloads are unsigned. Windows may warn about an unknown publisher. Choose the Microsoft Store above for a signed installation. Neuron uses the <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Visual C++ v14 runtime</a> for your CPU. Choose x64 for Intel or AMD and ARM64 for Snapdragon.</p>
           <div class="actions"><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/Agent-Garrett-1.1.79-windows-x64-setup.exe">Setup · x64</a><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/Agent-Garrett-1.1.79-windows-arm64-setup.exe">Setup · ARM64</a></div>
           <div class="actions"><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/agent-garrett-v1.1.79-windows-x86_64.zip">Portable ZIP · x64</a><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/agent-garrett-v1.1.79-windows-arm64.zip">Portable ZIP · ARM64</a></div>
@@ -58,7 +60,7 @@ scoop install agent-garrett/agent-garrett</code></div>
 agent-garrett</code></div>
         <p>For an icon in Applications, use the <a href="https://github.com/gary23w/homebrew-tap#agent-garrett">Homebrew cask</a> or drag the app from the ZIP into Applications. This build uses an ad hoc signature. It has no Apple Developer ID signature or notarization, so macOS may block it.</p>
         <div class="command"><code>brew install --cask gary23w/tap/agent-garrett-desktop</code></div>
-        <a class="choice" href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/Agent-Garrett-1.1.79-universal-macos.zip">Download universal Mac ZIP</a>
+        <a class="choice" href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/Agent-Garrett-1.1.79-universal-macos.zip">Download universal Mac ZIP · 1.1.79</a>
       </div>
     </section>
     <section id="linux" class="platform">
@@ -77,6 +79,7 @@ agent-garrett</code></div>
 flatpak run io.github.gary23w.AgentGarrett</code></div>
           <p>Already installed a standalone Flatpak? Follow the <a href="https://github.com/gary23w/agent-garrett-linux#flatpak">switching instructions</a> to keep your profile.</p>
         </details>
+        <h3>Linux packages · 1.1.79</h3>
         <table aria-label="Linux downloads by CPU">
           <thead><tr><th scope="col">System or format</th><th scope="col">x64</th><th scope="col">ARM64</th></tr></thead>
           <tbody>
@@ -149,7 +152,7 @@ flatpak run io.github.gary23w.AgentGarrett</code></div>
     <section id="meshtor" class="platform">
       <div>
         <h2>MeshTor OS</h2>
-        <p>Each new MeshTor OS image includes the latest stable Agent Garrett available at release. Use one-click upgrades for future versions.</p>
+        <p>MeshTor OS installs Agent Garrett <strong id="mesh-version">1.1.79</strong> from the signed Linux repository. A newer portable release on GitHub can appear before the next MeshTor update.</p>
         <p><a href="https://github.com/gary23w/meshtor/releases/latest">Get the latest MeshTor OS image for x86-64</a></p>
       </div>
       <div>
@@ -178,9 +181,13 @@ flatpak run io.github.gary23w.AgentGarrett</code></div>
         </ol>
         <details>
           <summary>Installed with a script?</summary>
-          <p>Use the revised script for <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/install.ps1">Windows</a> or <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/install.sh">macOS and Linux</a>. The Linux script supports x64 and ARM64 with glibc 2.35 or newer. For automatic package updates use the signed repositories. <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt">Verify the scripts</a> before running them.</p>
+          <p>Download the script for <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/install.ps1">Windows</a> or <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/install.sh">macOS and Linux</a> and <a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt">verify its checksum</a>. The scripts default to the latest GitHub release. To install 1.1.79, run the matching command in your download folder.</p>
+          <p>Windows PowerShell</p>
+          <div class="command"><code>powershell -NoProfile -Command { $env:GARRETT_VERSION='v1.1.79'; .\install.ps1 }</code></div>
+          <p>macOS or Linux · On Linux you need glibc 2.35 or newer.</p>
+          <div class="command"><code>GARRETT_VERSION=v1.1.79 sh ./install.sh</code></div>
         </details>
-        <div class="actions"><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt">SHA-256 checksums</a><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt.asc">Checksum signature</a><a href="https://github.com/gary23w/agent-garrett/releases/latest">Latest GitHub release</a></div>
+        <div class="actions"><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt">1.1.79 SHA-256 checksums</a><a href="https://github.com/gary23w/agent-garrett/releases/download/v1.1.79/SHA256SUMS-packages-v1.1.79.txt.asc">Checksum signature</a><a href="https://github.com/gary23w/agent-garrett/releases/latest">Latest GitHub release</a></div>
       </div>
     </section>
   </main>
