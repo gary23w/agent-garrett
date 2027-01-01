@@ -82,7 +82,8 @@ nav a:hover, .choice:hover, button:hover { border-color: var(--accent); color: v
 .platform:target h2 { color: var(--accent) }
 .platform > div > * + * { margin-top: 1.05rem }
 .platform > div:first-child p { font-size: .97rem; margin-top: .7rem }
-.command { gap: .5rem; flex-wrap: nowrap; padding: .7rem .85rem; background: var(--tint) }
+.command { align-items: flex-start; gap: .5rem; flex-wrap: nowrap; padding: .7rem .85rem; background: var(--tint) }
+.command button { flex: none; max-width: 45% }
 .command code { flex: 1; min-width: 0; white-space: pre-wrap; line-height: 1.75 }
 code { font: .9em var(--mono); overflow-wrap: anywhere }
 button { min-height: 2.4rem; padding: .38rem .75rem; font-size: .87rem; font-family: inherit }
@@ -113,7 +114,8 @@ li + li { margin-top: .7rem }
   .intro nav { display: grid; grid-template-columns: 1fr 1fr }
   .mesh-upgrade { grid-column: 1 / -1 }
   nav a { padding-inline: .5rem }
-  .command { align-items: start; flex-direction: column }
+  .command { flex-direction: column; align-items: stretch }
+  .command button { align-self: flex-end; order: -1; max-width: 100% }
   th, td { padding: .78rem .25rem }
   table { font-size: .9rem }
   .actions { gap: .7rem }
