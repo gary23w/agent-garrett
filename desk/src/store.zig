@@ -27,7 +27,7 @@ const webapp = @import("webapp.zig");
 pub const Tab = enum { dashboard, chat, swarm, hub, scheduled, settings }; // deploy = the Swarm tab's inner form
 
 pub const DesktopCheck = enum { idle, checking, connected, waiting_for_tor, empty_editor, unavailable };
-pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, check_desktop, dataset_start, dataset_stop, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, sentinel_clear, garrett_remove };
+pub const CmdKind = enum { none, select, say, set_goal, stop, deploy, delete, open_folder, refresh_now, open_file, sched_create, sched_update, sched_toggle, sched_delete, sched_run, oauth_cf_login, oauth_cf_logout, open_url, web_app, web_open, check_desktop, dataset_start, dataset_stop, lineage_accept, lineage_reject, garrett_deploy, garrett_connect, garrett_login, garrett_finish, garrett_web_sync, garrett_account, garrett_setting, garrett_billing, garrett_mode, garrett_routing, garrett_usage, garrett_sources, garrett_sentinel, garrett_sentinel_install, sentinel_local, sentinel_local_set, sentinel_local_decide, sentinel_cases_decide, sentinel_clear, garrett_remove };
 
 /// A UI→poller command. Fixed-size, copied by value into the ring, so no cross-thread allocation.
 pub const Command = struct {
@@ -1360,6 +1360,7 @@ pub const Store = struct {
     // flight, and the last refusal in the server's words.
     garrett_managed: bool = false,
     garrett_web_sync: bool = false,
+    private_login: @import("private_login.zig").Pending = .{},
     garrett_login_pending: bool = false, // a browser sign-in was opened and has not landed yet
     garrett_acct: garrett_account.Account = .{}, // the signed-in account, as last read (poller.refreshAccount)
     garrett_sentinel: garrett_account.Sentinel = .{}, // Sentinel for that account, as last read (poller.refreshSentinel)
@@ -1579,7 +1580,7 @@ pub const Store = struct {
         defer s.unlock();
         if (s.cmd_tail == s.cmd_head) return null;
         const c = s.cmds[s.cmd_tail];
-        if (c.kind == .garrett_connect) std.crypto.secureZero(u8, &s.cmds[s.cmd_tail].text);
+        if (c.kind == .garrett_connect or c.kind == .garrett_finish) std.crypto.secureZero(u8, &s.cmds[s.cmd_tail].text);
         s.cmd_tail = (s.cmd_tail + 1) % CMD_RING;
         log.trace("store.popCmd kind={t} id={s}", .{ c.kind, c.idStr() });
         return c;

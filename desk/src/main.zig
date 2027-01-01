@@ -4778,6 +4778,7 @@ fn drawSignIn(store: *Store) void {
 fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     store.lock();
     const pending = store.garrett_login_pending;
+    const private = store.private_login;
     const mode = store.mode;
     store.unlock();
     const why = modeLocked(mode);
@@ -4793,6 +4794,28 @@ fn drawBrowserSignIn(store: *Store, x: f32, y0: f32, colw: f32) f32 {
     // simply opens a fresh sign-in.
     if (t.buttonSolid(.{ .x = x, .y = y, .width = bw, .height = bh }, label, t.blue, true)) store.pushCmd(store_mod.mkCmd(.garrett_login, "", ""));
     y += bh + t.GAP;
+    if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, if (private.len > 0) "Restart Tor sign-in" else "Sign in with Tor Browser", t.blue, true)) {
+        store.pushCmd(store_mod.mkCmd(.garrett_login, "tor", ""));
+    }
+    y += bh + t.GAP;
+    if (private.len > 0 and pending) {
+        y = helpPara("Open the link in Tor Browser. This only covers browser sign-in. The app uses your network settings.", x, y, colw) + t.GAP;
+        if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, "Copy sign-in link", t.blue, true)) {
+            rl.setClipboardText(private.address[0..private.len :0]);
+            store.pushNotif("Private sign-in", "Paste the link into Tor Browser on this computer.", 1);
+        }
+        y += bh + t.GAP;
+        y = helpPara(t.z("Check that Garrett shows {s} before you connect. Copy the one-time reply, then finish here.", .{private.challenge[0..10]}), x, y, colw) + t.GAP;
+        if (t.buttonSolid(.{ .x = x, .y = y, .width = bw, .height = bh }, "Finish private sign-in", t.blue, true)) {
+            const reply = std.mem.trim(u8, clipboardText(), " \t\r\n");
+            if (!private.accepts(reply)) {
+                store.pushNotif("Private sign-in", "Copy the matching one-time reply from Garrett. Keep your keys private.", 2);
+            } else if (store.tryPushCmd(store_mod.mkCmd(.garrett_finish, "", reply))) {
+                rl.setClipboardText("");
+            }
+        }
+        return y + bh + t.GAP;
+    }
     if (!mode.private) {
         if (t.button(.{ .x = x, .y = y, .width = bw, .height = bh }, "Local mode", t.blue, why == null)) requestMode(store, true);
         y += bh + t.GAP;

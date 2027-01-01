@@ -359,6 +359,22 @@ pub fn garrettLoginStart(io: Io, gpa: std.mem.Allocator, port: u16, token: []con
     return httpReq(io, gpa, "POST", port, "/api/v1/oauth/garrett/start", token, "{}", 40);
 }
 
+/// Never put the response in request traces, process arguments or retries.
+/// httpc with an empty host goes directly to 127.0.0.1 and follows no redirects.
+pub fn privateLoginFinish(io: Io, gpa: std.mem.Allocator, port: u16, pending: *const @import("private_login.zig").Pending, reply: []const u8) bool {
+    if (!local_target.load(.acquire)) return false;
+    var buf: [200]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const path = pending.callback(reply, port, &buf) orelse return false;
+    switch (httpc.request(io, gpa, .{ .method = "GET", .port = port, .path = path, .timeout_s = 55 })) {
+        .ok => |resp| {
+            defer if (resp.body.len > 0) gpa.free(resp.body);
+            return resp.status == 200;
+        },
+        else => return false,
+    }
+}
+
 pub fn garrettWebSync(io: Io, gpa: std.mem.Allocator, port: u16, token: []const u8, on: bool) ?Resp {
     return httpReq(io, gpa, "POST", port, "/api/v1/garrett/chats/sync", token, if (on) "{\"enabled\":true}" else "{\"enabled\":false}", 20);
 }
